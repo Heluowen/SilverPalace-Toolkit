@@ -641,6 +641,36 @@ def test_repo_contains_no_memory_reading_or_matplotlib_dependency() -> None:
         assert "import matplotlib" not in content
 
 
+def test_security_audit_hardening_r1_r4_r7() -> None:
+    """R1/R4/R7 安全审计防回归：页面禁用原生 InfoBar/QMessageBox、CI 固定 SHA、ReDoS 正则拦截。"""
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # R1：所有 UI 页面严禁直接导入 qfluentwidgets.InfoBar 或调用 QMessageBox.question
+    for page_file in (repo_root / "src" / "silver_palace" / "ui" / "pages").glob("*.py"):
+        text = page_file.read_text(encoding="utf-8")
+        assert "QMessageBox.question(" not in text, f"{page_file.name} 应改用 ask_plain_question"
+        assert not re.search(r"from\s+qfluentwidgets\s+import[^#\n]*\bInfoBar\b", text), (
+            f"{page_file.name} 应改用 SafeInfoBar 防止富文本注入"
+        )
+
+    # R4：GitHub Actions 全部 uses 引用必须锁定 40 位十六进制 Commit SHA
+    uses_re = re.compile(r"^\s*uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)@([^\s#]+)")
+    sha_re = re.compile(r"^[0-9a-f]{40}$")
+    for wf in (repo_root / ".github" / "workflows").glob("*.yml"):
+        for line in wf.read_text(encoding="utf-8").splitlines():
+            m = uses_re.match(line)
+            if m:
+                assert sha_re.match(m.group(2)), f"{wf.name} 未固定 SHA：{line.strip()}"
+
+    # R7：UrlExtractionConfig 拦截超长与嵌套量词 ReDoS 正则
+    for bad_pattern in ("(a+)+$", r"(foo)\1", "a" * 600, "[unclosed"):
+        with pytest.raises(ValueError):
+            config_loader.UrlExtractionConfig(
+                url_pattern=bad_pattern,
+                redact_query_keys=["token"],
+            )
+
+
 @pytest.mark.skipif(
     sys.platform != "win32", reason="原生 C# SilverPalace-Toolkit.exe 仅适用于 Windows"
 )

@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 from silver_palace import APP_NAME, __version__
+from silver_palace.crypto_ed25519 import ed25519_verify, verify_authenticode_win32
 from silver_palace.paths import AppPaths, PathSecurityError, ensure_within_root, reject_unsafe_path
 
 GITHUB_REPO: Final[str] = "Heluowen/SilverPalace-Toolkit"
@@ -41,7 +42,18 @@ REDIRECT_STATUS_CODES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 30
 MAX_REDIRECT_HOPS: Final[int] = 5
 MAX_API_JSON_BYTES: Final[int] = 2 * 1024 * 1024
 MAX_CHECKSUMS_BYTES: Final[int] = 256 * 1024
+MAX_SIGNATURE_BYTES: Final[int] = 16 * 1024
 MAX_ASSET_BYTES: Final[int] = 350 * 1024 * 1024
+
+# R3：便携更新包流式防 ZIP 炸弹硬上限（匹配实测 180MB / ~1,050 文件的 PySide6 产物并留余量）
+MAX_PORTABLE_ZIP_ENTRIES: Final[int] = 6_000
+MAX_PORTABLE_SINGLE_FILE_BYTES: Final[int] = 64 * 1024 * 1024
+MAX_PORTABLE_TOTAL_BYTES: Final[int] = 512 * 1024 * 1024
+MAX_PORTABLE_COMPRESSION_RATIO: Final[float] = 50.0
+_RATIO_CHECK_MIN_BYTES: Final[int] = 1024 * 1024
+
+# R2：维护者离线 Ed25519 签名公钥锚点（由 scripts.sign_release keygen 生成并填入后强制验签）
+PINNED_RELEASE_ED25519_PUBKEY_HEX: Final[str | None] = None
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
@@ -72,6 +84,18 @@ class ReleaseAsset:
 
 
 @dataclass(frozen=True, slots=True)
+class UpdateTrustPolicy:
+    """更新源真实性信任策略（R2）：支持离线 Ed25519 独立清单签名与 Windows Authenticode 双锚点。"""
+
+    pinned_ed25519_public_key_hex: str | None = PINNED_RELEASE_ED25519_PUBKEY_HEX
+    require_detached_signature: bool = False
+    require_authenticode: bool = False
+
+
+DEFAULT_TRUST_POLICY: Final[UpdateTrustPolicy] = UpdateTrustPolicy()
+
+
+@dataclass(frozen=True, slots=True)
 class UpdateCheckResult:
     """GitHub 最新版本检查结果（自动兼容 Release 正式版与 main 分支源码同步）。"""
 
@@ -90,6 +114,7 @@ class UpdateCheckResult:
     remote_commit_message: str | None
     is_git_checkout: bool
     summary_text: str
+    signature_asset: ReleaseAsset | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +343,7 @@ def _read_remote_git_main_sha(project_root: Path | None) -> str | None:
 def _probe_release_via_web_redirect(
     client: httpx.Client,
     repo: str,
-) -> tuple[str, str, ReleaseAsset, ReleaseAsset, ReleaseAsset] | None:
+) -> tuple[str, str, ReleaseAsset, ReleaseAsset, ReleaseAsset, ReleaseAsset] | None:
     """api.github.com 限流时，改用 github.com/releases/latest 302 跳转识别最新 Tag。"""
     web_latest = validate_github_url(f"https://github.com/{repo}/releases/latest")
     with client.stream(
@@ -355,17 +380,28 @@ def _probe_release_via_web_redirect(
         download_url=f"{dl_base}/SHA256SUMS.txt",
         size_bytes=0,
     )
-    return tag, target, installer, portable, checksums
+    signature = ReleaseAsset(
+        name="SHA256SUMS.txt.sig",
+        download_url=f"{dl_base}/SHA256SUMS.txt.sig",
+        size_bytes=0,
+    )
+    return tag, target, installer, portable, checksums, signature
 
 
 def _parse_release_assets(
     raw_assets: Any,
-) -> tuple[ReleaseAsset | None, ReleaseAsset | None, ReleaseAsset | None]:
+) -> tuple[
+    ReleaseAsset | None,
+    ReleaseAsset | None,
+    ReleaseAsset | None,
+    ReleaseAsset | None,
+]:
     installer: ReleaseAsset | None = None
     portable: ReleaseAsset | None = None
     checksums: ReleaseAsset | None = None
+    signature: ReleaseAsset | None = None
     if not isinstance(raw_assets, list):
-        return installer, portable, checksums
+        return installer, portable, checksums, signature
 
     for item in raw_assets:
         if not isinstance(item, dict):
@@ -379,11 +415,13 @@ def _parse_release_assets(
         asset = ReleaseAsset(name=name, download_url=url, size_bytes=size)
         if lower == "sha256sums.txt":
             checksums = asset
+        elif lower in ("sha256sums.txt.sig", "sha256sums.sig"):
+            signature = asset
         elif lower.endswith("-setup.exe") or lower.endswith("setup.exe"):
             installer = asset
         elif lower.endswith("-portable.zip") or lower.endswith(".zip"):
             portable = asset
-    return installer, portable, checksums
+    return installer, portable, checksums, signature
 
 
 def check_github_updates(
@@ -410,6 +448,7 @@ def check_github_updates(
     installer_asset: ReleaseAsset | None = None
     portable_asset: ReleaseAsset | None = None
     checksums_asset: ReleaseAsset | None = None
+    signature_asset: ReleaseAsset | None = None
     release_found = False
 
     remote_commit: str | None = None
@@ -434,8 +473,8 @@ def check_github_updates(
                     release_notes = str(payload.get("body") or "").strip()
                     pub = payload.get("published_at")
                     published_at = str(pub) if pub else None
-                    installer_asset, portable_asset, checksums_asset = _parse_release_assets(
-                        payload.get("assets")
+                    installer_asset, portable_asset, checksums_asset, signature_asset = (
+                        _parse_release_assets(payload.get("assets"))
                     )
             elif status in (403, 429):
                 # api.github.com 限流时，自动切至无配额限制的 github.com/releases/latest 跳转探测
@@ -449,6 +488,7 @@ def check_github_updates(
                         installer_asset,
                         portable_asset,
                         checksums_asset,
+                        signature_asset,
                     ) = web_probe
             elif status not in (404,):
                 raise UpdateError(f"查询 GitHub Release 失败（HTTP {status}）。")
@@ -469,6 +509,7 @@ def check_github_updates(
                     installer_asset=installer_asset,
                     portable_asset=portable_asset,
                     checksums_asset=checksums_asset,
+                    signature_asset=signature_asset,
                     local_commit=local_commit,
                     remote_commit=None,
                     remote_commit_message=None,
@@ -573,19 +614,57 @@ def check_github_updates(
     )
 
 
+def _parse_detached_ed25519_signature(raw_bytes: bytes) -> bytes:
+    """解析 SHA256SUMS.txt.sig（支持 JSON 封装或纯 128 位十六进制 Ed25519 签名）。"""
+    try:
+        text = raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise UpdateSecurityError("独立签名文件编码非法。") from exc
+    if not text:
+        raise UpdateSecurityError("独立签名文件为空。")
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            sig_hex = str(doc.get("signature") or "").strip()
+        except (json.JSONDecodeError, AttributeError) as exc:
+            raise UpdateSecurityError("独立签名 JSON 格式损坏。") from exc
+    else:
+        sig_hex = text.splitlines()[0].strip()
+    try:
+        sig_bytes = bytes.fromhex(sig_hex)
+    except ValueError as exc:
+        raise UpdateSecurityError("独立签名不是合法十六进制编码。") from exc
+    if len(sig_bytes) != 64:
+        raise UpdateSecurityError("独立 Ed25519 签名长度非法（必须为 64 字节）。")
+    return sig_bytes
+
+
 def download_and_verify_release_asset(
     *,
     asset: ReleaseAsset,
     checksums_asset: ReleaseAsset | None,
     dest_dir: Path,
+    signature_asset: ReleaseAsset | None = None,
+    trust_policy: UpdateTrustPolicy = DEFAULT_TRUST_POLICY,
     transport: httpx.BaseTransport | None = None,
     on_progress: ProgressFn | None = None,
     cancel_check: CancelFn | None = None,
     timeout_s: float = 60.0,
 ) -> Path:
-    """下载 GitHub Release 附件并强制通过 SHA256SUMS.txt 完整性校验，不匹配立即销毁。"""
+    """下载 GitHub Release 附件并执行 SHA256SUMS + 可选离线 Ed25519 签名 + Authenticode 强校验。"""
     if checksums_asset is None:
         raise UpdateSecurityError("该 Release 缺少 SHA256SUMS.txt 校验文件，已拒绝自动安装。")
+
+    need_sig = trust_policy.require_detached_signature or (
+        trust_policy.pinned_ed25519_public_key_hex is not None
+    )
+    if need_sig:
+        if not trust_policy.pinned_ed25519_public_key_hex:
+            raise UpdateSecurityError("已开启强制独立签名校验，但未配置固定 Ed25519 公钥。")
+        if signature_asset is None:
+            raise UpdateSecurityError(
+                "安全拦截：该 Release 缺少 SHA256SUMS.txt.sig 独立签名，无法确认发布者真实性。"
+            )
 
     safe_dest_dir = reject_unsafe_path(dest_dir, allow_missing=True).resolve()
     safe_dest_dir.mkdir(parents=True, exist_ok=True)
@@ -611,6 +690,30 @@ def download_and_verify_release_asset(
             )
             if c_status != 200:
                 raise UpdateError(f"下载 SHA256SUMS.txt 失败（HTTP {c_status}）。")
+
+            # R2：离线 Ed25519 独立签名校验（在下载主安装包前即可验证清单真实性）
+            if need_sig and signature_asset is not None:
+                s_status, s_bytes = _stream_get_bytes(
+                    client,
+                    signature_asset.download_url,
+                    max_bytes=MAX_SIGNATURE_BYTES,
+                    headers={"User-Agent": f"{APP_NAME}/{__version__}"},
+                )
+                if s_status != 200:
+                    raise UpdateSecurityError(
+                        f"下载独立签名文件 SHA256SUMS.txt.sig 失败（HTTP {s_status}）。"
+                    )
+                sig_bytes = _parse_detached_ed25519_signature(s_bytes)
+                pub_hex = trust_policy.pinned_ed25519_public_key_hex or ""
+                try:
+                    pub_bytes = bytes.fromhex(pub_hex.strip())
+                except ValueError as exc:
+                    raise UpdateSecurityError("固定 Ed25519 公钥格式非法。") from exc
+                if not ed25519_verify(pub_bytes, c_bytes, sig_bytes):
+                    raise UpdateSecurityError(
+                        "安全拦截：SHA256SUMS.txt 独立 Ed25519 签名验证不通过，拒绝下载与安装！"
+                    )
+
             sums = parse_sha256sums(c_bytes.decode("utf-8"))
             expected_sha = sums.get(safe_name)
             if not expected_sha:
@@ -631,6 +734,13 @@ def download_and_verify_release_asset(
                 f"更新包 SHA-256 校验失败（期望 {expected_sha[:12]}…，"
                 f"实际 {actual_sha[:12]}…），已销毁。"
             )
+
+        # R2：可选 Windows 原生 Authenticode（WinVerifyTrust）可执行文件签名校验
+        if trust_policy.require_authenticode and safe_name.lower().endswith(".exe"):
+            auth_res = verify_authenticode_win32(part_path)
+            if not auth_res.trusted:
+                raise UpdateSecurityError(f"安全拦截：{auth_res.message}")
+
         part_path.replace(final_path)
         return final_path
     except Exception:
@@ -685,30 +795,91 @@ def sync_git_workspace(project_root: Path) -> UpdateApplyResult:
     )
 
 
-def _safe_extract_zip(zip_path: Path, target_dir: Path) -> Path:
-    """安全解压便携更新包：拦截目录穿越、绝对路径与符号链接。"""
+def _safe_extract_zip(
+    zip_path: Path,
+    target_dir: Path,
+    *,
+    max_entries: int = MAX_PORTABLE_ZIP_ENTRIES,
+    max_single_file_bytes: int = MAX_PORTABLE_SINGLE_FILE_BYTES,
+    max_total_bytes: int = MAX_PORTABLE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_PORTABLE_COMPRESSION_RATIO,
+) -> Path:
+    """安全流式解压便携更新包（R3）：拦截目录穿越、符号链接与多维度 ZIP 炸弹。"""
     if target_dir.exists():
         shutil.rmtree(target_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise UpdateSecurityError(f"更新压缩包包含符号链接 '{info.filename}'，已拦截。")
-            if info.filename.startswith(("/", "\\")) or ":" in info.filename:
-                raise UpdateSecurityError(f"更新压缩包包含非法绝对路径 '{info.filename}'，已拦截。")
-            try:
-                dest = ensure_within_root(target_dir, info.filename)
-            except PathSecurityError as exc:
-                raise UpdateSecurityError(f"更新压缩包存在目录穿越风险：{exc}") from exc
+    total_written = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > max_entries:
+                raise UpdateSecurityError(
+                    f"更新压缩包条目数超出安全上限（{len(infos)} > {max_entries}），疑似 ZIP 炸弹。"
+                )
 
-            if info.is_dir():
-                dest.mkdir(parents=True, exist_ok=True)
-            else:
+            for info in infos:
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise UpdateSecurityError(f"更新压缩包包含符号链接 '{info.filename}'，已拦截。")
+                if info.filename.startswith(("/", "\\")) or ":" in info.filename:
+                    raise UpdateSecurityError(
+                        f"更新压缩包包含非法绝对路径 '{info.filename}'，已拦截。"
+                    )
+                try:
+                    dest = ensure_within_root(target_dir, info.filename)
+                except PathSecurityError as exc:
+                    raise UpdateSecurityError(f"更新压缩包存在目录穿越风险：{exc}") from exc
+
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+
+                if info.file_size > max_single_file_bytes:
+                    raise UpdateSecurityError(
+                        f"更新包单文件 '{info.filename}' 体积超出上限"
+                        f"（>{max_single_file_bytes} 字节）。"
+                    )
+                if info.file_size >= _RATIO_CHECK_MIN_BYTES:
+                    comp_denom = max(1, info.compress_size)
+                    if (info.file_size / comp_denom) > max_compression_ratio:
+                        raise UpdateSecurityError(
+                            f"更新包文件 '{info.filename}' 压缩比异常"
+                            f"（>{max_compression_ratio:.0f}:1），疑似 ZIP 炸弹已拦截。"
+                        )
+
                 dest.parent.mkdir(parents=True, exist_ok=True)
+                file_written = 0
+                comp_denom = max(1, info.compress_size)
                 with zf.open(info, "r") as src_fp, dest.open("wb") as dst_fp:
-                    shutil.copyfileobj(src_fp, dst_fp)
+                    while True:
+                        chunk = src_fp.read(65_536)
+                        if not chunk:
+                            break
+                        file_written += len(chunk)
+                        total_written += len(chunk)
+                        if file_written > max_single_file_bytes:
+                            raise UpdateSecurityError(
+                                f"流式解压拦截：单文件 '{info.filename}' "
+                                f"超出上限（>{max_single_file_bytes} 字节）。"
+                            )
+                        if total_written > max_total_bytes:
+                            raise UpdateSecurityError(
+                                "流式解压拦截：更新包总解压体积超出上限"
+                                f"（>{max_total_bytes} 字节）。"
+                            )
+                        if (
+                            file_written >= _RATIO_CHECK_MIN_BYTES
+                            and (file_written / comp_denom) > max_compression_ratio
+                        ):
+                            raise UpdateSecurityError(
+                                f"流式解压拦截：文件 '{info.filename}' "
+                                f"实际压缩比超出 {max_compression_ratio:.0f}:1。"
+                            )
+                        dst_fp.write(chunk)
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
     return target_dir
 
 
@@ -718,12 +889,23 @@ def stage_portable_zip_update(
     install_root: Path,
     temp_root: Path,
     launch_swapper: bool = True,
+    max_entries: int = MAX_PORTABLE_ZIP_ENTRIES,
+    max_single_file_bytes: int = MAX_PORTABLE_SINGLE_FILE_BYTES,
+    max_total_bytes: int = MAX_PORTABLE_TOTAL_BYTES,
+    max_compression_ratio: float = MAX_PORTABLE_COMPRESSION_RATIO,
 ) -> UpdateApplyResult:
     """安全解压便携 ZIP 并准备脱离进程的自替换脚本（绝不触碰用户数据库目录）。"""
     safe_install = reject_unsafe_path(install_root, allow_missing=False).resolve()
     safe_temp = reject_unsafe_path(temp_root, allow_missing=True).resolve()
     stage_dir = safe_temp / "portable_update_stage"
-    _safe_extract_zip(zip_path, stage_dir)
+    _safe_extract_zip(
+        zip_path,
+        stage_dir,
+        max_entries=max_entries,
+        max_single_file_bytes=max_single_file_bytes,
+        max_total_bytes=max_total_bytes,
+        max_compression_ratio=max_compression_ratio,
+    )
 
     # 定位解压后的顶层目录（含 SilverPalace-Toolkit.exe 与 app/）
     payload_root = stage_dir
@@ -789,6 +971,7 @@ def apply_update_result(
     check_result: UpdateCheckResult,
     *,
     paths: AppPaths,
+    trust_policy: UpdateTrustPolicy = DEFAULT_TRUST_POLICY,
     transport: httpx.BaseTransport | None = None,
     on_progress: ProgressFn | None = None,
     cancel_check: CancelFn | None = None,
@@ -806,6 +989,8 @@ def apply_update_result(
         verified_exe = download_and_verify_release_asset(
             asset=check_result.installer_asset,
             checksums_asset=check_result.checksums_asset,
+            signature_asset=check_result.signature_asset,
+            trust_policy=trust_policy,
             dest_dir=updates_dir,
             transport=transport,
             on_progress=on_progress,
@@ -815,7 +1000,7 @@ def apply_update_result(
             return launch_verified_installer(verified_exe)
         return UpdateApplyResult(
             mode="installer_launched",
-            message=f"安装包 {verified_exe.name} 已下载并通过 SHA-256 校验。",
+            message=f"安装包 {verified_exe.name} 已下载并通过完整性校验。",
             requires_restart=True,
             downloaded_file=verified_exe,
         )
@@ -824,6 +1009,8 @@ def apply_update_result(
         verified_zip = download_and_verify_release_asset(
             asset=check_result.portable_asset,
             checksums_asset=check_result.checksums_asset,
+            signature_asset=check_result.signature_asset,
+            trust_policy=trust_policy,
             dest_dir=updates_dir,
             transport=transport,
             on_progress=on_progress,

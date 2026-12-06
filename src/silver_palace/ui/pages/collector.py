@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, ComboBox, InfoBar, LineEdit, PrimaryPushButton, PushButton
+from qfluentwidgets import CheckBox, ComboBox, LineEdit, PrimaryPushButton, PushButton
 
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import (
@@ -50,6 +50,8 @@ from silver_palace.models.schema import (
     utc_now_iso8601,
 )
 from silver_palace.paths import PathSecurityError
+from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
+from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner
@@ -93,7 +95,8 @@ class CollectorInterface(QScrollArea):
         res_title = QLabel("通过链接或游戏缓存同步")
         res_title.setObjectName("SectionTitle")
         self.auto_clipboard_checkbox = CheckBox("切回窗口自动识别剪贴板链接")
-        self.auto_clipboard_checkbox.setChecked(True)
+        # R6：默认关闭自动剪贴板读取，需用户显式勾选开启（仍可随时手动点击「读取剪贴板」）
+        self.auto_clipboard_checkbox.setChecked(False)
         res_header.addWidget(res_title)
         res_header.addStretch(1)
         res_header.addWidget(self.auto_clipboard_checkbox)
@@ -248,6 +251,7 @@ class CollectorInterface(QScrollArea):
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+        enforce_plain_text_labels(self)
         self._refresh_config_state()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802

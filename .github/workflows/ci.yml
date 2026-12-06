@@ -5,15 +5,18 @@ on:
     branches: ["main", "master"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
           enable-cache: true
 
@@ -25,6 +28,13 @@ jobs:
 
       - name: Verify uv.lock integrity
         run: uv lock --check
+
+      - name: Audit locked runtime dependencies for known vulnerabilities
+        shell: pwsh
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-emit-project --output-file requirements-audit.txt
+          uv run --with pip-audit pip-audit -r requirements-audit.txt --progress-spinner off
+          Remove-Item -Path requirements-audit.txt -Force -ErrorAction SilentlyContinue
 
       - name: Ruff lint & format check
         run: |

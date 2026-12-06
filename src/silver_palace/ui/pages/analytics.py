@@ -16,6 +16,7 @@ from qfluentwidgets import CheckBox, Pivot, PrimaryPushButton, SpinBox
 
 from silver_palace.gacha.stats import plan_pulls
 from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
+from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import (
@@ -156,6 +157,7 @@ class GachaAnalyticsInterface(QScrollArea):
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+        enforce_plain_text_labels(self)
         self._refresh_view()
 
     def select_pool(self, pool_type: PoolType) -> None:

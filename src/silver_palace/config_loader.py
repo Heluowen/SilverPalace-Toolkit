@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import shutil
 import stat
 import tempfile
@@ -410,13 +411,32 @@ class CacheDiscoveryConfig(BaseModel):
     )
 
 
+_NESTED_QUANTIFIER_RE = re.compile(
+    r"\([^()]*[+*][^()]*\)\s*[+*{]|\([^()]*\{\d+,\d*\}[^()]*\)\s*[+*{]"
+)
+_BACKREF_RE = re.compile(r"\\[1-9]")
+
+
 class UrlExtractionConfig(BaseModel):
-    """授权 URL 提取与脱敏键配置。"""
+    """授权 URL 提取与脱敏键配置（含 R7 正则长度与 ReDoS 复杂度静态校验）。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    url_pattern: str = Field(min_length=1)
+    url_pattern: str = Field(min_length=1, max_length=512)
     redact_query_keys: list[str] = Field(min_length=1)
+
+    @field_validator("url_pattern")
+    @classmethod
+    def _validate_safe_regex(cls, pattern: str) -> str:
+        if _NESTED_QUANTIFIER_RE.search(pattern) or _BACKREF_RE.search(pattern):
+            raise ValueError(
+                "url_pattern 包含可能导致回溯灾难（ReDoS）的嵌套量词或反向引用，已被拒绝。"
+            )
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"url_pattern 不是合法正则表达式：{exc}") from exc
+        return pattern
 
 
 class PaginationConfig(BaseModel):

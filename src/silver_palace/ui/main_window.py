@@ -14,6 +14,7 @@ from silver_palace.ui.pages.dashboard import DashboardInterface
 from silver_palace.ui.pages.history import HistoryInterface
 from silver_palace.ui.pages.luck_report import LuckReportInterface
 from silver_palace.ui.pages.settings import SettingsInterface
+from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.scaling import ThemeMode
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import DARK_PALETTE, LIGHT_PALETTE
@@ -96,6 +97,7 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         )
 
         self.navigationInterface.setExpandWidth(205)
+        enforce_plain_text_labels(self)
         self.state.navigate_requested.connect(self.navigate_to)
         self.state.theme_changed.connect(self._on_theme_changed)
         self._on_theme_changed()

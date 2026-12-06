@@ -13,9 +13,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox, InfoBar, PrimaryPushButton, PushButton
+from qfluentwidgets import ComboBox, PrimaryPushButton, PushButton
 
 from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
+from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
+from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import KpiCard, PoolProgressCard, PreviewNoticeBanner
@@ -151,6 +153,7 @@ class DashboardInterface(QScrollArea):
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+        enforce_plain_text_labels(self)
         self._refresh_accounts()
         self._refresh_view()
 

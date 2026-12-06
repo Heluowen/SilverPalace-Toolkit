@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
@@ -27,7 +26,6 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     CheckBox,
     ComboBox,
-    InfoBar,
     LineEdit,
     PrimaryPushButton,
     PushButton,
@@ -44,6 +42,8 @@ from silver_palace.models.schema import (
     format_in_server_timezone,
 )
 from silver_palace.sharing.item_icons import IconRegistry
+from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
+from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner, pil_to_qpixmap
@@ -131,6 +131,7 @@ class _BatchEditDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        enforce_plain_text_labels(self)
 
     def build_updates(self, state: AppState) -> dict[str, Any]:
         updates: dict[str, Any] = {}
@@ -338,6 +339,7 @@ class HistoryInterface(QScrollArea):
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+        enforce_plain_text_labels(self)
 
     def _on_config_reloaded(self, *_: object) -> None:
         self._icon_cache.clear()
@@ -682,17 +684,15 @@ class HistoryInterface(QScrollArea):
         preview_str = "、".join(preview_names)
         if len(ids) > 3:
             preview_str += f" 等 {len(ids)} 条"
-        reply = QMessageBox.question(
+        if not ask_plain_question(
             self,
             "确认批量删除破幕记录",
             (
                 f"确定要删除已选中的 {len(ids)} 条破幕记录吗？（{preview_str}）\n\n"
-                "提示：删除操作将写入撤销快照，如误删可立即点击「原子一步撤销」完整还原。"
+                "提示：删除操作将写入撤销快照，如误删可立即点击「撤销上一步」完整还原。"
             ),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+            default_yes=False,
+        ):
             return
         self.apply_batch_delete(ids)
 

@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QMessageBox,
     QProgressBar,
     QScrollArea,
     QTableWidgetItem,
@@ -26,7 +25,6 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import (
     ComboBox,
-    InfoBar,
     LineEdit,
     PrimaryPushButton,
     PushButton,
@@ -43,6 +41,8 @@ from silver_palace.config_loader import (
 from silver_palace.models.database import BackupValidationError, DatabaseError
 from silver_palace.models.schema import ALL_POOL_TYPES, RegionType
 from silver_palace.paths import PathSecurityError
+from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
+from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.scaling import (
     SUPPORTED_SCALE_FACTORS,
     ThemeMode,
@@ -318,6 +318,7 @@ class SettingsInterface(QScrollArea):
 
         self._sync_ui_controls()
         self._apply_theme()
+        enforce_plain_text_labels(self)
         self._refresh_rules_table()
 
     def _sync_ui_controls(self) -> None:
@@ -588,19 +589,27 @@ class SettingsInterface(QScrollArea):
         if res is None or not res.has_update or self._is_update_busy():
             return
 
-        mode_hint = (
-            "将从 GitHub 快进拉取最新代码（不会修改您的本地抽卡数据库）。"
-            if res.update_channel == "git_main"
-            else "将下载官方安装包并通过 SHA-256 完整性校验，升级前会自动备份本地数据库。"
-        )
-        reply = QMessageBox.question(
+        if res.update_channel == "git_main":
+            mode_hint = (
+                "将调用本机 git 执行快进同步（git pull --ff-only origin main，依赖本机 Git 配置），"
+                "不会修改您的抽卡数据库；如需更强隔离建议下载官方 Release 安装包。"
+            )
+        elif res.signature_asset is not None:
+            mode_hint = (
+                "将下载官方安装包并执行独立签名（Ed25519）与 SHA-256 双重校验，"
+                "升级前会自动备份本地数据库。"
+            )
+        else:
+            mode_hint = (
+                "将下载安装包并通过 SHA-256 完整性校验，升级前会自动备份本地数据库。\n"
+                "安全提示：当前 Release 尚未附带独立离线签名文件，请确认该发布来源可信后再继续。"
+            )
+        if not ask_plain_question(
             self,
             "确认同步最新版本",
             f"即将更新至 {res.latest_version}。\n\n{mode_hint}\n是否立即开始？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.Yes,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+            default_yes=True,
+        ):
             return
 
         # 更新前自动执行一次数据库热备份，确保玩家数据万无一失

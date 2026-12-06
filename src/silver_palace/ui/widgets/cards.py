@@ -22,6 +22,7 @@ from silver_palace.config_loader import ConfigBundle
 from silver_palace.gacha.stats import GoldPullEvent, PoolStats
 from silver_palace.paths import AppPaths
 from silver_palace.sharing.item_icons import IconRegistry
+from silver_palace.ui.safe_text import enforce_plain_text_labels, make_plain_label
 from silver_palace.ui.theme import DARK_PALETTE, VictoriaPalette
 
 
@@ -41,7 +42,7 @@ class PreviewNoticeBanner(QFrame):
         self.setObjectName("PreviewBanner")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
-        self._label = QLabel("【预览数据】当前卡池规则来自公测前瞻，待公测后更新校准。")
+        self._label = make_plain_label("【预览数据】当前卡池规则来自公测前瞻，待公测后更新校准。")
         self._label.setWordWrap(True)
         layout.addWidget(self._label)
 
@@ -72,10 +73,10 @@ class KpiCard(QFrame):
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(4)
 
-        self._title_lbl = QLabel(title)
+        self._title_lbl = make_plain_label(title)
         self._title_lbl.setObjectName("MutedText")
-        self._value_lbl = QLabel(value)
-        self._sub_lbl = QLabel(subtitle)
+        self._value_lbl = make_plain_label(value)
+        self._sub_lbl = make_plain_label(subtitle)
         self._sub_lbl.setObjectName("MutedText")
 
         layout.addWidget(self._title_lbl)
@@ -162,19 +163,19 @@ class PoolProgressCard(QFrame):
         layout.setSpacing(6)
 
         top = QHBoxLayout()
-        self._name_lbl = QLabel(pool_title)
-        self._badge_lbl = QLabel("")
+        self._name_lbl = make_plain_label(pool_title)
+        self._badge_lbl = make_plain_label("")
         self._badge_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         top.addWidget(self._name_lbl)
         top.addStretch(1)
         top.addWidget(self._badge_lbl)
 
-        self._meta_lbl = QLabel("总计 0 抽 · 5★ 0 · 暂无五星")
+        self._meta_lbl = make_plain_label("总计 0 抽 · 5★ 0 · 暂无五星")
         self._meta_lbl.setObjectName("MutedText")
 
         bar_row = QHBoxLayout()
         self._bar = _SmoothProgressBar()
-        self._pity_lbl = QLabel("0/80")
+        self._pity_lbl = make_plain_label("0/80")
         self._pity_lbl.setMinimumWidth(56)
         self._pity_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         bar_row.addWidget(self._bar, 1)
@@ -254,7 +255,7 @@ class PullSequenceBar(QFrame):
     ) -> None:
         self._clear_rows()
         if not events:
-            empty = QLabel("该卡池暂无五星出金记录")
+            empty = make_plain_label("该卡池暂无五星出金记录")
             empty.setObjectName("MutedText")
             self._rows_box.addWidget(empty)
             return
@@ -271,7 +272,7 @@ class PullSequenceBar(QFrame):
             elif ev.is_rate_up is False:
                 up_tag = " [常驻]"
 
-            name_lbl = QLabel(f"{ev.item_name}{up_tag}")
+            name_lbl = make_plain_label(f"{ev.item_name}{up_tag}")
             name_lbl.setMinimumWidth(140)
             name_lbl.setMaximumWidth(200)
             name_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 12px;")
@@ -287,7 +288,7 @@ class PullSequenceBar(QFrame):
             bar = _SmoothProgressBar(palette=palette)
             bar.set_progress(ratio, color_hex, palette)
 
-            pulls_lbl = QLabel(f"{ev.pulls_used} 抽")
+            pulls_lbl = make_plain_label(f"{ev.pulls_used} 抽")
             pulls_lbl.setMinimumWidth(52)
             pulls_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             pulls_lbl.setStyleSheet(f"color: {color_hex}; font-size: 12px; font-weight: 700;")
@@ -336,7 +337,7 @@ class RosterWallWidget(QFrame):
     ) -> None:
         self._clear_grid()
         if not events:
-            empty = QLabel("当前卡池暂无五星持有记录")
+            empty = make_plain_label("当前卡池暂无五星持有记录")
             empty.setObjectName("MutedText")
             self._grid.addWidget(empty, 0, 0)
             return
@@ -386,7 +387,7 @@ class RosterWallWidget(QFrame):
             if len(short_name) > 8:
                 short_name = short_name[:7] + "…"
             caption = f"{short_name} ×{count}" if count > 1 else short_name
-            txt_lbl = QLabel(caption)
+            txt_lbl = make_plain_label(caption)
             txt_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             txt_lbl.setStyleSheet(
                 f"color: {palette.silver}; background: transparent; border: none; "
@@ -396,3 +397,4 @@ class RosterWallWidget(QFrame):
             tile_layout.addWidget(pic_lbl)
             tile_layout.addWidget(txt_lbl)
             self._grid.addWidget(tile, idx // cols, idx % cols)
+        enforce_plain_text_labels(self._grid_host)

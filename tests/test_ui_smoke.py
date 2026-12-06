@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtWidgets import QAbstractItemView
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QAbstractItemView, QLabel
 
 from silver_palace.app import create_main_window
 from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
 from silver_palace.paths import AppPaths
+from silver_palace.ui.safe_text import SafeInfoBar
 from silver_palace.ui.scaling import (
     SUPPORTED_SCALE_FACTORS,
     apply_startup_scaling,
@@ -89,6 +91,22 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     for route in window.page_keys:
         window.navigate_to(route)
         qtbot.wait(10)
+
+    # R1：验证主窗口全部 QLabel 与 SafeInfoBar 均锁定 PlainText，杜绝富文本/HTML 注入
+    for lbl in window.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    safe_bar = SafeInfoBar.warning(
+        title="<b>HTML</b>",
+        content='<img src="file:///C:/nonexistent.png">测试',
+        parent=window,
+        duration=100,
+    )
+    assert safe_bar.titleLabel.textFormat() == Qt.TextFormat.PlainText
+    assert safe_bar.contentLabel.textFormat() == Qt.TextFormat.PlainText
+    safe_bar.close()
+
+    # R6：剪贴板自动识别默认关闭，需用户主动勾选
+    assert window.collector_page.auto_clipboard_checkbox.isChecked() is False
 
     # 验证采集页默认关闭态（api_profile.enabled=False）、零内存读取入口，
     # 且严格保持顺序：HTTP/URL 链接同步（第一）-> 手动补录（中间）-> 导入/导出 JSON（最后）
@@ -320,11 +338,13 @@ def test_multi_dpi_scale_factors_offscreen_geometry_integrity(
 import sys
 from pathlib import Path
 from PySide6.QtWidgets import QApplication
-from PySide6.QtWidgets import QAbstractItemView
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QAbstractItemView, QLabel
 
 from silver_palace.app import create_main_window
 from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
 from silver_palace.paths import AppPaths
+from silver_palace.ui.safe_text import SafeInfoBar
 
 app = QApplication(sys.argv)
 paths = AppPaths.create(project_root=Path(sys.argv[1]), data_dir=Path(sys.argv[2]))

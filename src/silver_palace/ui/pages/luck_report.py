@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, InfoBar, PrimaryPushButton, PushButton
+from qfluentwidgets import CheckBox, PrimaryPushButton, PushButton
 
 from silver_palace.gacha.luck_engine import LuckReport
 from silver_palace.paths import PathSecurityError
@@ -24,6 +24,8 @@ from silver_palace.sharing.gacha_card import (
     render_gacha_dossier,
     save_clean_png,
 )
+from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
+from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner, pil_to_qpixmap
@@ -148,6 +150,7 @@ class LuckReportInterface(QScrollArea):
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+        enforce_plain_text_labels(self)
         self._on_data_refreshed()
 
     @property
