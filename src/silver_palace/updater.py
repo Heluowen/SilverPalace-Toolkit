@@ -52,8 +52,10 @@ MAX_PORTABLE_TOTAL_BYTES: Final[int] = 512 * 1024 * 1024
 MAX_PORTABLE_COMPRESSION_RATIO: Final[float] = 50.0
 _RATIO_CHECK_MIN_BYTES: Final[int] = 1024 * 1024
 
-# R2：维护者离线 Ed25519 签名公钥锚点（由 scripts.sign_release keygen 生成并填入后强制验签）
-PINNED_RELEASE_ED25519_PUBKEY_HEX: Final[str | None] = None
+# R2：维护者离线 Ed25519 签名公钥锚点（私钥离线保管于本机及 GitHub Secret，客户端强制验签）
+PINNED_RELEASE_ED25519_PUBKEY_HEX: Final[str | None] = (
+    "20749f860e39fbd3e9f6130788dce1627439825956290056c1a639483766c09f"
+)
 
 _SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
@@ -85,10 +87,10 @@ class ReleaseAsset:
 
 @dataclass(frozen=True, slots=True)
 class UpdateTrustPolicy:
-    """更新源真实性信任策略（R2）：支持离线 Ed25519 独立清单签名与 Windows Authenticode 双锚点。"""
+    """更新源真实性信任策略（R2）：默认强制校验离线 Ed25519 独立签名，支持叠加 Authenticode。"""
 
     pinned_ed25519_public_key_hex: str | None = PINNED_RELEASE_ED25519_PUBKEY_HEX
-    require_detached_signature: bool = False
+    require_detached_signature: bool = True
     require_authenticode: bool = False
 
 
@@ -586,6 +588,7 @@ def check_github_updates(
             installer_asset=installer_asset,
             portable_asset=portable_asset,
             checksums_asset=checksums_asset,
+            signature_asset=signature_asset,
             local_commit=local_commit,
             remote_commit=remote_commit,
             remote_commit_message=remote_commit_msg,

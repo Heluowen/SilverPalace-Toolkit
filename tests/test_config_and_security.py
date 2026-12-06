@@ -645,12 +645,15 @@ def test_security_audit_hardening_r1_r4_r7() -> None:
     """R1/R4/R7 安全审计防回归：页面禁用原生 InfoBar/QMessageBox、CI 固定 SHA、ReDoS 正则拦截。"""
     repo_root = Path(__file__).resolve().parents[1]
 
-    # R1：所有 UI 页面严禁直接导入 qfluentwidgets.InfoBar 或调用 QMessageBox.question
-    for page_file in (repo_root / "src" / "silver_palace" / "ui" / "pages").glob("*.py"):
-        text = page_file.read_text(encoding="utf-8")
-        assert "QMessageBox.question(" not in text, f"{page_file.name} 应改用 ask_plain_question"
+    # R1：全仓源码（除 safe_text.py）严禁直调 QMessageBox 快捷弹窗或原生 qfluentwidgets.InfoBar
+    raw_msgbox_re = re.compile(r"\bQMessageBox\.(question|critical|warning|information)\s*\(")
+    for py_file in (repo_root / "src" / "silver_palace").rglob("*.py"):
+        if py_file.name == "safe_text.py":
+            continue
+        text = py_file.read_text(encoding="utf-8")
+        assert not raw_msgbox_re.search(text), f"{py_file.name} 应改用 safe_text 纯文本弹窗封装"
         assert not re.search(r"from\s+qfluentwidgets\s+import[^#\n]*\bInfoBar\b", text), (
-            f"{page_file.name} 应改用 SafeInfoBar 防止富文本注入"
+            f"{py_file.name} 应改用 SafeInfoBar 防止富文本注入"
         )
 
     # R4：GitHub Actions 全部 uses 引用必须锁定 40 位十六进制 Commit SHA

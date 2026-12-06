@@ -6,7 +6,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from silver_palace import APP_NAME
 from silver_palace.config_loader import ConfigValidationError, load_config_bundle
@@ -14,6 +14,7 @@ from silver_palace.models.database import Database
 from silver_palace.models.migrations import DatabaseMigrationError, FutureSchemaVersionError
 from silver_palace.paths import AppPaths, PathSecurityError, ensure_user_dirs
 from silver_palace.ui.main_window import MainWindow
+from silver_palace.ui.safe_text import show_plain_critical
 from silver_palace.ui.scaling import ThemeMode, apply_startup_scaling
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import apply_fluent_theme
@@ -84,13 +85,13 @@ def launch_desktop_app(
         if smoke_test:
             print(f"[{APP_NAME}] 数据库版本过高：{exc}", file=sys.stderr)
         else:
-            QMessageBox.critical(None, f"{APP_NAME} — 数据库版本过高", str(exc))
+            show_plain_critical(None, f"{APP_NAME} — 数据库版本过高", str(exc))
         return 3
     except (ConfigValidationError, DatabaseMigrationError, RuntimeError) as exc:
         if smoke_test:
             print(f"[{APP_NAME}] 启动校验失败：{exc}", file=sys.stderr)
         else:
-            QMessageBox.critical(None, f"{APP_NAME} — 启动校验失败", str(exc))
+            show_plain_critical(None, f"{APP_NAME} — 启动校验失败", str(exc))
         return 4
 
     if smoke_test:

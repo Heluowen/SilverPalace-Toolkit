@@ -42,6 +42,19 @@ jobs:
       - name: Build SilverPalace-Toolkit.exe, portable ZIP, Setup.exe and SHA256SUMS.txt
         run: uv run python -m scripts.build_exe
 
+      - name: Sign SHA256SUMS.txt with offline Ed25519 secret and verify against pinned public key
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          RELEASE_ED25519_SEED: ${{ secrets.RELEASE_ED25519_SEED }}
+        run: |
+          if (-not $env:RELEASE_ED25519_SEED) {
+            Write-Error "缺少 GitHub Secret RELEASE_ED25519_SEED，无法为 SHA256SUMS.txt 签发独立 Ed25519 签名（R2 强制门禁）。"
+            exit 1
+          }
+          uv run python -m scripts.sign_release sign dist/SHA256SUMS.txt --key-env RELEASE_ED25519_SEED
+          uv run python -m scripts.sign_release verify dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey-from-updater
+
       - name: Smoke test frozen SilverPalace.exe & SilverPalace-Toolkit.exe
         shell: pwsh
         env:
@@ -64,6 +77,7 @@ jobs:
             dist/*-win64-portable.zip
             dist/*-win64-Setup.exe
             dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.sig
 
       - name: Upload release assets
         if: startsWith(github.ref, 'refs/tags/v')
@@ -74,4 +88,4 @@ jobs:
             dist/*-win64-Setup.exe
             dist/SHA256SUMS.txt
             dist/SHA256SUMS.txt.sig
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true

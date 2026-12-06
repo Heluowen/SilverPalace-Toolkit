@@ -71,7 +71,9 @@ def show_safe_infobar(
     bar.content = content
     bar.titleLabel.setText(title)
     bar.contentLabel.setText(content)
-    bar._adjustText()
+    adjust = getattr(bar, "_adjustText", None)
+    if callable(adjust):
+        adjust()
     bar.show()
     return bar
 
@@ -146,3 +148,18 @@ def ask_plain_question(
         QMessageBox.StandardButton.Yes if default_yes else QMessageBox.StandardButton.No
     )
     return box.exec() == int(QMessageBox.StandardButton.Yes)
+
+
+def show_plain_critical(
+    parent: QWidget | None,
+    title: str,
+    text: str,
+) -> None:
+    """弹出强制 PlainText 的严重错误提示框，防止配置或异常消息触发富文本解析。"""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Critical)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    box.exec()

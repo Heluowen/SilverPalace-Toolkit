@@ -32,9 +32,11 @@ jobs:
       - name: Audit locked runtime dependencies for known vulnerabilities
         shell: pwsh
         run: |
-          uv export --frozen --no-dev --no-hashes --no-emit-project --output-file requirements-audit.txt
-          uv run --with pip-audit pip-audit -r requirements-audit.txt --progress-spinner off
+          uv export --frozen --no-dev --no-emit-project --quiet --output-file requirements-audit.txt
+          uv run --no-project --with pip-audit pip-audit --disable-pip --require-hashes -r requirements-audit.txt --progress-spinner off
+          $auditCode = $LASTEXITCODE
           Remove-Item -Path requirements-audit.txt -Force -ErrorAction SilentlyContinue
+          if ($auditCode -ne 0) { exit $auditCode }
 
       - name: Ruff lint & format check
         run: |

@@ -21,6 +21,8 @@ from silver_palace.crypto_ed25519 import (
 )
 from silver_palace.paths import AppPaths
 from silver_palace.updater import (
+    DEFAULT_TRUST_POLICY,
+    PINNED_RELEASE_ED25519_PUBKEY_HEX,
     ReleaseAsset,
     UpdateError,
     UpdateSecurityError,
@@ -129,9 +131,14 @@ def test_check_release_download_sha256_verify_and_tamper_rejection(tmp_path: Pat
 
     progress_seen: list[tuple[int, int]] = []
     paths = AppPaths.create(project_root=tmp_path, data_dir=tmp_path / "data")
+    sha_only_policy = UpdateTrustPolicy(
+        pinned_ed25519_public_key_hex=None,
+        require_detached_signature=False,
+    )
     applied = apply_update_result(
         check,
         paths=paths,
+        trust_policy=sha_only_policy,
         transport=transport,
         on_progress=lambda dl, tot: progress_seen.append((dl, tot)),
         launch_external=False,
@@ -140,6 +147,19 @@ def test_check_release_download_sha256_verify_and_tamper_rejection(tmp_path: Pat
     assert applied.downloaded_file is not None and applied.downloaded_file.is_file()
     assert applied.downloaded_file.read_bytes() == setup_bytes
     assert progress_seen[-1] == (len(setup_bytes), len(setup_bytes))
+
+    # 默认信任策略已强制启用 Ed25519 独立签名（fail-closed），未附带 .sig 时直接拦截
+    assert DEFAULT_TRUST_POLICY.require_detached_signature is True
+    pinned_hex = PINNED_RELEASE_ED25519_PUBKEY_HEX
+    assert pinned_hex is not None
+    assert len(bytes.fromhex(pinned_hex)) == 32
+    with pytest.raises(UpdateSecurityError, match=r"SHA256SUMS\.txt\.sig"):
+        apply_update_result(
+            check,
+            paths=paths,
+            transport=transport,
+            launch_external=False,
+        )
 
     # 篡改文件字节 -> SHA-256 校验必须拦截并清理残留 .part 文件
     def _tampered_github(request: httpx.Request) -> httpx.Response:
@@ -152,6 +172,7 @@ def test_check_release_download_sha256_verify_and_tamper_rejection(tmp_path: Pat
         download_and_verify_release_asset(
             asset=check.installer_asset,
             checksums_asset=check.checksums_asset,
+            trust_policy=sha_only_policy,
             dest_dir=bad_dir,
             transport=httpx.MockTransport(_tampered_github),
         )
@@ -167,6 +188,7 @@ def test_check_release_download_sha256_verify_and_tamper_rejection(tmp_path: Pat
         download_and_verify_release_asset(
             asset=check.installer_asset,
             checksums_asset=check.checksums_asset,
+            trust_policy=sha_only_policy,
             dest_dir=bad_dir,
             transport=httpx.MockTransport(_evil_redirect),
         )
