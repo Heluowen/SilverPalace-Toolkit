@@ -12,6 +12,7 @@ import pytest
 from PySide6.QtWidgets import QAbstractItemView
 
 from silver_palace.app import create_main_window
+from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
 from silver_palace.paths import AppPaths
 from silver_palace.ui.scaling import (
     SUPPORTED_SCALE_FACTORS,
@@ -104,7 +105,18 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     mock_cache = tmp_path / "mock_game" / "webCaches" / "Cache" / "Cache_Data" / "data_2"
     mock_cache.parent.mkdir(parents=True)
     mock_cache.write_bytes(b"mock_webview_cache_data")
-    window.collector_page.cache_path_edit.setText(str(tmp_path / "mock_game"))
+    mock_exe = tmp_path / "mock_game" / "SilverPalace.exe"
+    mock_exe.write_bytes(b"MZ")
+    located = window.collector_page.auto_locate_game_action(
+        window_provider=lambda: [
+            VisibleWindowInfo(hwnd=88, pid=77777, title="白银之城", executable_path=mock_exe)
+        ]
+    )
+    assert located is not None
+    assert len(located.cache_files) == 1
+    assert Path(window.collector_page.cache_path_edit.text()).resolve() == (
+        (tmp_path / "mock_game").resolve()
+    )
     assert window.collector_page.probe_cache_path_action() == 1
 
     # 3. 总览页一键导入演示数据 -> 跨页信号联动刷新
@@ -254,6 +266,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import QAbstractItemView
 
 from silver_palace.app import create_main_window
+from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
 from silver_palace.paths import AppPaths
 
 app = QApplication(sys.argv)

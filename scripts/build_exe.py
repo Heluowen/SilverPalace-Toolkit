@@ -140,6 +140,10 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
         "matplotlib",
         "--exclude-module",
         "tkinter",
+        "--hidden-import",
+        "win32com.client",
+        "--hidden-import",
+        "pythoncom",
     ]
     if icon_ico.is_file():
         pyinstaller_cmd.extend(["--icon", str(icon_ico)])

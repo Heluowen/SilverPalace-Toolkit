@@ -31,6 +31,11 @@ from silver_palace.gacha.collectors.file_io import (
     import_csv,
     import_spgf_json,
 )
+from silver_palace.gacha.collectors.window_locator import (
+    GameWindowLocateResult,
+    WindowProvider,
+    locate_game_cache_from_window,
+)
 from silver_palace.models.database import DatabaseError
 from silver_palace.models.schema import (
     ALL_POOL_TYPES,
@@ -96,11 +101,20 @@ class CollectorInterface(QScrollArea):
         url_row.addWidget(self.auth_url_edit, 1)
         url_row.addWidget(self.fetch_url_btn)
 
-        # 1b. 本地游戏缓存路径选择、离线缓存文件探测与一键缓存提取
-        cache_row = QHBoxLayout()
-        cache_row.setSpacing(8)
+        # 1b. 自动定位运行中的游戏窗口 + 本地游戏缓存路径选择与检测
+        cache_input_row = QHBoxLayout()
+        cache_input_row.setSpacing(8)
         self.cache_path_edit = LineEdit()
-        self.cache_path_edit.setPlaceholderText("或选择《白银之城》游戏目录/缓存文件自动提取链接")
+        self.cache_path_edit.setPlaceholderText(
+            "自动定位运行中的游戏窗口，或手动选择游戏目录/缓存文件"
+        )
+        self.auto_locate_btn = PushButton("自动定位游戏窗口")
+        self.auto_locate_btn.clicked.connect(lambda: self.auto_locate_game_action())
+        cache_input_row.addWidget(self.cache_path_edit, 1)
+        cache_input_row.addWidget(self.auto_locate_btn)
+
+        cache_btn_row = QHBoxLayout()
+        cache_btn_row.setSpacing(8)
         self.browse_cache_dir_btn = PushButton("选择游戏目录")
         self.browse_cache_dir_btn.clicked.connect(self._on_browse_cache_dir)
         self.browse_cache_file_btn = PushButton("选择缓存文件")
@@ -110,11 +124,11 @@ class CollectorInterface(QScrollArea):
         self.sync_cache_btn = PushButton("从缓存获取抽卡历史")
         self.sync_cache_btn.clicked.connect(self._on_sync_from_cache)
 
-        cache_row.addWidget(self.cache_path_edit, 1)
-        cache_row.addWidget(self.browse_cache_dir_btn)
-        cache_row.addWidget(self.browse_cache_file_btn)
-        cache_row.addWidget(self.probe_cache_btn)
-        cache_row.addWidget(self.sync_cache_btn)
+        cache_btn_row.addWidget(self.browse_cache_dir_btn)
+        cache_btn_row.addWidget(self.browse_cache_file_btn)
+        cache_btn_row.addWidget(self.probe_cache_btn)
+        cache_btn_row.addWidget(self.sync_cache_btn)
+        cache_btn_row.addStretch(1)
 
         self.progress_lbl = QLabel("")
         self.progress_lbl.setObjectName("MutedText")
@@ -124,7 +138,8 @@ class CollectorInterface(QScrollArea):
         reserved_layout.addWidget(res_title)
         reserved_layout.addWidget(self.reserved_status_lbl)
         reserved_layout.addLayout(url_row)
-        reserved_layout.addLayout(cache_row)
+        reserved_layout.addLayout(cache_input_row)
+        reserved_layout.addLayout(cache_btn_row)
         reserved_layout.addWidget(self.progress_lbl)
         root.addWidget(self.http_sync_card)
 
@@ -438,6 +453,60 @@ class CollectorInterface(QScrollArea):
         )
         if chosen:
             self.cache_path_edit.setText(chosen)
+
+    def auto_locate_game_action(
+        self,
+        *,
+        window_provider: WindowProvider | None = None,
+    ) -> GameWindowLocateResult | None:
+        """检测运行中的《白银之城》游戏窗口并自动填充游戏目录与缓存位置（纯只读）。"""
+        result = locate_game_cache_from_window(
+            self._state.bundle.api_profile,
+            window_provider=window_provider,
+            current_project_root=self._state.paths.project_root,
+        )
+        if result is None:
+            self.progress_lbl.setText(
+                "未检测到运行中的《白银之城》游戏窗口，请先启动游戏后再试，或手动选择目录。"
+            )
+            self.progress_lbl.setVisible(True)
+            InfoBar.warning(
+                title="未检测到游戏窗口",
+                content="请先启动《白银之城》并在游戏内打开一次抽卡记录页后再试。",
+                parent=self,
+                duration=4000,
+            )
+            return None
+
+        self.cache_path_edit.setText(str(result.cache_target_path))
+        if result.cache_files:
+            newest = result.cache_files[0]
+            self.progress_lbl.setText(
+                f"已定位游戏窗口「{result.window_title}」，"
+                f"发现 {len(result.cache_files)} 个缓存文件（最新：{newest.relative_label}）。"
+            )
+            self.progress_lbl.setVisible(True)
+            InfoBar.success(
+                title="已自动定位游戏缓存",
+                content=(
+                    f"已识别「{result.window_title}」并定位 {len(result.cache_files)} 个缓存文件。"
+                ),
+                parent=self,
+                duration=3500,
+            )
+        else:
+            self.progress_lbl.setText(
+                f"已定位游戏窗口「{result.window_title}」目录，但暂未发现缓存文件，"
+                "请先在游戏内打开一次抽卡记录页后再点「检测缓存」。"
+            )
+            self.progress_lbl.setVisible(True)
+            InfoBar.warning(
+                title="已定位游戏目录",
+                content="暂未发现抽卡缓存，建议先在游戏内打开一次抽卡历史页后再检测。",
+                parent=self,
+                duration=4000,
+            )
+        return result
 
     def probe_cache_path_action(self) -> int:
         """纯离线探测所选目录/文件下的候选缓存与日志文件（零网络外联、零读取凭据）。"""

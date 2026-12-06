@@ -391,13 +391,19 @@ class BannersConfig(ConfigMetadataBase):
 
 
 class CacheDiscoveryConfig(BaseModel):
-    """本地只读日志/WebView 缓存发现配置（默认空列表）。"""
+    """本地只读日志/WebView 缓存发现配置（默认空列表，支持窗口与进程关键词定位）。"""
 
     model_config = ConfigDict(extra="forbid")
 
     log_relative_paths: list[str] = Field(default_factory=list)
     webview_cache_relative_paths: list[str] = Field(default_factory=list)
     max_scan_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=128 * 1024 * 1024)
+    window_title_keywords: list[str] = Field(
+        default_factory=lambda: ["白银之城", "Silver Palace", "SilverPalace"]
+    )
+    process_name_keywords: list[str] = Field(
+        default_factory=lambda: ["silverpalace", "silver_palace", "silver-palace"]
+    )
 
 
 class UrlExtractionConfig(BaseModel):

@@ -38,6 +38,11 @@ from silver_palace.gacha.collectors.http_collector import (
     HttpSecurityError,
     PaginationLimitError,
 )
+from silver_palace.gacha.collectors.window_locator import (
+    VisibleWindowInfo,
+    enumerate_visible_windows,
+    locate_game_cache_from_window,
+)
 from silver_palace.models.database import Database
 from silver_palace.models.schema import GachaRecordInput
 from silver_palace.paths import AppPaths
@@ -760,3 +765,99 @@ def test_cache_heuristic_discovery_and_single_file_extraction(tmp_path: Path) ->
     )
     assert res_file.auth_url == res_dir.auth_url
     assert list(temp_dir.glob("*")) == []
+
+
+def test_window_locator_finds_ue5_and_appdata_cache_while_ignoring_browsers_and_self(
+    tmp_path: Path,
+) -> None:
+    """验证纯只读游戏窗口探测：自动排除浏览器/本工具自身，支持 UE5 嵌套路径与 AppData 缓存定位。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    # 1. 构造 UE5 目录结构：.../SilverPalace/Binaries/Win64/SilverPalace-Win64-Shipping.exe
+    ue_root = tmp_path / "InstallDrive" / "SilverPalace"
+    ue_exe = ue_root / "Binaries" / "Win64" / "SilverPalace-Win64-Shipping.exe"
+    ue_exe.parent.mkdir(parents=True)
+    ue_exe.write_bytes(b"MZ_FAKE_EXE")
+
+    cache_file = ue_root / "Saved" / "webcache_4430" / "Cache" / "Cache_Data" / "data_2"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_bytes(b"mock_ue5_webview_cache_bytes")
+
+    # 同时构造会造成误判的浏览器窗口与本工具自身窗口
+    fake_chrome = tmp_path / "Browsers" / "chrome.exe"
+    fake_chrome.parent.mkdir(parents=True)
+    fake_chrome.write_bytes(b"fake")
+    fake_self_dir = tmp_path / "SelfToolkit"
+    fake_self_exe = fake_self_dir / "SilverPalace.exe"
+    fake_self_dir.mkdir(parents=True)
+    fake_self_exe.write_bytes(b"fake")
+
+    fake_windows = [
+        VisibleWindowInfo(
+            hwnd=1001,
+            pid=99001,
+            title="白银之城 抽卡攻略 - Google Chrome",
+            executable_path=fake_chrome,
+        ),
+        VisibleWindowInfo(
+            hwnd=1002,
+            pid=99002,
+            title="SilverPalace-Toolkit v0.1.0 — 白银之城侦探手账",
+            executable_path=fake_self_exe,
+        ),
+        VisibleWindowInfo(
+            hwnd=1003,
+            pid=99003,
+            title="白银之城",
+            executable_path=ue_exe,
+        ),
+    ]
+
+    located = locate_game_cache_from_window(
+        bundle.api_profile,
+        window_provider=lambda: fake_windows,
+        local_appdata_roots=[tmp_path / "EmptyAppData"],
+        current_project_root=fake_self_dir,
+    )
+    assert located is not None
+    assert located.window_title == "白银之城"
+    assert located.pid == 99003
+    assert located.game_root == ue_root.resolve()
+    assert located.cache_target_path == ue_root.resolve()
+    assert len(located.cache_files) == 1
+    assert located.cache_files[0].path == cache_file.resolve()
+
+    # 2. 当游戏安装盘无缓存而缓存落在 %LOCALAPPDATA%\SilverPalace\Saved 下时，自动命中 AppData 缓存
+    cache_file.unlink()
+    appdata_base = tmp_path / "FakeLocalAppData"
+    appdata_cache = (
+        appdata_base / "SilverPalace" / "Saved" / "webcache" / "Cache" / "Cache_Data" / "data_2"
+    )
+    appdata_cache.parent.mkdir(parents=True)
+    appdata_cache.write_bytes(b"appdata_webview_cache")
+
+    located_appdata = locate_game_cache_from_window(
+        bundle.api_profile,
+        window_provider=lambda: [fake_windows[2]],
+        local_appdata_roots=[appdata_base],
+        current_project_root=fake_self_dir,
+    )
+    assert located_appdata is not None
+    assert located_appdata.game_root == ue_root.resolve()
+    assert located_appdata.cache_target_path == (appdata_base / "SilverPalace").resolve()
+    assert len(located_appdata.cache_files) == 1
+    assert located_appdata.cache_files[0].path == appdata_cache.resolve()
+
+    # 3. 无匹配游戏窗口时优雅返回 None，且真实系统枚举不抛异常
+    assert (
+        locate_game_cache_from_window(
+            bundle.api_profile,
+            window_provider=lambda: fake_windows[:2],
+            local_appdata_roots=[],
+            current_project_root=fake_self_dir,
+        )
+        is None
+    )
+    live_windows = enumerate_visible_windows()
+    assert isinstance(live_windows, list)
