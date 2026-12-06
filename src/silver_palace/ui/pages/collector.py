@@ -72,47 +72,66 @@ class CollectorInterface(QScrollArea):
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
 
-        # 1. 导入与导出记录
-        io_card = QFrame()
-        io_card.setObjectName("VictoriaCard")
-        io_layout = QVBoxLayout(io_card)
-        io_layout.setContentsMargins(18, 14, 18, 14)
-        io_layout.setSpacing(10)
+        # 1. 第一种获取方式：HTTP/URL 链接同步与本地游戏缓存提取（P0-02：默认关闭，绝无内存读取）
+        self.http_sync_card = QFrame()
+        self.http_sync_card.setObjectName("VictoriaCard")
+        reserved_layout = QVBoxLayout(self.http_sync_card)
+        reserved_layout.setContentsMargins(18, 14, 18, 14)
+        reserved_layout.setSpacing(10)
 
-        io_title = QLabel("导入与导出记录")
-        io_title.setObjectName("SectionTitle")
+        res_title = QLabel("通过链接或游戏缓存同步")
+        res_title.setObjectName("SectionTitle")
 
-        io_btns = QHBoxLayout()
-        io_btns.setSpacing(10)
-        self.import_spgf_btn = PrimaryPushButton("导入 JSON")
-        self.import_spgf_btn.clicked.connect(self._on_import_spgf)
-        self.export_spgf_btn = PushButton("导出 JSON")
-        self.export_spgf_btn.clicked.connect(self._on_export_spgf)
-        self.import_csv_btn = PushButton("导入 CSV")
-        self.import_csv_btn.clicked.connect(self._on_import_csv)
-        self.export_csv_btn = PushButton("导出 CSV")
-        self.export_csv_btn.clicked.connect(self._on_export_csv)
-        self.demo_btn = PushButton("载入演示数据")
-        self.demo_btn.clicked.connect(self._on_import_demo)
+        self.reserved_status_lbl = QLabel("")
+        self.reserved_status_lbl.setWordWrap(True)
 
-        for btn in (
-            self.import_spgf_btn,
-            self.export_spgf_btn,
-            self.import_csv_btn,
-            self.export_csv_btn,
-            self.demo_btn,
-        ):
-            io_btns.addWidget(btn)
-        io_btns.addStretch(1)
+        # 1a. 粘贴官方 HTTPS 授权 URL 拉取（排在最前）
+        url_row = QHBoxLayout()
+        url_row.setSpacing(10)
+        self.auth_url_edit = LineEdit()
+        self.auth_url_edit.setPlaceholderText("粘贴抽卡记录链接 (HTTP/HTTPS URL)")
+        self.auth_url_edit.setEchoMode(LineEdit.EchoMode.Password)
+        self.fetch_url_btn = PrimaryPushButton("通过链接同步")
+        self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
+        url_row.addWidget(self.auth_url_edit, 1)
+        url_row.addWidget(self.fetch_url_btn)
 
-        io_layout.addWidget(io_title)
-        io_layout.addLayout(io_btns)
-        root.addWidget(io_card)
+        # 1b. 本地游戏缓存路径选择、离线缓存文件探测与一键缓存提取
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(8)
+        self.cache_path_edit = LineEdit()
+        self.cache_path_edit.setPlaceholderText("或选择《白银之城》游戏目录/缓存文件自动提取链接")
+        self.browse_cache_dir_btn = PushButton("选择游戏目录")
+        self.browse_cache_dir_btn.clicked.connect(self._on_browse_cache_dir)
+        self.browse_cache_file_btn = PushButton("选择缓存文件")
+        self.browse_cache_file_btn.clicked.connect(self._on_browse_cache_file)
+        self.probe_cache_btn = PushButton("检测缓存")
+        self.probe_cache_btn.clicked.connect(self.probe_cache_path_action)
+        self.sync_cache_btn = PushButton("从缓存获取抽卡历史")
+        self.sync_cache_btn.clicked.connect(self._on_sync_from_cache)
 
-        # 2. 手动补录卡片（带词典自动补全与自动规范化 item_id）
-        manual_card = QFrame()
-        manual_card.setObjectName("VictoriaCard")
-        manual_layout = QVBoxLayout(manual_card)
+        cache_row.addWidget(self.cache_path_edit, 1)
+        cache_row.addWidget(self.browse_cache_dir_btn)
+        cache_row.addWidget(self.browse_cache_file_btn)
+        cache_row.addWidget(self.probe_cache_btn)
+        cache_row.addWidget(self.sync_cache_btn)
+
+        self.progress_lbl = QLabel("")
+        self.progress_lbl.setObjectName("MutedText")
+        self.progress_lbl.setWordWrap(True)
+        self.progress_lbl.setVisible(False)
+
+        reserved_layout.addWidget(res_title)
+        reserved_layout.addWidget(self.reserved_status_lbl)
+        reserved_layout.addLayout(url_row)
+        reserved_layout.addLayout(cache_row)
+        reserved_layout.addWidget(self.progress_lbl)
+        root.addWidget(self.http_sync_card)
+
+        # 2. 第二种获取方式：手动补录卡片（带词典自动补全与自动规范化 item_id）
+        self.manual_card = QFrame()
+        self.manual_card.setObjectName("VictoriaCard")
+        manual_layout = QVBoxLayout(self.manual_card)
         manual_layout.setContentsMargins(18, 14, 18, 14)
         manual_layout.setSpacing(10)
 
@@ -154,63 +173,44 @@ class CollectorInterface(QScrollArea):
         form.addWidget(self.add_manual_btn, 2, 3)
 
         manual_layout.addLayout(form)
-        root.addWidget(manual_card)
+        root.addWidget(self.manual_card)
 
-        # 3. 本地游戏缓存只读提取与授权 URL 分页采集区（P0-02：默认关闭，绝无内存读取）
-        reserved_card = QFrame()
-        reserved_card.setObjectName("VictoriaCard")
-        reserved_layout = QVBoxLayout(reserved_card)
-        reserved_layout.setContentsMargins(18, 14, 18, 14)
-        reserved_layout.setSpacing(10)
+        # 3. 第三种获取方式：导入与导出 JSON / CSV 记录文件
+        self.file_io_card = QFrame()
+        self.file_io_card.setObjectName("VictoriaCard")
+        io_layout = QVBoxLayout(self.file_io_card)
+        io_layout.setContentsMargins(18, 14, 18, 14)
+        io_layout.setSpacing(10)
 
-        res_title = QLabel("从游戏缓存或链接同步")
-        res_title.setObjectName("SectionTitle")
+        io_title = QLabel("导入与导出记录文件")
+        io_title.setObjectName("SectionTitle")
 
-        self.reserved_status_lbl = QLabel("")
-        self.reserved_status_lbl.setWordWrap(True)
+        io_btns = QHBoxLayout()
+        io_btns.setSpacing(10)
+        self.import_spgf_btn = PrimaryPushButton("导入 JSON")
+        self.import_spgf_btn.clicked.connect(self._on_import_spgf)
+        self.export_spgf_btn = PushButton("导出 JSON")
+        self.export_spgf_btn.clicked.connect(self._on_export_spgf)
+        self.import_csv_btn = PushButton("导入 CSV")
+        self.import_csv_btn.clicked.connect(self._on_import_csv)
+        self.export_csv_btn = PushButton("导出 CSV")
+        self.export_csv_btn.clicked.connect(self._on_export_csv)
+        self.demo_btn = PushButton("载入演示数据")
+        self.demo_btn.clicked.connect(self._on_import_demo)
 
-        # 3a. 本地游戏缓存路径选择、离线缓存文件探测与一键缓存提取
-        cache_row = QHBoxLayout()
-        cache_row.setSpacing(8)
-        self.cache_path_edit = LineEdit()
-        self.cache_path_edit.setPlaceholderText("选择《白银之城》游戏目录或缓存文件")
-        self.browse_cache_dir_btn = PushButton("选择游戏目录")
-        self.browse_cache_dir_btn.clicked.connect(self._on_browse_cache_dir)
-        self.browse_cache_file_btn = PushButton("选择缓存文件")
-        self.browse_cache_file_btn.clicked.connect(self._on_browse_cache_file)
-        self.probe_cache_btn = PushButton("检测缓存")
-        self.probe_cache_btn.clicked.connect(self.probe_cache_path_action)
-        self.sync_cache_btn = PrimaryPushButton("从缓存获取抽卡历史")
-        self.sync_cache_btn.clicked.connect(self._on_sync_from_cache)
+        for btn in (
+            self.import_spgf_btn,
+            self.export_spgf_btn,
+            self.import_csv_btn,
+            self.export_csv_btn,
+            self.demo_btn,
+        ):
+            io_btns.addWidget(btn)
+        io_btns.addStretch(1)
 
-        cache_row.addWidget(self.cache_path_edit, 1)
-        cache_row.addWidget(self.browse_cache_dir_btn)
-        cache_row.addWidget(self.browse_cache_file_btn)
-        cache_row.addWidget(self.probe_cache_btn)
-        cache_row.addWidget(self.sync_cache_btn)
-
-        # 3b. 剪贴板粘贴官方 HTTPS 授权 URL 拉取
-        url_row = QHBoxLayout()
-        url_row.setSpacing(10)
-        self.auth_url_edit = LineEdit()
-        self.auth_url_edit.setPlaceholderText("或粘贴抽卡记录链接")
-        self.auth_url_edit.setEchoMode(LineEdit.EchoMode.Password)
-        self.fetch_url_btn = PushButton("通过链接同步")
-        self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
-        url_row.addWidget(self.auth_url_edit, 1)
-        url_row.addWidget(self.fetch_url_btn)
-
-        self.progress_lbl = QLabel("")
-        self.progress_lbl.setObjectName("MutedText")
-        self.progress_lbl.setWordWrap(True)
-        self.progress_lbl.setVisible(False)
-
-        reserved_layout.addWidget(res_title)
-        reserved_layout.addWidget(self.reserved_status_lbl)
-        reserved_layout.addLayout(cache_row)
-        reserved_layout.addLayout(url_row)
-        reserved_layout.addWidget(self.progress_lbl)
-        root.addWidget(reserved_card)
+        io_layout.addWidget(io_title)
+        io_layout.addLayout(io_btns)
+        root.addWidget(self.file_io_card)
         root.addStretch(1)
 
         self._state.config_reloaded.connect(self._refresh_config_state)
@@ -243,11 +243,13 @@ class CollectorInterface(QScrollArea):
         self.fetch_url_btn.setEnabled(enabled)
         pal = self._state.palette
         if enabled:
-            self.reserved_status_lbl.setText("已开启自动同步，可选择游戏目录或粘贴链接获取记录。")
+            self.reserved_status_lbl.setText(
+                "已开启在线同步，可直接粘贴链接或选择游戏目录自动提取。"
+            )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.emerald}; font-size: 12px;")
         else:
             self.reserved_status_lbl.setText(
-                "自动同步暂未开启（等待公测后开放），可先使用上方导入或手动录入。"
+                "在线同步暂未开启（等待公测后开放），可先使用下方手动补录或文件导入。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
 

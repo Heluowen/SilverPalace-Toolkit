@@ -1,4 +1,4 @@
-"""2x 超采样维多利亚雾都银金破幕侦探卷宗分享长图渲染器（默认隐藏 UID + 剥离元数据）。"""
+"""2x 超采样《白银之城》液银星辉·极夜杂志封面战报长图渲染器（默认隐藏 UID + 剥离元数据）。"""
 
 from __future__ import annotations
 
@@ -24,34 +24,72 @@ from silver_palace.sharing.item_icons import IconRegistry
 OUTPUT_WIDTH: Final[int] = 1080
 RENDER_SCALE: Final[int] = 2
 MAX_OUTPUT_HEIGHT: Final[int] = 4800
-MAX_ROSTER_ITEMS: Final[int] = 24
-MAX_TIMELINE_EVENTS: Final[int] = 15
+MAX_ROSTER_ITEMS: Final[int] = 20
+MAX_TIMELINE_EVENTS: Final[int] = 12
 
-# 《白银之城》液态白银 × 雾都午夜蓝 × 绯红火漆配色
-BG_COLOR: Final[tuple[int, int, int]] = (11, 17, 28)  # #0B111C 雾都午夜蓝
-CARD_BG: Final[tuple[int, int, int]] = (18, 28, 45)  # #121C2D 液银深蓝卡片
-CARD_BORDER: Final[tuple[int, int, int]] = (38, 59, 87)  # #263B57 霜银蓝描边
-GOLD_COLOR: Final[tuple[int, int, int]] = (116, 182, 232)  # #74B6E8 液态银蓝主高光
-SILVER_TEXT: Final[tuple[int, int, int]] = (234, 241, 248)  # #EAF1F8 月光银白主文字
-MUTED_TEXT: Final[tuple[int, int, int]] = (139, 162, 190)  # #8BA2BE 霜银次文字
-CRIMSON_COLOR: Final[tuple[int, int, int]] = (217, 83, 103)  # #D95367 绯红火漆印章
-EMERALD_COLOR: Final[tuple[int, int, int]] = (76, 201, 164)  # #4CC9A4 翡翠早金
-PURPLE_COLOR: Final[tuple[int, int, int]] = (169, 146, 235)  # #A992EB 雾紫四星
-TRACK_BG: Final[tuple[int, int, int]] = (27, 41, 64)
+# 方案 C：液银星辉 · 极夜杂志封面海报配色
+BG_TOP: Final[tuple[int, int, int]] = (7, 12, 22)
+BG_BOTTOM: Final[tuple[int, int, int]] = (12, 21, 38)
+GLASS_BG: Final[tuple[int, int, int, int]] = (16, 27, 46, 228)
+GLASS_HI: Final[tuple[int, int, int, int]] = (22, 37, 62, 240)
+CARD_BORDER: Final[tuple[int, int, int, int]] = (54, 88, 128, 255)
+ACCENT_BLUE: Final[tuple[int, int, int, int]] = (124, 194, 244, 255)
+CHAMPAGNE_GOLD: Final[tuple[int, int, int, int]] = (232, 208, 162, 255)
+SILVER_TEXT: Final[tuple[int, int, int, int]] = (242, 247, 252, 255)
+MUTED_TEXT: Final[tuple[int, int, int, int]] = (144, 170, 200, 255)
+CRIMSON_COLOR: Final[tuple[int, int, int, int]] = (224, 84, 106, 255)
+EMERALD_COLOR: Final[tuple[int, int, int, int]] = (78, 212, 174, 255)
+TRACK_BG: Final[tuple[int, int, int, int]] = (22, 36, 58, 255)
 
+_BARCODE_PATTERN: Final[tuple[int, ...]] = (
+    4,
+    2,
+    6,
+    2,
+    3,
+    5,
+    2,
+    2,
+    6,
+    3,
+    2,
+    5,
+    2,
+    4,
+    2,
+    6,
+    3,
+    2,
+)
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 FontType = ImageFont.FreeTypeFont | ImageFont.ImageFont
 
 
 @dataclass(frozen=True, slots=True)
 class DossierRenderResult:
-    """破幕卷宗长图渲染结果。"""
+    """破幕战报长图渲染结果。"""
 
     image: Image.Image
     width: int
     height: int
     uid_hidden: bool
     suggested_filename: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RosterEntry:
+    icon_id: str | None
+    display_name: str
+    count: int
+    best_pulls: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SpotlightGold:
+    icon_id: str | None
+    display_name: str
+    pool_label: str
+    event: GoldPullEvent
 
 
 def _discover_font_candidates(*, bold: bool) -> list[Path]:
@@ -67,7 +105,6 @@ def _discover_font_candidates(*, bold: bool) -> list[Path]:
         )
         candidates.extend(fonts_dir / n for n in names)
 
-    # Linux / macOS 常见中文字体回退
     unix_candidates = [
         Path(
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
@@ -95,6 +132,41 @@ def load_cjk_font(size: int, *, bold: bool = False) -> FontType:
 def _text_width(draw: ImageDraw.ImageDraw, text: str, font: FontType) -> float:
     bbox = draw.textbbox((0, 0), text, font=font)
     return float(bbox[2] - bbox[0])
+
+
+def _draw_text(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[float, float],
+    text: str,
+    *,
+    fill: tuple[int, int, int, int] | tuple[int, int, int],
+    font: FontType,
+    anchor: str = "la",
+) -> None:
+    """跨字体安全锚点绘制（兼容 TrueType 与 Pillow 默认位图回退字体）。"""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = float(bbox[2] - bbox[0])
+    th = float(bbox[3] - bbox[1])
+    x, y = xy
+
+    h_align = anchor[0] if len(anchor) >= 1 else "l"
+    v_align = anchor[1] if len(anchor) >= 2 else "a"
+
+    if h_align == "m":
+        dx = x - tw / 2.0 - bbox[0]
+    elif h_align == "r":
+        dx = x - tw - bbox[0]
+    else:
+        dx = x - bbox[0]
+
+    if v_align == "m":
+        dy = y - th / 2.0 - bbox[1]
+    elif v_align in ("b", "d"):
+        dy = y - th - bbox[1]
+    else:
+        dy = y - bbox[1]
+
+    draw.text((dx, dy), text, fill=fill, font=font)
 
 
 def truncate_text_to_width(
@@ -150,7 +222,6 @@ def save_clean_png(image: Image.Image, output_path: Path) -> Path:
     safe_out = reject_unsafe_path(output_path, allow_missing=True).resolve()
     safe_out.parent.mkdir(parents=True, exist_ok=True)
 
-    # 重建纯净像素副本，确保不携带任何旧 image.info / icc / exif
     rgb_img = image.convert("RGB")
     clean_copy = Image.new("RGB", rgb_img.size)
     clean_copy.paste(rgb_img)
@@ -165,6 +236,84 @@ def save_clean_png(image: Image.Image, output_path: Path) -> Path:
     return safe_out
 
 
+def _build_vertical_gradient(
+    size: tuple[int, int],
+    top: tuple[int, int, int],
+    bottom: tuple[int, int, int],
+) -> Image.Image:
+    """生成顺滑纵向渐变背景（1px 宽竖条双线性拉伸，极低耗时）。"""
+    w, h = size
+    strip = Image.new("RGBA", (1, h))
+    denom = max(1, h - 1)
+    pixels = [
+        (
+            int(top[0] + (bottom[0] - top[0]) * (yy / denom)),
+            int(top[1] + (bottom[1] - top[1]) * (yy / denom)),
+            int(top[2] + (bottom[2] - top[2]) * (yy / denom)),
+            255,
+        )
+        for yy in range(h)
+    ]
+    strip.putdata(pixels)
+    return strip.resize((w, h), Image.Resampling.BILINEAR)
+
+
+def _draw_four_point_star(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    radius: float,
+    color: tuple[int, int, int, int],
+) -> None:
+    """绘制维多利亚四角星芒修饰。"""
+    inner = radius * 0.28
+    pts = [
+        (cx, cy - radius),
+        (cx + inner, cy - inner),
+        (cx + radius, cy),
+        (cx + inner, cy + inner),
+        (cx, cy + radius),
+        (cx - inner, cy + inner),
+        (cx - radius, cy),
+        (cx - inner, cy - inner),
+    ]
+    draw.polygon(pts, fill=color)
+
+
+def _paste_rounded(
+    canvas: Image.Image,
+    img: Image.Image,
+    xy: tuple[int, int],
+    radius: int,
+) -> None:
+    """将图标以抗锯齿圆角/圆形蒙版合成至目标画布。"""
+    rgba = img.convert("RGBA")
+    mask = Image.new("L", rgba.size, 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, rgba.width - 1, rgba.height - 1), radius=radius, fill=255)
+    clipped = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    clipped.paste(rgba, (0, 0), mask)
+    canvas.alpha_composite(clipped, xy)
+
+
+def _load_app_crest(paths: AppPaths, size: int) -> Image.Image | None:
+    """加载内置《白银之城》液银火漆徽标（缺失时优雅跳过）。"""
+    icon_path = paths.bundled_icons_dir / "app_icon.png"
+    if not icon_path.is_file():
+        return None
+    try:
+        with Image.open(icon_path) as raw:
+            crest = raw.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+    except OSError:
+        return None
+    mask = Image.new("L", (size, size), 0)
+    md = ImageDraw.Draw(mask)
+    md.rounded_rectangle((0, 0, size - 1, size - 1), radius=max(4, size // 5), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(crest, (0, 0), mask)
+    return out
+
+
 def _draw_radar_chart(
     canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -176,96 +325,109 @@ def _draw_radar_chart(
     font_label: FontType,
     scale: int,
 ) -> None:
-    """原生 Pillow 矢量绘制四维欧气雷达图（独立透明层 alpha 合成 + 四向防重叠对齐）。"""
+    """原生 Pillow 矢量绘制四维欧气雷达图（透明叠层 + 四向安全对齐）。"""
     dim_order = ("u_gold", "u_up", "u_pity", "u_4star")
     angles = (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi)
+    grid_color = (64, 98, 140, 150)
 
-    # 3 层同心参考网格
     for ring_ratio in (0.33, 0.66, 1.0):
         r = radius * ring_ratio
         pts = [(cx + r * math.cos(a), cy + r * math.sin(a)) for a in angles]
-        draw.polygon(pts, outline=CARD_BORDER, width=2 * scale)
+        draw.polygon(pts, outline=grid_color, width=2 * scale)
 
-    # 十字坐标轴
     for a in angles:
         draw.line(
             [(cx, cy), (cx + radius * math.cos(a), cy + radius * math.sin(a))],
-            fill=CARD_BORDER,
+            fill=grid_color,
             width=scale,
         )
 
-    # 数据多边形：在透明覆盖层上绘制半透明黄铜金填充再 alpha_composite，确保底网格透出清晰
     data_pts: list[tuple[float, float]] = []
     for key, a in zip(dim_order, angles, strict=True):
         dim = report.dimensions[key]
-        val = 50.0 if dim.score is None else max(8.0, min(100.0, dim.score))
+        val = 50.0 if dim.score is None else max(10.0, min(100.0, dim.score))
         r = radius * (val / 100.0)
         data_pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
 
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ov_draw = ImageDraw.Draw(overlay, "RGBA")
-    ov_draw.polygon(data_pts, fill=(*GOLD_COLOR, 72), outline=(*GOLD_COLOR, 255), width=3 * scale)
+    ov_draw.polygon(
+        data_pts,
+        fill=(*ACCENT_BLUE[:3], 74),
+        outline=ACCENT_BLUE,
+        width=3 * scale,
+    )
     canvas.alpha_composite(overlay)
 
     for px, py in data_pts:
         dot_r = 5 * scale
-        draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=GOLD_COLOR)
+        draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=CHAMPAGNE_GOLD)
 
-    # 四个方向分别精确对齐（上/下居中，左顶右对齐，右顶左对齐，绝不与多边形重叠）
-    gap = 16 * scale
+    gap = 18 * scale
     for key, a in zip(dim_order, angles, strict=True):
         dim = report.dimensions[key]
-        val_txt = f"{dim.score:.1f}" if dim.score is not None else "重分配"
+        val_txt = f"{dim.score:.0f}" if dim.score is not None else "--"
         caption = f"{dim.label} {val_txt}"
-        bbox = draw.textbbox((0, 0), caption, font=font_label)
-        tw = float(bbox[2] - bbox[0])
-        th = float(bbox[3] - bbox[1])
+        fill = SILVER_TEXT if dim.active else MUTED_TEXT
 
-        if abs(a + math.pi / 2.0) < 0.01:  # 顶
-            lx = cx - tw / 2.0
-            ly = cy - radius - gap - th
-        elif abs(a - math.pi / 2.0) < 0.01:  # 底
-            lx = cx - tw / 2.0
-            ly = cy + radius + gap
-        elif abs(a) < 0.01:  # 右
-            lx = cx + radius + gap
-            ly = cy - th / 2.0
-        else:  # 左
-            lx = cx - radius - gap - tw
-            ly = cy - th / 2.0
-
-        draw.text(
-            (lx, ly),
-            caption,
-            fill=SILVER_TEXT if dim.active else MUTED_TEXT,
-            font=font_label,
-        )
+        if abs(a + math.pi / 2.0) < 0.01:
+            _draw_text(
+                draw, (cx, cy - radius - gap), caption, fill=fill, font=font_label, anchor="mb"
+            )
+        elif abs(a - math.pi / 2.0) < 0.01:
+            _draw_text(
+                draw, (cx, cy + radius + gap), caption, fill=fill, font=font_label, anchor="ma"
+            )
+        elif abs(a) < 0.01:
+            _draw_text(
+                draw, (cx + radius + gap, cy), caption, fill=fill, font=font_label, anchor="lm"
+            )
+        else:
+            _draw_text(
+                draw, (cx - radius - gap, cy), caption, fill=fill, font=font_label, anchor="rm"
+            )
 
 
 def _collect_roster_5star(
     summary: AccountGachaSummary,
     bundle: ConfigBundle,
-) -> list[tuple[str | None, str, int]]:
-    """聚合账号全池 5★ 持有清单：返回 `(icon_id, display_name, count)` 降序列表。"""
+) -> list[_RosterEntry]:
+    """聚合账号全池 5★ 持有清单（优先规范 item_id，自动回退名称/别名解析真实图标）。"""
     counter: Counter[str] = Counter()
     display_map: dict[str, str] = {}
     icon_map: dict[str, str | None] = {}
-    item_by_id = bundle.items.by_id()
+    best_pulls_map: dict[str, int] = {}
 
     for pool_type in ALL_POOL_TYPES:
         for ev in summary.pools[pool_type].gold_events:
-            key = ev.item_id or f"raw:{ev.item_name}"
+            resolved = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
+            key = (
+                resolved.item_id if resolved is not None else (ev.item_id or f"raw:{ev.item_name}")
+            )
             counter[key] += 1
-            if ev.item_id and ev.item_id in item_by_id:
-                item_def = item_by_id[ev.item_id]
-                display_map[key] = item_def.name
-                icon_map[key] = item_def.icon_id
+            prev_best = best_pulls_map.get(key)
+            if prev_best is None or ev.pulls_used < prev_best:
+                best_pulls_map[key] = ev.pulls_used
+            if resolved is not None:
+                display_map[key] = resolved.name
+                icon_map[key] = resolved.icon_id
             else:
                 display_map[key] = ev.item_name
                 icon_map[key] = None
 
-    ranked = sorted(counter.items(), key=lambda kv: (-kv[1], display_map[kv[0]]))
-    return [(icon_map[k], display_map[k], cnt) for k, cnt in ranked[:MAX_ROSTER_ITEMS]]
+    ranked = sorted(
+        counter.items(),
+        key=lambda kv: (best_pulls_map[kv[0]], -kv[1], display_map[kv[0]]),
+    )
+    return [
+        _RosterEntry(
+            icon_id=icon_map[k],
+            display_name=display_map[k],
+            count=cnt,
+            best_pulls=best_pulls_map[k],
+        )
+        for k, cnt in ranked[:MAX_ROSTER_ITEMS]
+    ]
 
 
 def _collect_recent_golds(
@@ -283,6 +445,64 @@ def _collect_recent_golds(
     return rows[:MAX_TIMELINE_EVENTS]
 
 
+def _pick_spotlight_gold(
+    summary: AccountGachaSummary,
+    bundle: ConfigBundle,
+) -> _SpotlightGold | None:
+    """挑选账号最高光五星出金（优先抽数最少、其次当期 UP 角色/武器）。"""
+    candidates: list[tuple[int, int, str, _SpotlightGold]] = []
+
+    for pool_type in ALL_POOL_TYPES:
+        ps = summary.pools[pool_type]
+        for ev in ps.gold_events:
+            resolved = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
+            if resolved is not None:
+                name = resolved.name
+                icon_id = resolved.icon_id
+            else:
+                name = ev.item_name
+                icon_id = None
+            up_rank = 0 if ev.is_rate_up is True else 1
+            candidates.append(
+                (
+                    ev.pulls_used,
+                    up_rank,
+                    ev.pulled_at,
+                    _SpotlightGold(
+                        icon_id=icon_id,
+                        display_name=name,
+                        pool_label=ps.display_name,
+                        event=ev,
+                    ),
+                )
+            )
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][3]
+
+
+def _overall_avg_pulls(summary: AccountGachaSummary) -> float | None:
+    """计算全五池五星平均消耗抽数。"""
+    all_used = [
+        ev.pulls_used for pool_type in ALL_POOL_TYPES for ev in summary.pools[pool_type].gold_events
+    ]
+    if not all_used:
+        return None
+    return sum(all_used) / len(all_used)
+
+
+def _grade_accent_color(grade: str) -> tuple[int, int, int, int]:
+    if grade in ("EX", "S"):
+        return CHAMPAGNE_GOLD
+    if grade == "A":
+        return EMERALD_COLOR
+    if grade == "D":
+        return CRIMSON_COLOR
+    return ACCENT_BLUE
+
+
 def render_gacha_dossier(
     *,
     account: Account,
@@ -292,379 +512,535 @@ def render_gacha_dossier(
     paths: AppPaths,
     hide_uid: bool = True,
 ) -> DossierRenderResult:
-    """渲染 1080px 宽（内部 2x 超采样）维多利亚侦探破幕卷宗长图（默认隐藏 UID）。"""
+    """渲染 1080px 宽（内部 2x 超采样）《白银之城》液银星辉·极夜杂志封面战报长图。"""
     s = RENDER_SCALE
     w = OUTPUT_WIDTH * s
-    pad = 40 * s
-    card_gap = 24 * s
+    pad = 48 * s
+    gap = 24 * s
 
     roster = _collect_roster_5star(summary, bundle)
     recent_golds = _collect_recent_golds(summary, bundle)
+    spotlight = _pick_spotlight_gold(summary, bundle)
+    avg_5star = _overall_avg_pulls(summary)
 
-    # 动态计算各区块高度并严格控制画布高度上限（防止内存峰值过大）
-    header_h = 156 * s
-    luck_h = 390 * s
-    pools_rows = 3  # 5 池以 2 列排布，共 3 行
-    pools_h = 68 * s + pools_rows * (112 * s) + 20 * s
-    roster_cols = 6
-    roster_rows = max(1, math.ceil(len(roster) / roster_cols)) if roster else 1
-    roster_h = 74 * s + roster_rows * (148 * s) + 20 * s
-    timeline_rows = max(1, len(recent_golds))
-    timeline_h = 74 * s + timeline_rows * (50 * s) + 24 * s
-    footer_h = 72 * s
+    # 动态布局高度（严格控制在 MAX_OUTPUT_HEIGHT 内）
+    hero_bottom = 264 * s
+    spot_h = 260 * s
+    mid_h = 370 * s
 
-    raw_total_h = (
-        pad * 2 + header_h + luck_h + pools_h + roster_h + timeline_h + footer_h + card_gap * 5
+    roster_cols = 5
+    roster_rows = math.ceil(len(roster) / roster_cols) if roster else 0
+    roster_tile_h = 204 * s
+    roster_row_gap = 16 * s
+    roster_h = (
+        150 * s
+        if roster_rows == 0
+        else 70 * s
+        + roster_rows * roster_tile_h
+        + max(0, roster_rows - 1) * roster_row_gap
+        + 26 * s
     )
-    h = min(raw_total_h, MAX_OUTPUT_HEIGHT * s)
 
-    canvas = Image.new("RGBA", (w, h), (*BG_COLOR, 255))
-    draw = ImageDraw.Draw(canvas, "RGBA")
+    tl_h = 150 * s if not recent_golds else 84 * s + len(recent_golds) * 48 * s + 24 * s
+    footer_band = 74 * s
 
-    # 字体家族（全部按 RENDER_SCALE 缩放）
+    raw_h = hero_bottom + spot_h + gap + mid_h + gap + roster_h + gap + tl_h + footer_band
+    h = min(raw_h, MAX_OUTPUT_HEIGHT * s)
+
+    canvas = _build_vertical_gradient((w, h), BG_TOP, BG_BOTTOM)
+
+    # 字体家族
+    f_edition = load_cjk_font(15 * s, bold=True)
     f_title = load_cjk_font(38 * s, bold=True)
-    f_h2 = load_cjk_font(24 * s, bold=True)
-    f_body = load_cjk_font(19 * s, bold=False)
-    f_bold = load_cjk_font(20 * s, bold=True)
-    f_small = load_cjk_font(15 * s, bold=False)
-    f_grade = load_cjk_font(64 * s, bold=True)
-    f_score = load_cjk_font(34 * s, bold=True)
-
-    y = pad
-
-    # ------------------------------------------------------------------
-    # 1. 顶部卷宗抬头卡
-    # ------------------------------------------------------------------
-    draw.rounded_rectangle(
-        (pad, y, w - pad, y + header_h),
-        radius=18 * s,
-        fill=(*CARD_BG, 255),
-        outline=(*GOLD_COLOR, 160),
-        width=2 * s,
-    )
-    draw.text((pad + 28 * s, y + 22 * s), "白银之城 · 破幕侦探卷宗", fill=GOLD_COLOR, font=f_title)
-
-    # 右上角 preview 规则标识（P0-05：深黄铜预混底色 + 金框金字，确保转 RGB 后清晰可见）
-    if bundle.has_preview_data:
-        badge_text = "预览规则 · 待核验"
-        tb = draw.textbbox((0, 0), badge_text, font=f_small)
-        text_w = float(tb[2] - tb[0])
-        text_h = float(tb[3] - tb[1])
-        bw = int(text_w) + 28 * s
-        bh = 34 * s
-        bx2 = w - pad - 24 * s
-        bx1 = bx2 - bw
-        by1 = y + 26 * s
-        by2 = by1 + bh
-        draw.rounded_rectangle(
-            (bx1, by1, bx2, by2),
-            radius=10 * s,
-            fill=(20, 35, 56, 255),
-            outline=(*GOLD_COLOR, 255),
-            width=2 * s,
-        )
-        draw.text(
-            (bx1 + (bw - text_w) / 2.0 - tb[0], by1 + (bh - text_h) / 2.0 - tb[1]),
-            badge_text,
-            fill=GOLD_COLOR,
-            font=f_small,
-        )
-
-    # 昵称与隐私受控 UID 展示
-    uid_display = "UID: ********（已隐藏）" if hide_uid else f"UID: {account.uid}"
-    safe_nick = truncate_text_to_width(draw, account.nickname, f_body, 360 * s)
-    meta_line = f"侦探：{safe_nick}   |   {uid_display}   |   区服：{account.region.upper()}"
-    draw.text((pad + 28 * s, y + 82 * s), meta_line, fill=SILVER_TEXT, font=f_body)
-
-    kpi_line = (
-        f"累计破幕 {summary.total_pulls} 抽   ·   "
-        f"5★ 共 {summary.total_5star} 份   ·   "
-        f"4★ 共 {summary.total_4star} 份   ·   "
-        f"折合 {summary.estimated_currency_spent:,} {summary.currency_name}"
-    )
-    draw.text((pad + 28 * s, y + 114 * s), kpi_line, fill=MUTED_TEXT, font=f_small)
-    y += header_h + card_gap
+    f_meta = load_cjk_font(15 * s, bold=False)
+    f_h2 = load_cjk_font(22 * s, bold=True)
+    f_spot_title = load_cjk_font(29 * s, bold=True)
+    f_spot_sub = load_cjk_font(17 * s, bold=False)
+    f_pill_lbl = load_cjk_font(13 * s, bold=False)
+    f_pill_val = load_cjk_font(22 * s, bold=True)
+    f_body_b = load_cjk_font(16 * s, bold=True)
+    f_small = load_cjk_font(14 * s, bold=False)
+    f_small_b = load_cjk_font(14 * s, bold=True)
+    f_tiny_b = load_cjk_font(13 * s, bold=True)
+    f_tl_name = load_cjk_font(17 * s, bold=True)
+    f_tl_val = load_cjk_font(18 * s, bold=True)
+    f_grade = load_cjk_font((48 if len(luck_report.grade) > 1 else 58) * s, bold=True)
+    f_grade_sub = load_cjk_font(16 * s, bold=True)
+    f_watermark = load_cjk_font((240 if len(luck_report.grade) > 1 else 320) * s, bold=True)
 
     # ------------------------------------------------------------------
-    # 2. 血统认证与四维雷达图 Bento 卡
+    # 背景氛围叠层：斜切液银星辉光带 + 巨幅半透明血统水印 + 杂志细参考线
     # ------------------------------------------------------------------
-    draw.rounded_rectangle(
-        (pad, y, w - pad, y + luck_h),
-        radius=18 * s,
-        fill=(*CARD_BG, 255),
-        outline=(*CARD_BORDER, 255),
-        width=2 * s,
+    fx = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    fd = ImageDraw.Draw(fx, "RGBA")
+    fd.polygon([(0, 0), (w, 0), (w, 340 * s), (0, 490 * s)], fill=(22, 42, 74, 155))
+    fd.polygon(
+        [(0, 465 * s), (w, 315 * s), (w, 330 * s), (0, 480 * s)],
+        fill=(116, 182, 232, 92),
     )
-    draw.text((pad + 28 * s, y + 20 * s), "欧非血统档案", fill=SILVER_TEXT, font=f_h2)
+    _draw_text(
+        fd,
+        (w - 210 * s, 180 * s),
+        luck_report.grade,
+        fill=(116, 182, 232, 28),
+        font=f_watermark,
+        anchor="mm",
+    )
+    for gx in (44 * s, w - 44 * s):
+        fd.line((gx, 36 * s, gx, h - 36 * s), fill=(116, 182, 232, 40), width=s)
+    for sx, sy, sr in ((720, 88, 12), (180, 420, 9), (980, 760, 11), (120, 1280, 10)):
+        if sy * s < h - 80 * s:
+            _draw_four_point_star(fd, sx * s, sy * s, sr * s, (220, 238, 255, 110))
+    canvas.alpha_composite(fx)
 
-    # 评级徽章方框
-    badge_box = (pad + 28 * s, y + 66 * s, pad + 188 * s, y + 216 * s)
-    grade_color = (
-        GOLD_COLOR
-        if luck_report.grade in ("EX", "S")
-        else (EMERALD_COLOR if luck_report.grade == "A" else SILVER_TEXT)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+    registry = IconRegistry(paths)
+
+    # ------------------------------------------------------------------
+    # 1. 极夜杂志封面 Hero 抬头（徽标 + 刊号 + 装饰条形码 + 悬浮玻璃血统圆章）
+    # ------------------------------------------------------------------
+    y = 48 * s
+    crest = _load_app_crest(paths, 72 * s)
+    title_x = pad + 90 * s if crest is not None else pad
+    if crest is not None:
+        canvas.alpha_composite(crest, (pad, y))
+
+    edition_label = (
+        "SILVER PALACE · EDITION 01 · 预览规则"
+        if bundle.has_preview_data
+        else "SILVER PALACE · EDITION 01"
     )
-    if luck_report.grade == "D":
-        grade_color = CRIMSON_COLOR
-    draw.rounded_rectangle(
-        badge_box,
-        radius=16 * s,
-        fill=(*BG_COLOR, 255),
-        outline=(*grade_color, 255),
+    _draw_text(draw, (title_x, y + 6 * s), edition_label, fill=ACCENT_BLUE, font=f_edition)
+    _draw_text(draw, (title_x, y + 32 * s), "白银之城 · 破幕战报", fill=SILVER_TEXT, font=f_title)
+
+    # 杂志风装饰条形码小组件 + 隐私受控编号条（位于前 200px 头部安全区内）
+    bc_x = pad + 4 * s
+    bc_y = y + 96 * s
+    cur_x = bc_x
+    for bw in _BARCODE_PATTERN:
+        draw.rectangle((cur_x, bc_y, cur_x + bw * s, bc_y + 24 * s), fill=(180, 210, 240, 165))
+        cur_x += (bw + 3) * s
+
+    uid_tag = "UID 已隐藏" if hide_uid else f"UID {account.uid}"
+    safe_nick = truncate_text_to_width(draw, account.nickname, f_meta, 180 * s)
+    meta_raw = (
+        f"NO. SP-{summary.total_pulls:05d}  ·  {safe_nick}  ·  "
+        f"{uid_tag}  ·  {account.region.upper()}"
+    )
+    meta_max_w = (w - pad - 204 * s) - (cur_x + 14 * s)
+    meta_txt = truncate_text_to_width(draw, meta_raw, f_meta, max(120 * s, meta_max_w))
+    _draw_text(
+        draw, (cur_x + 14 * s, bc_y + 12 * s), meta_txt, fill=MUTED_TEXT, font=f_meta, anchor="lm"
+    )
+
+    # 右侧悬浮玻璃态血统圆章（预留充裕下边距，绝不与下方卡片贴边）
+    rcx, rcy, rr = w - pad - 102 * s, y + 98 * s, 80 * s
+    grade_color = _grade_accent_color(luck_report.grade)
+    draw.ellipse(
+        (rcx - rr, rcy - rr, rcx + rr, rcy + rr),
+        fill=(12, 22, 38, 240),
+        outline=CARD_BORDER,
         width=3 * s,
     )
-    gb = draw.textbbox((0, 0), luck_report.grade, font=f_grade)
-    gw = float(gb[2] - gb[0])
-    gh = float(gb[3] - gb[1])
-    draw.text(
-        (pad + 108 * s - gw / 2.0 - gb[0], y + 141 * s - gh / 2.0 - gb[1]),
-        luck_report.grade,
-        fill=grade_color,
-        font=f_grade,
+    score_ratio = (
+        max(0.05, min(1.0, luck_report.composite_score / 100.0))
+        if summary.total_pulls > 0
+        else 0.08
+    )
+    draw.arc(
+        (rcx - rr + 6 * s, rcy - rr + 6 * s, rcx + rr - 6 * s, rcy + rr - 6 * s),
+        start=-90,
+        end=-90 + int(360 * score_ratio),
+        fill=ACCENT_BLUE,
+        width=7 * s,
+    )
+    _draw_text(
+        draw, (rcx, rcy - 12 * s), luck_report.grade, fill=grade_color, font=f_grade, anchor="mm"
+    )
+    score_sub = f"{luck_report.composite_score:.1f} 分" if summary.total_pulls > 0 else "待统计"
+    _draw_text(
+        draw, (rcx, rcy + 39 * s), score_sub, fill=ACCENT_BLUE, font=f_grade_sub, anchor="mm"
     )
 
-    info_x = pad + 214 * s
-    draw.text(
-        (info_x, y + 72 * s),
-        f"{luck_report.composite_score:.2f} 分",
-        fill=GOLD_COLOR,
-        font=f_score,
+    y = hero_bottom
+
+    # ------------------------------------------------------------------
+    # 2. 「高光欧气瞬间」Spotlight 主角展示卡 + 4 枚玻璃态数据胶囊
+    # ------------------------------------------------------------------
+    draw.rounded_rectangle(
+        (pad, y, w - pad, y + spot_h),
+        radius=22 * s,
+        fill=GLASS_BG,
+        outline=ACCENT_BLUE,
+        width=2 * s,
     )
-    draw.text(
-        (info_x, y + 122 * s),
-        truncate_text_to_width(draw, luck_report.title, f_bold, 340 * s),
-        fill=SILVER_TEXT,
-        font=f_bold,
+
+    av_cx, av_cy = pad + 118 * s, y + 130 * s
+    draw.ellipse(
+        (av_cx - 86 * s, av_cy - 86 * s, av_cx + 86 * s, av_cy + 86 * s),
+        fill=(26, 48, 78, 255),
+        outline=ACCENT_BLUE,
+        width=3 * s,
     )
-    if luck_report.is_small_sample and luck_report.sample_notice:
-        draw.text(
-            (info_x, y + 158 * s), luck_report.sample_notice, fill=CRIMSON_COLOR, font=f_small
+    if spotlight is not None:
+        hero_ico, _ = registry.load_icon(
+            spotlight.icon_id,
+            label=spotlight.display_name,
+            rarity=5,
+            size=144 * s,
+        )
+        _paste_rounded(canvas, hero_ico, (av_cx - 72 * s, av_cy - 72 * s), 72 * s)
+    elif crest is not None:
+        big_crest = _load_app_crest(paths, 136 * s)
+        if big_crest is not None:
+            _paste_rounded(canvas, big_crest, (av_cx - 68 * s, av_cy - 68 * s), 68 * s)
+    else:
+        _draw_four_point_star(draw, av_cx, av_cy, 44 * s, ACCENT_BLUE)
+
+    # 绯红高光小胶囊标签
+    pill_badge_text = "高光欧气瞬间" if spotlight is not None else "白银城侦探档案"
+    pill_badge_w = int(_text_width(draw, pill_badge_text, f_edition)) + 44 * s
+    draw.rounded_rectangle(
+        (pad + 232 * s, y + 30 * s, pad + 232 * s + pill_badge_w, y + 60 * s),
+        radius=14 * s,
+        fill=CRIMSON_COLOR if spotlight is not None else (34, 62, 98, 255),
+    )
+    _draw_text(
+        draw,
+        (pad + 232 * s + pill_badge_w / 2.0, y + 45 * s),
+        pill_badge_text,
+        fill=(255, 255, 255, 255),
+        font=f_edition,
+        anchor="mm",
+    )
+
+    spot_text_max_w = (w - pad - 28 * s) - (pad + 232 * s)
+    if spotlight is not None:
+        up_phrase = "限定入魂" if spotlight.event.is_rate_up is True else "破幕出金"
+        raw_headline = f"{spotlight.display_name} · {spotlight.event.pulls_used} 抽{up_phrase}"
+        extra_note = (
+            luck_report.sample_notice
+            if luck_report.is_small_sample and luck_report.sample_notice
+            else (
+                f"{luck_report.highlights[0]} · {luck_report.title}"
+                if luck_report.highlights
+                else luck_report.title
+            )
         )
     else:
-        draw.text(
-            (info_x, y + 158 * s),
-            f"蒙特卡洛 {luck_report.simulations:,} 次模拟 · 固定种子复现",
-            fill=MUTED_TEXT,
-            font=f_small,
+        raw_headline = luck_report.title or "静候第一缕银光"
+        extra_note = "暂未收录五星破幕记录，完成同步后自动点亮高光证物"
+
+    _draw_text(
+        draw,
+        (pad + 232 * s, y + 76 * s),
+        truncate_text_to_width(draw, raw_headline, f_spot_title, spot_text_max_w),
+        fill=SILVER_TEXT,
+        font=f_spot_title,
+    )
+    _draw_text(
+        draw,
+        (pad + 232 * s, y + 122 * s),
+        truncate_text_to_width(draw, extra_note, f_spot_sub, spot_text_max_w),
+        fill=MUTED_TEXT,
+        font=f_spot_sub,
+    )
+
+    # 4 枚玻璃态迷你数据胶囊
+    avg_disp = f"{avg_5star:.1f}" if avg_5star is not None else "--"
+    kpi_pills: tuple[tuple[str, str, tuple[int, int, int, int]], ...] = (
+        (f"{summary.total_pulls:,}", "累计抽数", ACCENT_BLUE),
+        (f"{summary.total_5star}", "五星总数", CHAMPAGNE_GOLD),
+        (avg_disp, "平均出金", EMERALD_COLOR),
+        (f"{summary.estimated_currency_spent:,}", "晶体消耗", SILVER_TEXT),
+    )
+    pill_w = 166 * s
+    for idx, (pval, plabel, pcolor) in enumerate(kpi_pills):
+        px = pad + 232 * s + idx * (pill_w + 12 * s)
+        py = y + 166 * s
+        draw.rounded_rectangle(
+            (px, py, px + pill_w, py + 66 * s),
+            radius=12 * s,
+            fill=GLASS_HI,
+            outline=CARD_BORDER,
+            width=s,
+        )
+        _draw_text(draw, (px + 16 * s, py + 10 * s), plabel, fill=MUTED_TEXT, font=f_pill_lbl)
+        _draw_text(
+            draw,
+            (px + 16 * s, py + 32 * s),
+            truncate_text_to_width(draw, pval, f_pill_val, pill_w - 28 * s),
+            fill=pcolor,
+            font=f_pill_val,
         )
 
-    # 高光与扎心摘要
-    hl_text = luck_report.highlights[0] if luck_report.highlights else "暂无高光记录"
-    ll_text = luck_report.lowlights[0] if luck_report.lowlights else "抽卡状态平稳"
-    draw.text(
-        (pad + 28 * s, y + 236 * s),
-        truncate_text_to_width(draw, f"★ {hl_text}", f_small, 520 * s),
-        fill=EMERALD_COLOR,
-        font=f_small,
-    )
-    draw.text(
-        (pad + 28 * s, y + 266 * s),
-        truncate_text_to_width(draw, f"• {ll_text}", f_small, 520 * s),
-        fill=MUTED_TEXT,
-        font=f_small,
-    )
-    draw.text(
-        (pad + 28 * s, y + 318 * s),
-        truncate_text_to_width(draw, "仅供娱乐参考，不代表未来抽卡概率。", f_small, 520 * s),
-        fill=MUTED_TEXT,
-        font=f_small,
-    )
+    y += spot_h + gap
 
-    # 右侧四维雷达图（预留充足左右标签安全边距）
+    # ------------------------------------------------------------------
+    # 3. 杂志双栏：左半四维欧气雷达 + 右半五池保底追踪
+    # ------------------------------------------------------------------
+    left_w = 430 * s
+    right_x = pad + left_w + 20 * s
+    right_w = w - pad - right_x
+
+    draw.rounded_rectangle(
+        (pad, y, pad + left_w, y + mid_h),
+        radius=20 * s,
+        fill=GLASS_BG,
+        outline=CARD_BORDER,
+        width=2 * s,
+    )
+    _draw_text(draw, (pad + 24 * s, y + 20 * s), "四维欧气雷达", fill=SILVER_TEXT, font=f_h2)
     _draw_radar_chart(
         canvas,
         draw,
-        cx=w - pad - 235 * s,
-        cy=y + 198 * s,
-        radius=94 * s,
+        cx=pad + left_w // 2,
+        cy=y + 204 * s,
+        radius=88 * s,
         report=luck_report,
-        font_label=f_small,
+        font_label=f_small_b,
         scale=s,
     )
-    y += luck_h + card_gap
 
-    # ------------------------------------------------------------------
-    # 3. 五大卡池摘要网格
-    # ------------------------------------------------------------------
     draw.rounded_rectangle(
-        (pad, y, w - pad, y + pools_h),
-        radius=18 * s,
-        fill=(*CARD_BG, 255),
-        outline=(*CARD_BORDER, 255),
+        (right_x, y, right_x + right_w, y + mid_h),
+        radius=20 * s,
+        fill=GLASS_BG,
+        outline=CARD_BORDER,
         width=2 * s,
     )
-    draw.text((pad + 28 * s, y + 18 * s), "五大卡池保底进度", fill=SILVER_TEXT, font=f_h2)
-
-    grid_x0 = pad + 24 * s
-    grid_y0 = y + 62 * s
-    col_gap = 18 * s
-    cell_w = (w - 2 * pad - 48 * s - col_gap) // 2
-    cell_h = 98 * s
+    _draw_text(draw, (right_x + 24 * s, y + 20 * s), "五池保底追踪", fill=SILVER_TEXT, font=f_h2)
 
     for idx, pool_type in enumerate(ALL_POOL_TYPES):
         ps = summary.pools[pool_type]
-        col = idx % 2
-        row = idx // 2
-        cx1 = grid_x0 + col * (cell_w + col_gap)
-        cy1 = grid_y0 + row * (cell_h + 14 * s)
-        cx2 = cx1 + cell_w
-        cy2 = cy1 + cell_h
-
-        draw.rounded_rectangle(
-            (cx1, cy1, cx2, cy2),
-            radius=12 * s,
-            fill=(*BG_COLOR, 255),
-            outline=(*CARD_BORDER, 255),
-            width=s,
-        )
-        avg_txt = f"均抽 {ps.avg_pulls_per_5star:.1f}" if ps.avg_pulls_per_5star else "暂无五星"
-        draw.text((cx1 + 16 * s, cy1 + 12 * s), ps.display_name, fill=GOLD_COLOR, font=f_bold)
-        stat_str = f"共 {ps.total_pulls} 抽 · 5★ {ps.count_5star} · {avg_txt}"
-        draw.text(
-            (cx1 + 16 * s, cy1 + 42 * s),
-            truncate_text_to_width(draw, stat_str, f_small, cell_w - 32 * s),
+        py = y + 66 * s + idx * 57 * s
+        _draw_text(draw, (right_x + 24 * s, py), ps.display_name, fill=SILVER_TEXT, font=f_body_b)
+        _draw_text(
+            draw,
+            (right_x + 132 * s, py + 2 * s),
+            f"5★ {ps.count_5star} · 共 {ps.total_pulls} 抽",
             fill=MUTED_TEXT,
             font=f_small,
         )
-
-        # 保底进度条
-        bar_x1 = cx1 + 16 * s
-        bar_x2 = cx2 - 92 * s
-        bar_y1 = cy1 + 70 * s
-        bar_y2 = bar_y1 + 12 * s
-        draw.rounded_rectangle((bar_x1, bar_y1, bar_x2, bar_y2), radius=6 * s, fill=TRACK_BG)
-        ratio = min(1.0, ps.pity_5star_current / max(1, ps.hard_pity))
-        fill_w = int((bar_x2 - bar_x1) * ratio)
-        if fill_w > 0:
-            bar_color = CRIMSON_COLOR if ratio >= 0.85 else GOLD_COLOR
+        pity_ratio = min(1.0, ps.pity_5star_current / max(1, ps.hard_pity))
+        pity_color = CRIMSON_COLOR if pity_ratio >= 0.85 else ACCENT_BLUE
+        _draw_text(
+            draw,
+            (right_x + right_w - 24 * s, py),
+            f"{ps.pity_5star_current}/{ps.hard_pity}",
+            fill=pity_color,
+            font=f_body_b,
+            anchor="ra",
+        )
+        bar_x0 = right_x + 24 * s
+        bar_x1 = right_x + right_w - 24 * s
+        draw.rounded_rectangle(
+            (bar_x0, py + 30 * s, bar_x1, py + 40 * s),
+            radius=5 * s,
+            fill=TRACK_BG,
+        )
+        if ps.pity_5star_current > 0:
+            fw = max(14 * s, int((bar_x1 - bar_x0) * pity_ratio))
             draw.rounded_rectangle(
-                (bar_x1, bar_y1, bar_x1 + fill_w, bar_y2),
-                radius=6 * s,
-                fill=bar_color,
+                (bar_x0, py + 30 * s, min(bar_x1, bar_x0 + fw), py + 40 * s),
+                radius=5 * s,
+                fill=pity_color,
             )
-        pity_txt = f"{ps.pity_5star_current}/{ps.hard_pity}"
-        draw.text((bar_x2 + 12 * s, cy1 + 65 * s), pity_txt, fill=SILVER_TEXT, font=f_small)
 
-    y += pools_h + card_gap
+    y += mid_h + gap
 
     # ------------------------------------------------------------------
-    # 4. 五星头像持有墙（经 IconRegistry 防炸弹加载 + 缺失占位图降级）
+    # 4. 五星收藏陈列室（5 列杂志展柜，支持多行自动延展与数量角标）
     # ------------------------------------------------------------------
-    if y + roster_h < h - footer_h:
+    if y + roster_h <= h - footer_band + 8 * s:
         draw.rounded_rectangle(
             (pad, y, w - pad, y + roster_h),
-            radius=18 * s,
-            fill=(*CARD_BG, 255),
-            outline=(*CARD_BORDER, 255),
+            radius=20 * s,
+            fill=GLASS_BG,
+            outline=CARD_BORDER,
             width=2 * s,
         )
-        draw.text((pad + 28 * s, y + 18 * s), "五星破幕持有墙", fill=SILVER_TEXT, font=f_h2)
+        _draw_text(draw, (pad + 28 * s, y + 22 * s), "五星收藏陈列室", fill=SILVER_TEXT, font=f_h2)
 
         if not roster:
-            draw.text((pad + 28 * s, y + 78 * s), "暂无五星破幕记录", fill=MUTED_TEXT, font=f_body)
-        else:
-            registry = IconRegistry(paths)
-            icon_size = 96 * s
-            slot_w = (w - 2 * pad - 56 * s) // roster_cols
-            for idx, (icon_id, name, cnt) in enumerate(roster):
-                col = idx % roster_cols
-                row = idx // roster_cols
-                sx = pad + 28 * s + col * slot_w
-                sy = y + 66 * s + row * (148 * s)
-
-                icon_img, _ = registry.load_icon(icon_id, label=name, rarity=5, size=icon_size)
-                ix = sx + (slot_w - icon_size) // 2
-                canvas.alpha_composite(icon_img, (ix, sy))
-
-                # 持有数量角标
-                if cnt > 1:
-                    cnt_txt = f"×{cnt}"
-                    cw = int(_text_width(draw, cnt_txt, f_small)) + 14 * s
-                    draw.rounded_rectangle(
-                        (ix + icon_size - cw, sy, ix + icon_size, sy + 26 * s),
-                        radius=6 * s,
-                        fill=(13, 16, 23, 220),
-                        outline=GOLD_COLOR,
-                        width=s,
-                    )
-                    draw.text(
-                        (ix + icon_size - cw + 7 * s, sy + 4 * s),
-                        cnt_txt,
-                        fill=GOLD_COLOR,
-                        font=f_small,
-                    )
-
-                label = truncate_text_to_width(draw, name, f_small, slot_w - 12 * s)
-                lw = _text_width(draw, label, f_small)
-                draw.text(
-                    (sx + (slot_w - lw) / 2.0, sy + icon_size + 10 * s),
-                    label,
-                    fill=SILVER_TEXT,
-                    font=f_small,
-                )
-
-        y += roster_h + card_gap
-
-    # ------------------------------------------------------------------
-    # 5. 近期出金时间线
-    # ------------------------------------------------------------------
-    if y + timeline_h < h - footer_h:
-        draw.rounded_rectangle(
-            (pad, y, w - pad, y + timeline_h),
-            radius=18 * s,
-            fill=(*CARD_BG, 255),
-            outline=(*CARD_BORDER, 255),
-            width=2 * s,
-        )
-        draw.text((pad + 28 * s, y + 18 * s), "近期出金时间线", fill=SILVER_TEXT, font=f_h2)
-
-        if not recent_golds:
-            draw.text(
-                (pad + 28 * s, y + 72 * s), "暂无五星出金时间线记录", fill=MUTED_TEXT, font=f_body
+            _draw_text(
+                draw,
+                (w // 2, y + 96 * s),
+                "暂未收录五星收藏记录",
+                fill=MUTED_TEXT,
+                font=f_spot_sub,
+                anchor="mm",
             )
         else:
-            bar_start_x = pad + 350 * s
-            bar_max_w = w - pad - 120 * s - bar_start_x
-            for idx, (pool_name, hard_pity, ev) in enumerate(recent_golds):
-                ry = y + 66 * s + idx * (50 * s)
-                item_label = truncate_text_to_width(
-                    draw, f"[{pool_name}] {ev.item_name}", f_small, 310 * s
+            tgap = 16 * s
+            tw = (w - 2 * pad - 56 * s - (roster_cols - 1) * tgap) // roster_cols
+            for idx, entry in enumerate(roster):
+                col = idx % roster_cols
+                row = idx // roster_cols
+                tx = pad + 28 * s + col * (tw + tgap)
+                ty = y + 70 * s + row * (roster_tile_h + roster_row_gap)
+                if ty + roster_tile_h > y + roster_h:
+                    break
+                draw.rounded_rectangle(
+                    (tx, ty, tx + tw, ty + roster_tile_h),
+                    radius=14 * s,
+                    fill=GLASS_HI,
+                    outline=CARD_BORDER,
+                    width=s,
                 )
-                draw.text((pad + 28 * s, ry + 6 * s), item_label, fill=SILVER_TEXT, font=f_small)
+                ico, _ = registry.load_icon(
+                    entry.icon_id,
+                    label=entry.display_name,
+                    rarity=5,
+                    size=108 * s,
+                )
+                ix = tx + (tw - 108 * s) // 2
+                iy = ty + 16 * s
+                _paste_rounded(canvas, ico, (ix, iy), 14 * s)
 
-                ratio = min(1.0, max(0.04, ev.pulls_used / max(1, hard_pity)))
+                if entry.count > 1:
+                    cnt_txt = f"×{entry.count}"
+                    cw = int(_text_width(draw, cnt_txt, f_tiny_b)) + 16 * s
+                    draw.rounded_rectangle(
+                        (ix + 108 * s - cw, iy, ix + 108 * s, iy + 24 * s),
+                        radius=7 * s,
+                        fill=(12, 22, 38, 228),
+                        outline=CHAMPAGNE_GOLD,
+                        width=s,
+                    )
+                    _draw_text(
+                        draw,
+                        (ix + 108 * s - cw / 2.0, iy + 12 * s),
+                        cnt_txt,
+                        fill=CHAMPAGNE_GOLD,
+                        font=f_tiny_b,
+                        anchor="mm",
+                    )
+
+                short_name = truncate_text_to_width(draw, entry.display_name, f_body_b, tw - 16 * s)
+                _draw_text(
+                    draw,
+                    (tx + tw / 2.0, ty + 146 * s),
+                    short_name,
+                    fill=SILVER_TEXT,
+                    font=f_body_b,
+                    anchor="mm",
+                )
+                sub_tag = (
+                    f"最欧 {entry.best_pulls} 抽"
+                    if entry.count > 1
+                    else f"★★★★★  {entry.best_pulls} 抽"
+                )
+                _draw_text(
+                    draw,
+                    (tx + tw / 2.0, ty + 176 * s),
+                    truncate_text_to_width(draw, sub_tag, f_tiny_b, tw - 12 * s),
+                    fill=CHAMPAGNE_GOLD,
+                    font=f_tiny_b,
+                    anchor="mm",
+                )
+
+        y += roster_h + gap
+
+    # ------------------------------------------------------------------
+    # 5. 破幕出金脉络（杂志序号式进度条）
+    # ------------------------------------------------------------------
+    if y + tl_h <= h - footer_band + 8 * s:
+        draw.rounded_rectangle(
+            (pad, y, w - pad, y + tl_h),
+            radius=20 * s,
+            fill=GLASS_BG,
+            outline=CARD_BORDER,
+            width=2 * s,
+        )
+        _draw_text(draw, (pad + 28 * s, y + 22 * s), "破幕出金脉络", fill=SILVER_TEXT, font=f_h2)
+
+        if not recent_golds:
+            _draw_text(
+                draw,
+                (w // 2, y + 96 * s),
+                "暂无五星出金记录",
+                fill=MUTED_TEXT,
+                font=f_spot_sub,
+                anchor="mm",
+            )
+        else:
+            bar_x0 = pad + 372 * s
+            bar_w = w - pad - 140 * s - bar_x0
+            for idx, (pool_name, hard_pity, ev) in enumerate(recent_golds):
+                ry = y + 84 * s + idx * 48 * s
+                if ry + 18 * s > y + tl_h:
+                    break
                 if ev.pulls_used <= int(0.35 * hard_pity):
                     bar_c = EMERALD_COLOR
                 elif ev.pulls_used >= int(0.85 * hard_pity):
                     bar_c = CRIMSON_COLOR
                 else:
-                    bar_c = GOLD_COLOR
+                    bar_c = ACCENT_BLUE
 
+                _draw_text(
+                    draw,
+                    (pad + 28 * s, ry),
+                    f"{idx + 1:02d}",
+                    fill=ACCENT_BLUE,
+                    font=f_body_b,
+                    anchor="lm",
+                )
+                label_txt = truncate_text_to_width(
+                    draw,
+                    f"{ev.item_name}  ·  {pool_name}",
+                    f_tl_name,
+                    286 * s,
+                )
+                _draw_text(
+                    draw,
+                    (pad + 70 * s, ry),
+                    label_txt,
+                    fill=SILVER_TEXT,
+                    font=f_tl_name,
+                    anchor="lm",
+                )
                 draw.rounded_rectangle(
-                    (bar_start_x, ry + 8 * s, bar_start_x + bar_max_w, ry + 28 * s),
-                    radius=8 * s,
+                    (bar_x0, ry - 9 * s, bar_x0 + bar_w, ry + 9 * s),
+                    radius=9 * s,
                     fill=TRACK_BG,
                 )
+                ratio = min(1.0, max(0.04, ev.pulls_used / max(1, hard_pity)))
+                fw = max(22 * s, int(bar_w * ratio))
                 draw.rounded_rectangle(
-                    (bar_start_x, ry + 8 * s, bar_start_x + int(bar_max_w * ratio), ry + 28 * s),
-                    radius=8 * s,
+                    (bar_x0, ry - 9 * s, min(bar_x0 + bar_w, bar_x0 + fw), ry + 9 * s),
+                    radius=9 * s,
                     fill=bar_c,
                 )
-                draw.text(
-                    (bar_start_x + bar_max_w + 16 * s, ry + 6 * s),
+                _draw_text(
+                    draw,
+                    (w - pad - 30 * s, ry),
                     f"{ev.pulls_used} 抽",
                     fill=bar_c,
-                    font=f_small,
+                    font=f_tl_val,
+                    anchor="rm",
                 )
 
-        y += timeline_h + card_gap
+    # ------------------------------------------------------------------
+    # 底部杂志页脚（零本机路径、零用户名、零真实 UID）
+    # ------------------------------------------------------------------
+    _draw_text(
+        draw,
+        (pad, h - 38 * s),
+        f"SILVER PALACE DOSSIER · {APP_NAME} · 仅供娱乐参考",
+        fill=MUTED_TEXT,
+        font=f_small,
+        anchor="lm",
+    )
+    _draw_text(
+        draw,
+        (w - pad, h - 38 * s),
+        "PAGE 01 / 01",
+        fill=ACCENT_BLUE,
+        font=f_small_b,
+        anchor="rm",
+    )
 
-    # 底部水印（不包含任何本机路径、用户名或真实 UID）
-    footer_text = f"Generated Offline by {APP_NAME} · 纯本地离线统计卷宗"
-    fw = _text_width(draw, footer_text, f_small)
-    draw.text(((w - fw) / 2.0, h - footer_h + 18 * s), footer_text, fill=MUTED_TEXT, font=f_small)
-
-    # 2x 超采样降采样至目标 1080px 宽，极致抗锯齿
     final_h = h // s
     final_image = canvas.convert("RGB").resize((OUTPUT_WIDTH, final_h), Image.Resampling.LANCZOS)
 

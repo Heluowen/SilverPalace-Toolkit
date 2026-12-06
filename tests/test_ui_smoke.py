@@ -88,11 +88,18 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
         window.navigate_to(route)
         qtbot.wait(10)
 
-    # 验证采集页默认关闭态（api_profile.enabled=False）、零内存读取入口，且纯离线缓存文件探测可用
+    # 验证采集页默认关闭态（api_profile.enabled=False）、零内存读取入口，
+    # 且严格保持顺序：HTTP/URL 链接同步（第一）-> 手动补录（中间）-> 导入/导出 JSON（最后）
     window.navigate_to("collector")
+    qtbot.wait(20)
     assert window.collector_page.fetch_url_btn.isEnabled() is False
     assert window.collector_page.sync_cache_btn.isEnabled() is False
     assert "内存读取" not in window.collector_page.reserved_status_lbl.text()
+    assert (
+        window.collector_page.http_sync_card.y()
+        < window.collector_page.manual_card.y()
+        < window.collector_page.file_io_card.y()
+    )
 
     mock_cache = tmp_path / "mock_game" / "webCaches" / "Cache" / "Cache_Data" / "data_2"
     mock_cache.parent.mkdir(parents=True)
