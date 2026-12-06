@@ -75,13 +75,22 @@ class PaginationLimitError(HttpCollectorError):
 
 
 class _ApiEnvelope(BaseModel):
-    """接口顶层响应基础结构校验。"""
+    """接口顶层响应基础结构校验（同时兼容 retcode 与 code，以及 dict/list 两种 data 形态）。"""
 
     model_config = ConfigDict(extra="allow")
 
-    retcode: int = 0
+    retcode: int | None = None
+    code: int | None = None
     message: str = ""
-    data: dict[str, Any] | None = None
+    data: Any = None
+
+    @property
+    def effective_code(self) -> int:
+        if self.retcode is not None:
+            return self.retcode
+        if self.code is not None:
+            return self.code
+        return 0
 
 
 def _extract_nested(obj: dict[str, Any], dotted_path: str) -> Any:
@@ -93,6 +102,22 @@ def _extract_nested(obj: dict[str, Any], dotted_path: str) -> Any:
     return current
 
 
+def _extract_url_params(url: str) -> dict[str, str]:
+    """同时解析标准查询串（?k=v）与前端 SPA Hash 查询串（#/record?k=v）中的参数。"""
+    parsed = urlparse(url)
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    if parsed.fragment and "?" in parsed.fragment:
+        _, frag_query = parsed.fragment.split("?", 1)
+        for key, value in parse_qsl(frag_query, keep_blank_values=True):
+            params.setdefault(key, value)
+    return params
+
+
+def _strip_query_and_fragment(url: str) -> str:
+    parsed = urlparse(url)
+    return urlunparse(parsed._replace(query="", fragment=""))
+
+
 def _with_query_params(
     url: str,
     updates: dict[str, str],
@@ -100,12 +125,12 @@ def _with_query_params(
     remove_keys: Iterable[str] = (),
 ) -> str:
     parsed = urlparse(url)
-    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    params = _extract_url_params(url)
     for k in remove_keys:
         params.pop(k, None)
     params.update(updates)
     new_query = urlencode(params)
-    return urlunparse(parsed._replace(query=new_query))
+    return urlunparse(parsed._replace(query=new_query, fragment=""))
 
 
 class HttpGachaCollector(BaseCollector):
@@ -168,8 +193,11 @@ class HttpGachaCollector(BaseCollector):
         url: str,
         *,
         started_at: float,
+        method: Literal["GET", "POST"] = "GET",
+        json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """发送单次 GET：关闭自动跳转并逐跳重检 HTTPS+白名单，流式限体并有限重试。"""
+        """发送受保护 GET/POST：关闭自动跳转并逐跳重检 HTTPS+白名单，流式限体并有限重试。"""
         pagination = self._profile.pagination
         max_attempts = pagination.max_retries + 1
         last_error: Exception | None = None
@@ -181,11 +209,20 @@ class HttpGachaCollector(BaseCollector):
             except UrlSecurityError as exc:
                 raise HttpSecurityError(self._redact(str(exc))) from exc
 
+            current_method: Literal["GET", "POST"] = method
+            current_body: dict[str, Any] | None = json_body
+
             try:
                 hops = 0
                 while True:
                     self._check_total_timeout(started_at)
-                    with client.stream("GET", current_url) as resp:
+                    req_kwargs: dict[str, Any] = {}
+                    if headers:
+                        req_kwargs["headers"] = headers
+                    if current_method == "POST" and current_body is not None:
+                        req_kwargs["json"] = current_body
+
+                    with client.stream(current_method, current_url, **req_kwargs) as resp:
                         status = resp.status_code
 
                         # 1. 手工处理重定向，每次跳转必须重新严格校验 scheme / host / port
@@ -205,6 +242,10 @@ class HttpGachaCollector(BaseCollector):
                                 raise HttpSecurityError(
                                     f"已拦截恶意重定向：{self._redact(str(exc))}"
                                 ) from exc
+                            # 303 See Other 按 HTTP 规范切换为无体 GET；307/308 保留原方法与 JSON 体
+                            if status == 303:
+                                current_method = "GET"
+                                current_body = None
                             continue
 
                         # 2. 鉴权失败直接报告凭据过期，绝不重试
@@ -277,15 +318,14 @@ class HttpGachaCollector(BaseCollector):
             raise HttpCollectorError(f"接口响应结构不符合预期：{exc}") from exc
 
         msg_lower = envelope.message.lower()
-        if envelope.retcode in AUTH_EXPIRED_RETCODES or (
-            envelope.retcode != 0 and any(kw in msg_lower for kw in AUTH_EXPIRED_KEYWORDS)
+        code = envelope.effective_code
+        if code in AUTH_EXPIRED_RETCODES or (
+            code != 0 and any(kw in msg_lower for kw in AUTH_EXPIRED_KEYWORDS)
         ):
-            raise AuthExpiredError(
-                f"授权凭据已过期或失效（retcode={envelope.retcode}），请重新获取最新链接。"
-            )
-        if envelope.retcode != 0:
+            raise AuthExpiredError(f"授权凭据已过期或失效（retcode={code}），请重新获取最新链接。")
+        if code != 0:
             raise HttpCollectorError(
-                f"接口返回业务错误（retcode={envelope.retcode}）：{self._redact(envelope.message)}"
+                f"接口返回业务错误（retcode={code}）：{self._redact(envelope.message)}"
             )
 
         mapping = self._profile.response_mapping
@@ -404,12 +444,71 @@ class HttpGachaCollector(BaseCollector):
                 return True
         return False
 
+    def _build_page_request(
+        self,
+        *,
+        base_url: str,
+        extracted_params: dict[str, str],
+        pool_type: PoolType,
+        page_num: int,
+        end_id: str,
+    ) -> tuple[Literal["GET", "POST"], str, dict[str, Any] | None]:
+        """按 api_profile.request 构造单页 GET 或 POST+JSON 请求参数。"""
+        req_cfg = self._profile.request
+        pagination = self._profile.pagination
+        pool_val = req_cfg.pool_type_map.get(pool_type, pool_type)
+
+        if req_cfg.method == "POST":
+            target_url = (
+                req_cfg.endpoint_url
+                if req_cfg.endpoint_url
+                else _strip_query_and_fragment(base_url)
+            )
+            body: dict[str, Any] = dict(req_cfg.static_body)
+            if req_cfg.body_param_map:
+                for src_key, dst_key in req_cfg.body_param_map.items():
+                    if src_key in extracted_params:
+                        body[dst_key] = extracted_params[src_key]
+            else:
+                body.update(extracted_params)
+
+            body[req_cfg.pool_param] = pool_val
+            if pagination.mode == "end_id":
+                body[req_cfg.size_param] = pagination.page_size
+                body[req_cfg.cursor_param] = end_id
+            elif pagination.mode == "page":
+                body[req_cfg.size_param] = pagination.page_size
+                body[req_cfg.page_param] = page_num
+            return "POST", target_url, body
+
+        target_base = req_cfg.endpoint_url if req_cfg.endpoint_url else base_url
+        query_updates: dict[str, str] = {
+            req_cfg.pool_param: pool_val,
+        }
+        remove_keys: tuple[str, ...] = ()
+        if pagination.mode == "end_id":
+            query_updates[req_cfg.size_param] = str(pagination.page_size)
+            query_updates[req_cfg.cursor_param] = end_id
+            remove_keys = (req_cfg.page_param,)
+        elif pagination.mode == "page":
+            query_updates[req_cfg.size_param] = str(pagination.page_size)
+            query_updates[req_cfg.page_param] = str(page_num)
+            remove_keys = (req_cfg.cursor_param,)
+
+        if req_cfg.endpoint_url:
+            merged_params = dict(extracted_params)
+            merged_params.update(query_updates)
+            page_url = _with_query_params(target_base, merged_params, remove_keys=remove_keys)
+        else:
+            page_url = _with_query_params(target_base, query_updates, remove_keys=remove_keys)
+        return "GET", page_url, None
+
     def collect(
         self,
         *,
         on_progress: ProgressCallback | None = None,
     ) -> list[GachaRecordInput]:
-        """执行多卡池受限分页采集，全量校验通过后返回四级定序后的记录列表（失败零半截入库）。"""
+        """执行多卡池受限分页采集（支持 GET 与 POST+JSON），全量校验通过后返回定序记录。"""
         if not self._profile.enabled:
             raise CollectorDisabledError(
                 "HTTP 自动采集通道默认处于关闭状态（api_profile.enabled=false），"
@@ -418,10 +517,14 @@ class HttpGachaCollector(BaseCollector):
 
         try:
             base_url = validate_authorized_url(self._auth_url, self._profile)
+            if self._profile.request.endpoint_url:
+                validate_authorized_url(self._profile.request.endpoint_url, self._profile)
         except UrlSecurityError as exc:
             raise HttpSecurityError(self._redact(str(exc))) from exc
 
+        extracted_params = _extract_url_params(base_url)
         pagination = self._profile.pagination
+        req_headers = dict(self._profile.request.headers)
         timeout = httpx.Timeout(
             connect=pagination.connect_timeout_s,
             read=pagination.read_timeout_s,
@@ -457,21 +560,21 @@ class HttpGachaCollector(BaseCollector):
                     if request_made and interval_s > 0:
                         self._sleep(interval_s)
 
-                    query_updates = {
-                        "pool_type": pool_type,
-                        "size": str(pagination.page_size),
-                    }
-                    if pagination.mode == "end_id":
-                        query_updates["end_id"] = end_id
-                        remove_keys: tuple[str, ...] = ("page",)
-                    else:
-                        query_updates["page"] = str(page_num)
-                        remove_keys = ("end_id",)
-
-                    page_url = _with_query_params(base_url, query_updates, remove_keys=remove_keys)
+                    req_method, page_url, req_body = self._build_page_request(
+                        base_url=base_url,
+                        extracted_params=extracted_params,
+                        pool_type=pool_type,
+                        page_num=page_num,
+                        end_id=end_id,
+                    )
                     request_made = True
                     payload = self._request_json_with_guards(
-                        client, page_url, started_at=started_at
+                        client,
+                        page_url,
+                        started_at=started_at,
+                        method=req_method,
+                        json_body=req_body,
+                        headers=req_headers or None,
                     )
                     page_records = self._parse_page_records(
                         payload, pool_type=pool_type, batch_id=batch_id
@@ -523,6 +626,8 @@ class HttpGachaCollector(BaseCollector):
                             )
                         )
 
+                    if pagination.mode == "single":
+                        break
                     if hit_existing:
                         break
                     if len(page_records) < pagination.page_size:

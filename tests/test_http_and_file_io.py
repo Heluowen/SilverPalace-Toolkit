@@ -11,12 +11,13 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from silver_palace.config_loader import ApiProfileConfig, load_config_bundle
+from silver_palace.config_loader import ApiProfileConfig, HttpRequestConfig, load_config_bundle
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import (
     CacheExtractionError,
     CollectorDisabledError,
     discover_candidate_cache_files,
+    extract_authorized_url_from_text,
     extract_url_from_cache,
 )
 from silver_palace.gacha.collectors.file_io import (
@@ -861,3 +862,130 @@ def test_window_locator_finds_ue5_and_appdata_cache_while_ignoring_browsers_and_
     )
     live_windows = enumerate_visible_windows()
     assert isinstance(live_windows, list)
+
+
+def test_http_collector_post_json_spa_hash_and_clipboard_extraction(tmp_path: Path) -> None:
+    """验证 POST+JSON、SPA Hash 链接、single 单次全量模式、307 重检与剪贴板白名单识别。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    post_profile = bundle.api_profile.model_copy(
+        update={
+            "enabled": True,
+            "allowed_hosts": ["gacha.silverpalace.test", "api.silverpalace.test"],
+            "pagination": bundle.api_profile.pagination.model_copy(
+                update={"mode": "single", "request_interval_ms": 50}
+            ),
+            "request": HttpRequestConfig(
+                method="POST",
+                endpoint_url="https://api.silverpalace.test/gacha/query",
+                pool_param="cardPoolType",
+                pool_type_map={"limited_drama": "1"},
+                body_param_map={
+                    "record_id": "recordId",
+                    "player_id": "playerId",
+                    "svr_id": "serverId",
+                },
+                static_body={"languageCode": "zh-Hans"},
+                headers={"X-Client-Channel": "desktop"},
+            ),
+            "response_mapping": bundle.api_profile.response_mapping.model_copy(
+                update={"list_path": "data"}
+            ),
+        }
+    )
+
+    # 1. 剪贴板链接识别：从混杂文字中提取 SPA Hash 授权链接并自动脱敏，同时拒绝非白名单域名
+    clip_text = (
+        "请勿外泄：https://gacha.silverpalace.test/index.html"
+        "#/record?record_id=REC_SECRET_88&player_id=1001&svr_id=cn1&token=TOK_HIDDEN_99"
+    )
+    clip_match = extract_authorized_url_from_text(clip_text, post_profile)
+    assert clip_match is not None
+    assert "REC_SECRET_88" in clip_match.auth_url
+    assert "TOK_HIDDEN_99" not in clip_match.redacted_url
+    assert (
+        extract_authorized_url_from_text(
+            "https://evil.example/gacha/records?token=abc", post_profile
+        )
+        is None
+    )
+
+    # 2. POST + JSON Body（支持 307 同白名单跳转后继续 POST JSON，并解析 {code: 0, data: [...]}）
+    captured_bodies: list[dict[str, Any]] = []
+    captured_headers: list[str] = []
+
+    def _post_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/gacha/query":
+            assert request.method == "POST"
+            return httpx.Response(
+                307,
+                headers={"Location": "https://api.silverpalace.test/gacha/query/v2"},
+            )
+        assert request.method == "POST"
+        assert request.url.path == "/gacha/query/v2"
+        body = json.loads(request.content.decode("utf-8"))
+        captured_bodies.append(body)
+        captured_headers.append(request.headers.get("X-Client-Channel", ""))
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "message": "success",
+                "data": [
+                    {
+                        "id": "post_rec_1",
+                        "pool_type": "limited_drama",
+                        "item_id": "char_ashley",
+                        "name": "灰姑娘",
+                        "item_type": "character",
+                        "rarity": 5,
+                        "time": "2026-12-14 12:30:00",
+                        "order": 1,
+                    }
+                ],
+            },
+        )
+
+    collector = HttpGachaCollector(
+        api_profile=post_profile,
+        auth_url=clip_match.auth_url,
+        pool_types=["limited_drama"],
+        items_config=bundle.items,
+        transport=httpx.MockTransport(_post_handler),
+        sleep_fn=lambda _s: None,
+    )
+    records = collector.collect()
+    assert len(records) == 1
+    assert records[0].item_name == "灰姑娘"
+    assert records[0].item_id == "char_ashley"
+    assert captured_headers == ["desktop"]
+    assert captured_bodies == [
+        {
+            "languageCode": "zh-Hans",
+            "recordId": "REC_SECRET_88",
+            "playerId": "1001",
+            "serverId": "cn1",
+            "cardPoolType": "1",
+        }
+    ]
+
+    # 3. 非白名单 endpoint_url 与覆盖 Host 头均被严格拦截
+    evil_endpoint_profile = post_profile.model_copy(
+        update={
+            "request": post_profile.request.model_copy(
+                update={"endpoint_url": "https://evil.example.com/gacha/query"}
+            )
+        }
+    )
+    with pytest.raises(HttpSecurityError, match="白名单"):
+        HttpGachaCollector(
+            api_profile=evil_endpoint_profile,
+            auth_url=clip_match.auth_url,
+            pool_types=["limited_drama"],
+            transport=httpx.MockTransport(_post_handler),
+            sleep_fn=lambda _s: None,
+        ).collect()
+
+    with pytest.raises(ValueError, match="Host"):
+        HttpRequestConfig(headers={"Host": "spoof.example"})

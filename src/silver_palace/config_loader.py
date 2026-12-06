@@ -416,11 +416,11 @@ class UrlExtractionConfig(BaseModel):
 
 
 class PaginationConfig(BaseModel):
-    """HTTP 分页与网络硬边界配置（P2-SEC-03）。"""
+    """HTTP 分页与网络硬边界配置（P2-SEC-03；支持 end_id、page 与单次全量 single 模式）。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["end_id", "page"] = "end_id"
+    mode: Literal["end_id", "page", "single"] = "end_id"
     page_size: int = Field(default=20, ge=1, le=200)
     max_pages: int = Field(default=500, ge=1, le=1000)
     max_records: int = Field(default=50_000, ge=1, le=200_000)
@@ -430,6 +430,31 @@ class PaginationConfig(BaseModel):
     total_timeout_s: float = Field(default=120.0, gt=0.0, le=600.0)
     max_response_bytes: int = Field(default=4 * 1024 * 1024, gt=0, le=16 * 1024 * 1024)
     max_retries: int = Field(default=3, ge=0, le=5)
+
+
+class HttpRequestConfig(BaseModel):
+    """HTTP 请求方式配置（支持传统 GET 查询参数与 UE5 常见 POST + JSON Body 模式）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    method: Literal["GET", "POST"] = "GET"
+    endpoint_url: str | None = None
+    pool_param: str = Field(default="pool_type", min_length=1, max_length=64)
+    size_param: str = Field(default="size", min_length=1, max_length=64)
+    page_param: str = Field(default="page", min_length=1, max_length=64)
+    cursor_param: str = Field(default="end_id", min_length=1, max_length=64)
+    pool_type_map: dict[PoolType, str] = Field(default_factory=dict)
+    body_param_map: dict[str, str] = Field(default_factory=dict)
+    static_body: dict[str, str | int | bool] = Field(default_factory=dict)
+    headers: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("headers")
+    @classmethod
+    def _reject_host_header_override(cls, headers: dict[str, str]) -> dict[str, str]:
+        for key in headers:
+            if key.strip().lower() == "host":
+                raise ValueError("headers 禁止覆盖 Host 请求头。")
+        return headers
 
 
 class ResponseMappingConfig(BaseModel):
@@ -457,6 +482,7 @@ class ApiProfileConfig(ConfigMetadataBase):
     cache_discovery: CacheDiscoveryConfig
     url_extraction: UrlExtractionConfig
     pagination: PaginationConfig
+    request: HttpRequestConfig = Field(default_factory=HttpRequestConfig)
     response_mapping: ResponseMappingConfig
 
     @field_validator("allowed_hosts")

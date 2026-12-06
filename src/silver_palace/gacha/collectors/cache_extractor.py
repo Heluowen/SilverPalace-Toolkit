@@ -119,6 +119,47 @@ def _copy_readonly_bounded(src: Path, dst: Path, *, max_bytes: int) -> int:
 
 
 _ASCII_PRINTABLE_TRANS_TABLE: bytes = bytes(b if 32 <= b <= 126 else 32 for b in range(256))
+_HTTPS_TOKEN_RE = re.compile(r"https://[^\s\"'<>\\\x00-\x1f\x7f]+")
+MAX_CLIPBOARD_SCAN_CHARS: int = 65_536
+
+
+def extract_authorized_url_from_text(
+    text: str,
+    api_profile: ApiProfileConfig,
+) -> CacheExtractionResult | None:
+    """从剪贴板或任意文本中安全识别最新一条通过白名单校验的 HTTPS 授权链接（纯只读、零落盘）。"""
+    if not text or not text.strip():
+        return None
+    snippet = text[:MAX_CLIPBOARD_SCAN_CHARS]
+    redact_keys = api_profile.url_extraction.redact_query_keys
+
+    # 1. 优先用配置的 url_pattern 反向匹配
+    pattern = re.compile(api_profile.url_extraction.url_pattern)
+    for candidate in reversed(pattern.findall(snippet)):
+        cleaned = str(candidate).strip().rstrip("\"'<>);,")
+        try:
+            valid = validate_authorized_url(cleaned, api_profile)
+        except UrlSecurityError:
+            continue
+        return CacheExtractionResult(
+            auth_url=valid,
+            redacted_url=redact_sensitive_text(valid, extra_keys=redact_keys),
+            source_label="clipboard",
+        )
+
+    # 2. 兜底匹配常规 HTTPS 链接并严格执行 HTTPS + 官方白名单校验（兼容 SPA #/record?... 链接）
+    for candidate in reversed(_HTTPS_TOKEN_RE.findall(snippet)):
+        cleaned = str(candidate).strip().rstrip("\"'<>);,")
+        try:
+            valid = validate_authorized_url(cleaned, api_profile)
+        except UrlSecurityError:
+            continue
+        return CacheExtractionResult(
+            auth_url=valid,
+            redacted_url=redact_sensitive_text(valid, extra_keys=redact_keys),
+            source_label="clipboard",
+        )
+    return None
 
 
 def _scan_latest_valid_url(

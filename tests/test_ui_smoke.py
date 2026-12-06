@@ -119,6 +119,26 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     )
     assert window.collector_page.probe_cache_path_action() == 1
 
+    # 验证剪贴板白名单链接识别、脱敏展示与静默防重机制
+    clip_url = "https://api.silverpalace.example.invalid/gacha/records?authkey=CLIP_SECRET_777"
+    assert (
+        window.collector_page.detect_clipboard_url_action(silent=False, clipboard_text=clip_url)
+        is True
+    )
+    assert window.collector_page.auth_url_edit.text() == clip_url
+    assert "CLIP_SECRET_777" not in window.collector_page.progress_lbl.text()
+    # 相同剪贴板内容在切回窗口静默检测时不重复弹窗
+    assert (
+        window.collector_page.detect_clipboard_url_action(silent=True, clipboard_text=clip_url)
+        is False
+    )
+    assert (
+        window.collector_page.detect_clipboard_url_action(
+            silent=False, clipboard_text="普通非链接文本"
+        )
+        is False
+    )
+
     # 3. 总览页一键导入演示数据 -> 跨页信号联动刷新
     window.navigate_to("dashboard")
     window.state.import_demo_records()

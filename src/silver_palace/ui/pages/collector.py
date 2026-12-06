@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
     QFileDialog,
@@ -17,12 +19,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import ComboBox, InfoBar, LineEdit, PrimaryPushButton, PushButton
+from qfluentwidgets import CheckBox, ComboBox, InfoBar, LineEdit, PrimaryPushButton, PushButton
 
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import (
     CacheExtractionError,
     discover_candidate_cache_files,
+    extract_authorized_url_from_text,
 )
 from silver_palace.gacha.collectors.file_io import (
     FileIOError,
@@ -62,6 +65,8 @@ class CollectorInterface(QScrollArea):
         self._state = state
         self._http_worker: HttpCollectWorker | None = None
         self._cache_worker: CacheSyncWorker | None = None
+        self._last_clipboard_digest: str | None = None
+        self._window_filter_installed = False
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -84,21 +89,32 @@ class CollectorInterface(QScrollArea):
         reserved_layout.setContentsMargins(18, 14, 18, 14)
         reserved_layout.setSpacing(10)
 
+        res_header = QHBoxLayout()
         res_title = QLabel("通过链接或游戏缓存同步")
         res_title.setObjectName("SectionTitle")
+        self.auto_clipboard_checkbox = CheckBox("切回窗口自动识别剪贴板链接")
+        self.auto_clipboard_checkbox.setChecked(True)
+        res_header.addWidget(res_title)
+        res_header.addStretch(1)
+        res_header.addWidget(self.auto_clipboard_checkbox)
 
         self.reserved_status_lbl = QLabel("")
         self.reserved_status_lbl.setWordWrap(True)
 
-        # 1a. 粘贴官方 HTTPS 授权 URL 拉取（排在最前）
+        # 1a. 粘贴或从剪贴板识别官方 HTTPS 授权 URL 拉取（排在最前）
         url_row = QHBoxLayout()
-        url_row.setSpacing(10)
+        url_row.setSpacing(8)
         self.auth_url_edit = LineEdit()
         self.auth_url_edit.setPlaceholderText("粘贴抽卡记录链接 (HTTP/HTTPS URL)")
         self.auth_url_edit.setEchoMode(LineEdit.EchoMode.Password)
+        self.read_clipboard_btn = PushButton("读取剪贴板")
+        self.read_clipboard_btn.clicked.connect(
+            lambda: self.detect_clipboard_url_action(silent=False)
+        )
         self.fetch_url_btn = PrimaryPushButton("通过链接同步")
         self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
         url_row.addWidget(self.auth_url_edit, 1)
+        url_row.addWidget(self.read_clipboard_btn)
         url_row.addWidget(self.fetch_url_btn)
 
         # 1b. 自动定位运行中的游戏窗口 + 本地游戏缓存路径选择与检测
@@ -135,7 +151,7 @@ class CollectorInterface(QScrollArea):
         self.progress_lbl.setWordWrap(True)
         self.progress_lbl.setVisible(False)
 
-        reserved_layout.addWidget(res_title)
+        reserved_layout.addLayout(res_header)
         reserved_layout.addWidget(self.reserved_status_lbl)
         reserved_layout.addLayout(url_row)
         reserved_layout.addLayout(cache_input_row)
@@ -233,6 +249,68 @@ class CollectorInterface(QScrollArea):
 
         self._apply_theme()
         self._refresh_config_state()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if not self._window_filter_installed:
+            top = self.window()
+            if top is not None:
+                top.installEventFilter(self)
+                self._window_filter_installed = True
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if (
+            event.type() == QEvent.Type.WindowActivate
+            and self.isVisible()
+            and self.auto_clipboard_checkbox.isChecked()
+        ):
+            self.detect_clipboard_url_action(silent=True)
+        return super().eventFilter(watched, event)
+
+    def detect_clipboard_url_action(
+        self,
+        *,
+        silent: bool = False,
+        clipboard_text: str | None = None,
+    ) -> bool:
+        """从系统剪贴板只读识别官方白名单 HTTPS 抽卡链接并自动填入（绝不泄露明文凭据）。"""
+        if clipboard_text is None:
+            clipboard = QGuiApplication.clipboard()
+            raw_text = clipboard.text() if clipboard is not None else ""
+        else:
+            raw_text = clipboard_text
+
+        matched = extract_authorized_url_from_text(raw_text, self._state.bundle.api_profile)
+        if matched is None:
+            if not silent:
+                hint = (
+                    "剪贴板中未发现官方白名单 HTTPS 抽卡链接。"
+                    if self._state.bundle.api_profile.enabled
+                    else "剪贴板中未发现匹配当前白名单的 HTTPS 链接（在线同步待公测后开放）。"
+                )
+                self.progress_lbl.setText(hint)
+                self.progress_lbl.setVisible(True)
+                InfoBar.warning(title="未识别到有效链接", content=hint, parent=self, duration=3500)
+            return False
+
+        digest = hashlib.sha256(matched.auth_url.encode("utf-8")).hexdigest()
+        if silent and digest == self._last_clipboard_digest:
+            return False
+        self._last_clipboard_digest = digest
+
+        self.auth_url_edit.setText(matched.auth_url)
+        self.progress_lbl.setText(
+            f"已从剪贴板识别抽卡链接（已脱敏：{matched.redacted_url[:72]}），"
+            "点击「通过链接同步」即可拉取。"
+        )
+        self.progress_lbl.setVisible(True)
+        InfoBar.success(
+            title="已识别剪贴板链接",
+            content="授权链接已自动填入上方输入框（已加密掩码保护）。",
+            parent=self,
+            duration=3000,
+        )
+        return True
 
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
