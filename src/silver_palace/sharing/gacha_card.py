@@ -464,14 +464,8 @@ def render_gacha_dossier(
         font=f_small,
     )
     draw.text(
-        (pad + 28 * s, y + 306 * s),
-        f"算法 v{luck_report.algorithm_version} | Seed {luck_report.seed_used}",
-        fill=MUTED_TEXT,
-        font=f_small,
-    )
-    draw.text(
-        (pad + 28 * s, y + 334 * s),
-        truncate_text_to_width(draw, luck_report.disclaimer, f_small, 520 * s),
+        (pad + 28 * s, y + 318 * s),
+        truncate_text_to_width(draw, "仅供娱乐参考，不代表未来抽卡概率。", f_small, 520 * s),
         fill=MUTED_TEXT,
         font=f_small,
     )

@@ -95,7 +95,7 @@ class GachaAnalyticsInterface(QScrollArea):
         planner_layout.setSpacing(10)
 
         planner_header = QHBoxLayout()
-        planner_title = QLabel("离线反应釜晶体抽数规划器")
+        planner_title = QLabel("抽数与晶体规划")
         planner_title.setObjectName("SectionTitle")
         self.planner_toggle = CheckBox("展开规划器")
         self.planner_toggle.setChecked(True)
@@ -127,7 +127,7 @@ class GachaAnalyticsInterface(QScrollArea):
         self.target_spin.setValue(1)
 
         self.guaranteed_chk = CheckBox("已在大保底状态")
-        self.calc_btn = PrimaryPushButton("计算抽数缺口与精确概率")
+        self.calc_btn = PrimaryPushButton("计算抽数规划")
         self.calc_btn.clicked.connect(self.recalculate_plan)
 
         form_grid.addWidget(QLabel("现有反应釜晶体："), 0, 0)
@@ -139,9 +139,7 @@ class GachaAnalyticsInterface(QScrollArea):
         form_grid.addWidget(self.guaranteed_chk, 1, 2)
         form_grid.addWidget(self.calc_btn, 1, 3)
 
-        self.plan_result_label = QLabel(
-            "点击上方按钮，结合真实已垫保底计算最坏缺口与 DP 精确出货率。"
-        )
+        self.plan_result_label = QLabel("点击上方按钮查看所需抽数与出货概率。")
         self.plan_result_label.setObjectName("BodyText")
         self.plan_result_label.setWordWrap(True)
 
@@ -215,11 +213,11 @@ class GachaAnalyticsInterface(QScrollArea):
             guaranteed_up_next=self.guaranteed_chk.isChecked(),
         )
         self.plan_result_label.setText(
-            f"【{plan.display_name}】当前已垫 {plan.current_pity} 抽 | "
-            f"可用总抽数 {plan.total_available_pulls} 抽 | "
-            f"最坏需 {plan.worst_case_pulls_needed} 抽"
-            f"（缺口 {plan.pulls_shortfall_worst_case} 抽 / "
-            f"{plan.currency_shortfall_worst_case:,} {plan.currency_name}） | "
-            f"期望约 {plan.expected_pulls_needed:.1f} 抽 | "
-            f"达成 {plan.target_copies} 个目标精确概率：{plan.hit_probability * 100:.2f}%"
+            f"【{plan.display_name}】已垫 {plan.current_pity} 抽 · "
+            f"现有 {plan.total_available_pulls} 抽 · "
+            f"保底最多需 {plan.worst_case_pulls_needed} 抽"
+            f"（还差 {plan.pulls_shortfall_worst_case} 抽 / "
+            f"{plan.currency_shortfall_worst_case:,} {plan.currency_name}） · "
+            f"预计约 {plan.expected_pulls_needed:.1f} 抽 · "
+            f"达成概率 {plan.hit_probability * 100:.2f}%"
         )

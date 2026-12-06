@@ -41,9 +41,7 @@ class PreviewNoticeBanner(QFrame):
         self.setObjectName("PreviewBanner")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(14, 8, 14, 8)
-        self._label = QLabel(
-            "【预览 / 待验证】当前使用公测前瞻卡池规则与词典数据，待 2026-12-14 公测实机核验校准。"
-        )
+        self._label = QLabel("【预览数据】当前卡池规则来自公测前瞻，待公测后更新校准。")
         self._label.setWordWrap(True)
         layout.addWidget(self._label)
 

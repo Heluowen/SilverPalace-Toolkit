@@ -72,15 +72,15 @@ class DashboardInterface(QScrollArea):
         title_col.setSpacing(4)
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
-        self._heading = QLabel("白银之城 · 菲莉亚娜侦探手账")
+        self._heading = QLabel("白银之城 · 侦探手账")
         self._heading.setObjectName("GoldHeading")
-        self._wax_badge = QLabel("菲莉亚娜 3 年 · CASE FILE")
+        self._wax_badge = QLabel("菲莉亚娜 3 年")
         self._wax_badge.setObjectName("WaxSealBadge")
         title_row.addWidget(self._heading)
         title_row.addWidget(self._wax_badge)
         title_row.addStretch(1)
 
-        self._subtitle = QLabel("液态白银与寓言交织的雾都破幕档案 · 纯本地离线 · 零内存扫描")
+        self._subtitle = QLabel("白银城破幕记录与保底档案")
         self._subtitle.setObjectName("MutedText")
         title_col.addLayout(title_row)
         title_col.addWidget(self._subtitle)
@@ -114,10 +114,8 @@ class DashboardInterface(QScrollArea):
         kpi_grid.setSpacing(12)
         self._kpi_pulls = KpiCard("累计破幕总抽数", "0", "全五池合并统计", accent="accent")
         self._kpi_five = KpiCard("五星总出货数", "0", "综合出金率 --", accent="gold")
-        self._kpi_currency = KpiCard(
-            "折合反应釜晶体", "0", "单抽 160 晶体（预览）", accent="purple"
-        )
-        self._kpi_luck = KpiCard("血统评级", "--", "点击欧非档案查看详情", accent="emerald")
+        self._kpi_currency = KpiCard("折合反应釜晶体", "0", "每抽 160 晶体", accent="purple")
+        self._kpi_luck = KpiCard("血统评级", "--", "点击欧非档案查看", accent="emerald")
 
         kpi_grid.addWidget(self._kpi_pulls, 0, 0)
         kpi_grid.addWidget(self._kpi_five, 0, 1)

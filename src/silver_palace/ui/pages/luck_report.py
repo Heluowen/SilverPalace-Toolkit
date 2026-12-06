@@ -72,7 +72,7 @@ class LuckReportInterface(QScrollArea):
         self.sample_notice_lbl.setObjectName("DangerText")
         self.sample_notice_lbl.setVisible(False)
 
-        self.insights_lbl = QLabel("导入破幕记录后自动基于固定种子运行蒙特卡洛评估。")
+        self.insights_lbl = QLabel("导入破幕记录后自动评定血统等级。")
         self.insights_lbl.setObjectName("BodyText")
         self.insights_lbl.setWordWrap(True)
 
@@ -80,7 +80,7 @@ class LuckReportInterface(QScrollArea):
         self.meta_lbl.setObjectName("MutedText")
         self.meta_lbl.setWordWrap(True)
 
-        self.recompute_btn = PrimaryPushButton("重新运行 20,000 次固定种子评估")
+        self.recompute_btn = PrimaryPushButton("重新评估血统")
         self.recompute_btn.clicked.connect(
             lambda: self.refresh_luck(simulations=20_000, force=True)
         )
@@ -107,10 +107,10 @@ class LuckReportInterface(QScrollArea):
         share_layout.setSpacing(10)
 
         share_header = QHBoxLayout()
-        share_title = QLabel("破幕侦探卷宗战报长图（2x 超采样 · 纯净无元数据 PNG）")
+        share_title = QLabel("破幕战报长图")
         share_title.setObjectName("SectionTitle")
 
-        self.hide_uid_checkbox = CheckBox("隐藏 UID（推荐，默认开启）")
+        self.hide_uid_checkbox = CheckBox("隐藏 UID")
         self.hide_uid_checkbox.setChecked(True)  # P2-SEC-04 硬性默认隐藏 UID
         self.hide_uid_checkbox.stateChanged.connect(lambda _s: self.render_preview())
 
@@ -121,11 +121,11 @@ class LuckReportInterface(QScrollArea):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
-        self.render_btn = PrimaryPushButton("生成 / 刷新卷宗长图预览")
+        self.render_btn = PrimaryPushButton("生成战报图")
         self.render_btn.clicked.connect(self.render_preview)
-        self.copy_btn = PushButton("一键复制到剪贴板")
+        self.copy_btn = PushButton("复制图片")
         self.copy_btn.clicked.connect(self._copy_to_clipboard)
-        self.save_btn = PushButton("保存纯净 PNG")
+        self.save_btn = PushButton("保存图片")
         self.save_btn.clicked.connect(self._save_png_dialog)
 
         btn_row.addWidget(self.render_btn)
@@ -134,9 +134,7 @@ class LuckReportInterface(QScrollArea):
         btn_row.addStretch(1)
         share_layout.addLayout(btn_row)
 
-        self.preview_image_lbl = QLabel(
-            "点击「生成 / 刷新卷宗长图预览」即可离线渲染 1080px 战报图。"
-        )
+        self.preview_image_lbl = QLabel("点击「生成战报图」预览你的破幕卷宗。")
         self.preview_image_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_image_lbl.setMinimumHeight(240)
         self.preview_image_lbl.setObjectName("MutedText")
@@ -169,9 +167,7 @@ class LuckReportInterface(QScrollArea):
         """账号切换、数据更新或重算后清空旧战报图缓存，防止跨账号导出串台。"""
         self._last_dossier = None
         self.preview_image_lbl.clear()
-        self.preview_image_lbl.setText(
-            "点击「生成 / 刷新卷宗长图预览」即可离线渲染 1080px 战报图。"
-        )
+        self.preview_image_lbl.setText("点击「生成战报图」预览你的破幕卷宗。")
 
     def _on_data_refreshed(self, *_: object) -> None:
         self._preview_banner.set_preview_visible(
@@ -216,15 +212,9 @@ class LuckReportInterface(QScrollArea):
             lines.append(f"★ {hl}")
         for ll in report.lowlights:
             lines.append(f"• {ll}")
-        if report.up_dimension_redistributed:
-            lines.append("※ 当前卡池规则为不歪或无小保底样本，定向命中 30% 权重已按比例重分配。")
         self.insights_lbl.setText("\n".join(lines))
 
-        self.meta_lbl.setText(
-            f"模拟次数：{report.simulations:,} | 固定种子：{report.seed_used} | "
-            f"算法 v{report.algorithm_version} | 规则哈希：{report.rules_hash[:19]}…\n"
-            f"{report.disclaimer}"
-        )
+        self.meta_lbl.setText("仅供娱乐参考，不代表未来抽卡概率。")
         self.radar_chart.set_report(report)
         return report
 

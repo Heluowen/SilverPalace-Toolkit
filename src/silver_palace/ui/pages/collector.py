@@ -72,33 +72,27 @@ class CollectorInterface(QScrollArea):
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
 
-        # 1. 主推荐区：离线文件互通（SPGF v1 / UTF-8-BOM CSV / 演示数据）
+        # 1. 导入与导出记录
         io_card = QFrame()
         io_card.setObjectName("VictoriaCard")
         io_layout = QVBoxLayout(io_card)
         io_layout.setContentsMargins(18, 14, 18, 14)
         io_layout.setSpacing(10)
 
-        io_title = QLabel("离线记录导入与导出（v1.0 推荐主通道）")
+        io_title = QLabel("导入与导出记录")
         io_title.setObjectName("SectionTitle")
-        io_desc = QLabel(
-            "支持 SPGF v1 开放互通 JSON（参考 UIGF v4，支持多账号与跨时区）及 UTF-8-BOM CSV"
-            "（自动中和 = + - @ 等公式注入前缀）。纯本地离线运行，零网络外联。"
-        )
-        io_desc.setObjectName("MutedText")
-        io_desc.setWordWrap(True)
 
         io_btns = QHBoxLayout()
         io_btns.setSpacing(10)
-        self.import_spgf_btn = PrimaryPushButton("导入 SPGF v1 JSON")
+        self.import_spgf_btn = PrimaryPushButton("导入 JSON")
         self.import_spgf_btn.clicked.connect(self._on_import_spgf)
-        self.export_spgf_btn = PushButton("导出 SPGF v1 JSON")
+        self.export_spgf_btn = PushButton("导出 JSON")
         self.export_spgf_btn.clicked.connect(self._on_export_spgf)
         self.import_csv_btn = PushButton("导入 CSV")
         self.import_csv_btn.clicked.connect(self._on_import_csv)
-        self.export_csv_btn = PushButton("导出安全 CSV")
+        self.export_csv_btn = PushButton("导出 CSV")
         self.export_csv_btn.clicked.connect(self._on_export_csv)
-        self.demo_btn = PushButton("一键载入演示数据")
+        self.demo_btn = PushButton("载入演示数据")
         self.demo_btn.clicked.connect(self._on_import_demo)
 
         for btn in (
@@ -112,7 +106,6 @@ class CollectorInterface(QScrollArea):
         io_btns.addStretch(1)
 
         io_layout.addWidget(io_title)
-        io_layout.addWidget(io_desc)
         io_layout.addLayout(io_btns)
         root.addWidget(io_card)
 
@@ -135,7 +128,7 @@ class CollectorInterface(QScrollArea):
             self.pool_combo.addItem(self._state.bundle.rules.pools[pt].display_name, userData=pt)
 
         self.item_name_edit = LineEdit()
-        self.item_name_edit.setPlaceholderText("输入角色或动机卡名称（支持中英文别名自动关联）")
+        self.item_name_edit.setPlaceholderText("输入角色或武器名称")
         self._refresh_completer()
 
         self.rarity_combo = ComboBox()
@@ -145,7 +138,7 @@ class CollectorInterface(QScrollArea):
 
         self.time_edit = LineEdit()
         self.time_edit.setText(utc_now_iso8601())
-        self.time_edit.setPlaceholderText("UTC (YYYY-MM-DDTHH:MM:SSZ) 或服务器本地时间")
+        self.time_edit.setPlaceholderText("抽卡时间（如 2026-12-14 12:00:00）")
 
         self.add_manual_btn = PrimaryPushButton("录入至当前账号")
         self.add_manual_btn.clicked.connect(self.submit_manual_record)
@@ -170,7 +163,7 @@ class CollectorInterface(QScrollArea):
         reserved_layout.setContentsMargins(18, 14, 18, 14)
         reserved_layout.setSpacing(10)
 
-        res_title = QLabel("本地游戏缓存获取抽卡历史 & 授权 URL 拉取（只读防锁 · 零内存扫描）")
+        res_title = QLabel("从游戏缓存或链接同步")
         res_title.setObjectName("SectionTitle")
 
         self.reserved_status_lbl = QLabel("")
@@ -180,14 +173,12 @@ class CollectorInterface(QScrollArea):
         cache_row = QHBoxLayout()
         cache_row.setSpacing(8)
         self.cache_path_edit = LineEdit()
-        self.cache_path_edit.setPlaceholderText(
-            "选择《白银之城》游戏安装目录、webCaches 目录或单个缓存文件 (data_2 / .log)"
-        )
+        self.cache_path_edit.setPlaceholderText("选择《白银之城》游戏目录或缓存文件")
         self.browse_cache_dir_btn = PushButton("选择游戏目录")
         self.browse_cache_dir_btn.clicked.connect(self._on_browse_cache_dir)
         self.browse_cache_file_btn = PushButton("选择缓存文件")
         self.browse_cache_file_btn.clicked.connect(self._on_browse_cache_file)
-        self.probe_cache_btn = PushButton("探测缓存文件")
+        self.probe_cache_btn = PushButton("检测缓存")
         self.probe_cache_btn.clicked.connect(self.probe_cache_path_action)
         self.sync_cache_btn = PrimaryPushButton("从缓存获取抽卡历史")
         self.sync_cache_btn.clicked.connect(self._on_sync_from_cache)
@@ -202,21 +193,17 @@ class CollectorInterface(QScrollArea):
         url_row = QHBoxLayout()
         url_row.setSpacing(10)
         self.auth_url_edit = LineEdit()
-        self.auth_url_edit.setPlaceholderText(
-            "或直接粘贴官方 HTTPS 抽卡历史链接（纯内存使用不落盘）"
-        )
+        self.auth_url_edit.setPlaceholderText("或粘贴抽卡记录链接")
         self.auth_url_edit.setEchoMode(LineEdit.EchoMode.Password)
-        self.fetch_url_btn = PushButton("使用粘贴 URL 拉取")
+        self.fetch_url_btn = PushButton("通过链接同步")
         self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
         url_row.addWidget(self.auth_url_edit, 1)
         url_row.addWidget(self.fetch_url_btn)
 
-        self.progress_lbl = QLabel(
-            "缓存提取说明：先以只读方式将 WebView 缓存（data_2）或日志复制至临时副本再扫描提取"
-            "最新 HTTPS 链接并立即销毁副本；凭据仅驻留内存，绝不落盘、绝不扫描游戏进程。"
-        )
+        self.progress_lbl = QLabel("")
         self.progress_lbl.setObjectName("MutedText")
         self.progress_lbl.setWordWrap(True)
+        self.progress_lbl.setVisible(False)
 
         reserved_layout.addWidget(res_title)
         reserved_layout.addWidget(self.reserved_status_lbl)
@@ -256,16 +243,11 @@ class CollectorInterface(QScrollArea):
         self.fetch_url_btn.setEnabled(enabled)
         pal = self._state.palette
         if enabled:
-            self.reserved_status_lbl.setText(
-                f"✓ 已启用本地缓存提取与受限 HTTPS 采集"
-                f"（官方域名白名单：{', '.join(api_cfg.allowed_hosts)}）。"
-            )
+            self.reserved_status_lbl.setText("已开启自动同步，可选择游戏目录或粘贴链接获取记录。")
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.emerald}; font-size: 12px;")
         else:
             self.reserved_status_lbl.setText(
-                "⏸ 当前联网采集默认关闭（configs/api_profile.json enabled=false）："
-                "可先点击「探测缓存文件」纯离线检查本地目录，待 12/14 公测实机核验官方域名后启用；"
-                "v1.0 绝不包含任何游戏进程内存扫描或 OpenProcess 调用。"
+                "自动同步暂未开启（等待公测后开放），可先使用上方导入或手动录入。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
 
@@ -470,29 +452,31 @@ class CollectorInterface(QScrollArea):
                 Path(raw), self._state.bundle.api_profile, include_heuristics=True
             )
         except (CacheExtractionError, PathSecurityError, OSError) as exc:
-            self.progress_lbl.setText(f"缓存探测失败：{exc}")
-            InfoBar.error(title="缓存探测失败", content=str(exc), parent=self, duration=4500)
+            self.progress_lbl.setText(f"缓存检测失败：{exc}")
+            self.progress_lbl.setVisible(True)
+            InfoBar.error(title="缓存检测失败", content=str(exc), parent=self, duration=4500)
             return 0
 
         if not found:
-            self.progress_lbl.setText("未在所选路径发现 data_2 / data_3 或游戏日志，请确认目录。")
+            self.progress_lbl.setText("未发现缓存文件，请先在游戏内打开抽卡记录页后再试。")
+            self.progress_lbl.setVisible(True)
             InfoBar.warning(
-                title="未找到候选缓存文件",
-                content="建议在游戏内先打开一次「破幕历史记录」页面后再探测。",
+                title="未找到缓存文件",
+                content="建议在游戏内先打开一次「破幕历史记录」页面后再试。",
                 parent=self,
                 duration=4000,
             )
             return 0
 
-        top_names = "、".join(item.relative_label for item in found[:3])
         self.progress_lbl.setText(
-            f"纯离线探测完成：发现 {len(found)} 个候选缓存/日志文件（最新：{top_names}）。"
+            f"已检测到 {len(found)} 个缓存文件（最新：{found[0].relative_label}）。"
         )
+        self.progress_lbl.setVisible(True)
         InfoBar.success(
-            title="缓存文件探测就绪",
-            content=f"已定位 {len(found)} 个候选缓存文件（最新：{found[0].relative_label}）。",
+            title="已找到缓存文件",
+            content=f"检测到 {len(found)} 个缓存文件。",
             parent=self,
-            duration=3500,
+            duration=3000,
         )
         return len(found)
 
@@ -535,7 +519,8 @@ class CollectorInterface(QScrollArea):
         ]
         self.sync_cache_btn.setEnabled(False)
         self.fetch_url_btn.setEnabled(False)
-        self.progress_lbl.setText("正在只读拷贝本地缓存并提取授权链接（零内存扫描）…")
+        self.progress_lbl.setText("正在读取缓存并同步记录…")
+        self.progress_lbl.setVisible(True)
 
         worker = CacheSyncWorker(
             api_profile=self._state.bundle.api_profile,
@@ -593,7 +578,8 @@ class CollectorInterface(QScrollArea):
         ]
         self.sync_cache_btn.setEnabled(False)
         self.fetch_url_btn.setEnabled(False)
-        self.progress_lbl.setText("正在受限 HTTPS 白名单通道内拉取，请稍候…")
+        self.progress_lbl.setText("正在同步抽卡记录，请稍候…")
+        self.progress_lbl.setVisible(True)
         # 立即清空输入框，防止明文凭据长时间滞留控件内存
         self.auth_url_edit.clear()
 

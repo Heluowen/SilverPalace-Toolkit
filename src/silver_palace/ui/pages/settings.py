@@ -47,11 +47,11 @@ from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner
 
 COMMON_TIMEZONES: tuple[tuple[str, str], ...] = (
-    ("国服固定东八区 (Etc/GMT-8)", "Etc/GMT-8"),
-    ("上海时间 (Asia/Shanghai)", "Asia/Shanghai"),
-    ("东京时间 (Asia/Tokyo)", "Asia/Tokyo"),
-    ("美东夏令时 (America/New_York)", "America/New_York"),
-    ("协调世界时 (UTC)", "UTC"),
+    ("东八区（国服默认）", "Etc/GMT-8"),
+    ("上海时间", "Asia/Shanghai"),
+    ("东京时间", "Asia/Tokyo"),
+    ("美东时间", "America/New_York"),
+    ("UTC 标准时", "UTC"),
 )
 
 
@@ -85,7 +85,7 @@ class SettingsInterface(QScrollArea):
         acct_layout.setContentsMargins(18, 14, 18, 14)
         acct_layout.setSpacing(10)
 
-        acct_title = QLabel("多账号档案与服务器时区隔离")
+        acct_title = QLabel("账号管理")
         acct_title.setObjectName("SectionTitle")
         acct_layout.addWidget(acct_title)
 
@@ -133,7 +133,7 @@ class SettingsInterface(QScrollArea):
         ui_layout.setContentsMargins(18, 14, 18, 14)
         ui_layout.setSpacing(10)
 
-        ui_title = QLabel("《白银之城》液银主题与全局 DPI 缩放")
+        ui_title = QLabel("外观与缩放")
         ui_title.setObjectName("SectionTitle")
         ui_layout.addWidget(ui_title)
 
@@ -141,7 +141,7 @@ class SettingsInterface(QScrollArea):
         ui_row.setSpacing(12)
 
         self.theme_combo = ComboBox()
-        self.theme_combo.addItem("深色模式 · 液银雾都午夜蓝（默认）", userData="dark")
+        self.theme_combo.addItem("深色模式 · 液银雾都蓝", userData="dark")
         self.theme_combo.addItem("浅色模式 · 白银晨雾白", userData="light")
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
 
@@ -150,20 +150,12 @@ class SettingsInterface(QScrollArea):
             self.scale_combo.addItem(scale_factor_to_label(factor), userData=factor)
         self.scale_combo.currentIndexChanged.connect(self._on_scale_changed)
 
-        ui_row.addWidget(QLabel("视觉主题："))
+        ui_row.addWidget(QLabel("界面主题："))
         ui_row.addWidget(self.theme_combo)
-        ui_row.addWidget(QLabel("全局缩放（重启生效）："))
+        ui_row.addWidget(QLabel("界面缩放（重启生效）："))
         ui_row.addWidget(self.scale_combo)
         ui_row.addStretch(1)
         ui_layout.addLayout(ui_row)
-
-        scale_hint = QLabel(
-            "缩放档位将在下次启动创建 QApplication 前统一通过 QT_SCALE_FACTOR 生效，"
-            "避免与系统 DPI 叠加错位。"
-        )
-        scale_hint.setObjectName("MutedText")
-        scale_hint.setWordWrap(True)
-        ui_layout.addWidget(scale_hint)
         root.addWidget(ui_card)
 
         # 3. 卡池规则只读预览表与社区 .zip 安全白名单导入（P0-03）
@@ -174,9 +166,9 @@ class SettingsInterface(QScrollArea):
         rules_layout.setSpacing(10)
 
         rules_header = QHBoxLayout()
-        rules_title = QLabel("当前生效卡池规则与社区数据包更新")
+        rules_title = QLabel("卡池规则与数据包")
         rules_title.setObjectName("SectionTitle")
-        self.import_pack_btn = PrimaryPushButton("导入社区静态数据包 (.zip)")
+        self.import_pack_btn = PrimaryPushButton("导入数据包 (.zip)")
         self.import_pack_btn.clicked.connect(self._on_import_community_pack)
         rules_header.addWidget(rules_title)
         rules_header.addStretch(1)
@@ -184,30 +176,29 @@ class SettingsInterface(QScrollArea):
         rules_layout.addLayout(rules_header)
 
         self.rules_meta_lbl = QLabel("")
-        self.rules_meta_lbl.setObjectName("MutedText")
-        self.rules_meta_lbl.setWordWrap(True)
+        self.rules_meta_lbl.setVisible(False)
         rules_layout.addWidget(self.rules_meta_lbl)
 
         self.rules_table = TableWidget()
         self.rules_table.setColumnCount(6)
         self.rules_table.setHorizontalHeaderLabels(
-            ["卡池", "硬保底", "重置条件", "定向占比", "基础 5★ 率", "上限/继承"]
+            ["卡池", "保底抽数", "保底机制", "UP 占比", "5★ 概率", "继承规则"]
         )
         self.rules_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rules_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.rules_table.setFixedHeight(210)
+        self.rules_table.setFixedHeight(245)
         self.rules_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         rules_layout.addWidget(self.rules_table)
         root.addWidget(rules_card)
 
-        # 4. SQLite 官方在线热备份与安全恢复（P2-SEC-02）
+        # 4. 数据备份与恢复（P2-SEC-02）
         backup_card = QFrame()
         backup_card.setObjectName("VictoriaCard")
         backup_layout = QVBoxLayout(backup_card)
         backup_layout.setContentsMargins(18, 14, 18, 14)
         backup_layout.setSpacing(10)
 
-        backup_title = QLabel("SQLite 官方在线热备份与安全恢复")
+        backup_title = QLabel("数据备份与恢复")
         backup_title.setObjectName("SectionTitle")
         backup_layout.addWidget(backup_title)
 
@@ -217,36 +208,33 @@ class SettingsInterface(QScrollArea):
         self.keep_backups_spin.setRange(1, 50)
         self.keep_backups_spin.setValue(10)
 
-        self.backup_now_btn = PrimaryPushButton("立即执行在线热备份")
+        self.backup_now_btn = PrimaryPushButton("立即备份")
         self.backup_now_btn.clicked.connect(self.backup_now_action)
-        self.restore_btn = PushButton("从备份安全恢复")
+        self.restore_btn = PushButton("恢复备份")
         self.restore_btn.clicked.connect(self._on_restore_backup)
 
-        backup_row.addWidget(QLabel("保留最近备份数："))
+        backup_row.addWidget(QLabel("保留备份份数："))
         backup_row.addWidget(self.keep_backups_spin)
         backup_row.addWidget(self.backup_now_btn)
         backup_row.addWidget(self.restore_btn)
         backup_row.addStretch(1)
         backup_layout.addLayout(backup_row)
 
-        self.backup_status_lbl = QLabel(f"数据目录：{self._state.paths.data_dir}")
+        self.backup_status_lbl = QLabel("")
         self.backup_status_lbl.setObjectName("MutedText")
         self.backup_status_lbl.setWordWrap(True)
+        self.backup_status_lbl.setVisible(False)
         backup_layout.addWidget(self.backup_status_lbl)
         root.addWidget(backup_card)
 
-        # 5. 安全隐私与免责声明
+        # 5. 关于
         privacy_card = QFrame()
         privacy_card.setObjectName("VictoriaCard")
         privacy_layout = QVBoxLayout(privacy_card)
         privacy_layout.setContentsMargins(18, 14, 18, 14)
-        privacy_title = QLabel("安全基线与开源免责声明")
+        privacy_title = QLabel("关于")
         privacy_title.setObjectName("SectionTitle")
-        privacy_body = QLabel(
-            "1. 本工具（SilverPalace-Toolkit）基于 MIT 协议开源，默认 100% 本地离线运行。\n"
-            "2. 严格零内存读取：v1.0 不扫描游戏进程，社区数据包严禁覆盖采集配置与代码。\n"
-            "3. 数据目录受 Win32 DACL 权限隔离；分享长图默认隐藏 UID 并清除全部元数据。"
-        )
+        privacy_body = QLabel("白银之城侦探手账 · 数据仅保存在本机，不会上传您的账号记录。")
         privacy_body.setObjectName("MutedText")
         privacy_body.setWordWrap(True)
         privacy_layout.addWidget(privacy_title)
@@ -351,6 +339,7 @@ class SettingsInterface(QScrollArea):
             share_txt = (
                 "无 UP" if r.rate_up_share_5star is None else f"{r.rate_up_share_5star * 100:.0f}%"
             )
+            reset_txt = "必出 UP 5★" if r.hard_pity_resets_on == "rate_up_5star" else "任意 5★ 重置"
             limit_txt = (
                 f"限 {r.max_pulls} 抽·不继承"
                 if r.max_pulls is not None
@@ -358,8 +347,8 @@ class SettingsInterface(QScrollArea):
             )
             cells = [
                 r.display_name,
-                str(r.hard_pity),
-                r.hard_pity_resets_on,
+                f"{r.hard_pity} 抽",
+                reset_txt,
                 share_txt,
                 f"{r.base_rate_5star * 100:.2f}%",
                 limit_txt,
@@ -404,10 +393,11 @@ class SettingsInterface(QScrollArea):
         except (DatabaseError, OSError, PathSecurityError) as exc:
             InfoBar.error(title="在线热备份失败", content=str(exc), parent=self, duration=4500)
             return None
-        self.backup_status_lbl.setText(f"最近热备份：{path.name}（目录：{path.parent}）")
+        self.backup_status_lbl.setText(f"已备份至：{path.name}")
+        self.backup_status_lbl.setVisible(True)
         InfoBar.success(
-            title="在线热备份成功",
-            content=f"已保存一致快照：{path.name}",
+            title="备份成功",
+            content=f"已保存备份：{path.name}",
             parent=self,
             duration=3000,
         )
@@ -430,10 +420,11 @@ class SettingsInterface(QScrollArea):
             InfoBar.error(title="安全恢复已拒绝", content=str(exc), parent=self, duration=5000)
             return
         self._state.refresh_accounts_and_data()
-        self.backup_status_lbl.setText(f"已恢复备份，原库快照已留存于：{pre_snap.name}")
+        self.backup_status_lbl.setText(f"已恢复备份（原数据备份：{pre_snap.name}）")
+        self.backup_status_lbl.setVisible(True)
         InfoBar.success(
-            title="安全恢复成功",
-            content=f"数据库已恢复，并自动备份恢复前状态至 {pre_snap.name}。",
+            title="恢复成功",
+            content="记录已恢复，原数据已自动留存备份。",
             parent=self,
             duration=3500,
         )

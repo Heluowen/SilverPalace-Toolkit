@@ -107,7 +107,7 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     window.navigate_to("analytics")
     window.analytics_page.select_pool("limited_drama")
     window.analytics_page.recalculate_plan()
-    assert "精确概率" in window.analytics_page.plan_result_label.text()
+    assert "达成概率" in window.analytics_page.plan_result_label.text()
     pie_px = window.analytics_page.pie_chart.grab()
     hist_px = window.analytics_page.hist_chart.grab()
     assert not pie_px.isNull() and pie_px.width() > 0
@@ -118,7 +118,7 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     assert window.luck_page.hide_uid_checkbox.isChecked() is True
     rep_20k = window.luck_page.refresh_luck(simulations=20_000, force=True)
     assert rep_20k is not None and rep_20k.simulations == 20_000
-    assert "20,000" in window.luck_page.meta_lbl.text()
+    assert "娱乐参考" in window.luck_page.meta_lbl.text()
     dossier = window.luck_page.render_preview()
     assert dossier is not None
     assert dossier.uid_hidden is True

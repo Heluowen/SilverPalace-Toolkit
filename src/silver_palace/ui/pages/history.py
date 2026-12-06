@@ -68,10 +68,7 @@ class _BatchEditDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        hint = QLabel(
-            f"正在批量修改已选中的 {selected_count} 条记录（留空或保持原值的字段不会被改动；"
-            "提交后将自动标记手工覆盖保护，且支持一步撤销）。"
-        )
+        hint = QLabel(f"已选 {selected_count} 条记录，留空或保持原值的项不会被改动。")
         hint.setWordWrap(True)
         hint.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
         layout.addWidget(hint)
@@ -91,7 +88,7 @@ class _BatchEditDialog(QDialog):
         self.banner_combo.addItem("清除期数标注 (null)", userData=None)
 
         self.item_name_edit = LineEdit()
-        self.item_name_edit.setPlaceholderText("留空保持原名称（输入支持中英文图鉴自动补全）")
+        self.item_name_edit.setPlaceholderText("留空保持原名称")
         suggestions: list[str] = []
         for item in state.bundle.items.items:
             suggestions.append(item.name)
@@ -227,11 +224,11 @@ class HistoryInterface(QScrollArea):
         self.source_filter.currentIndexChanged.connect(self.refresh_table)
 
         self.search_edit = LineEdit()
-        self.search_edit.setPlaceholderText("搜索物品名 / 规范 ID / 期数…")
+        self.search_edit.setPlaceholderText("搜索角色、武器或卡池…")
         self.search_edit.setMinimumWidth(180)
         self.search_edit.textChanged.connect(self.refresh_table)
 
-        self.unknown_only_chk = CheckBox("仅看未映射")
+        self.unknown_only_chk = CheckBox("仅看未识别")
         self.unknown_only_chk.stateChanged.connect(self.refresh_table)
 
         filter_layout.addWidget(self.pool_filter)
@@ -282,10 +279,10 @@ class HistoryInterface(QScrollArea):
         self.batch_delete_btn = PushButton("批量删除选中项")
         self.batch_delete_btn.clicked.connect(self._on_batch_delete)
 
-        self.recalc_btn = PushButton("一键重算卡池期数")
+        self.recalc_btn = PushButton("重新匹配卡池")
         self.recalc_btn.clicked.connect(self.recalculate_banners_action)
 
-        self.undo_btn = PushButton("原子一步撤销")
+        self.undo_btn = PushButton("撤销上一步")
         self.undo_btn.clicked.connect(self.undo_last_action)
 
         action_row.addWidget(self.batch_edit_btn)
@@ -491,9 +488,7 @@ class HistoryInterface(QScrollArea):
         self._populating_table = True
         try:
             self.table.setRowCount(len(self._visible_records))
-            self.count_lbl.setText(
-                f"共 {len(self._visible_records)} 条（时区：{acct.server_timezone}）"
-            )
+            self.count_lbl.setText(f"共 {len(self._visible_records)} 条")
 
             for row_idx, rec in enumerate(self._visible_records):
                 chk_item = QTableWidgetItem()
