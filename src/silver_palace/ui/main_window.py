@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent, QColor, QShowEvent
-from PySide6.QtWidgets import QWidget
+from PySide6.QtGui import QCloseEvent, QColor, QResizeEvent, QShowEvent
+from PySide6.QtWidgets import QScrollArea, QWidget
 from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
 
 from silver_palace import APP_NAME, __version__
@@ -17,6 +17,7 @@ from silver_palace.ui.pages.settings import SettingsInterface
 from silver_palace.ui.scaling import ThemeMode
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import DARK_PALETTE, LIGHT_PALETTE
+from silver_palace.ui.widgets.ambient_bg import SilverMistBackdrop
 from silver_palace.ui.win_icon import (
     apply_windows_taskbar_icon,
     destroy_windows_icons,
@@ -45,6 +46,13 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         self.setMicaEffectEnabled(False)
         self.setCustomBackgroundColor(QColor(LIGHT_PALETTE.bg), QColor(DARK_PALETTE.bg))
 
+        # 挂载底层《白银之城》动态氛围背景（缓转维多利亚银齿轮 + 液态白银星尘 + 呼吸雾光）
+        self.ambient_bg = SilverMistBackdrop(palette=state.palette, parent=self)
+        self.ambient_bg.setGeometry(self.rect())
+        self.ambient_bg.lower()
+        self.stackedWidget.setAutoFillBackground(False)
+        self.stackedWidget.setStyleSheet("QFrame, QStackedWidget { background: transparent; }")
+
         # v1.0 六大独立功能页面（不挂载任何 v1.1/v1.2 占位或依赖）
         self.dashboard_page = DashboardInterface(state, self)
         self.analytics_page = GachaAnalyticsInterface(state, self)
@@ -61,6 +69,9 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
             "history": self.history_page,
             "settings": self.settings_page,
         }
+        for page in self._pages.values():
+            if isinstance(page, QScrollArea):
+                page.viewport().setAutoFillBackground(False)
 
         self.addSubInterface(self.dashboard_page, FluentIcon.HOME, "总览手账")
         self.addSubInterface(self.analytics_page, FluentIcon.PIE_SINGLE, "破幕分析")
@@ -103,6 +114,8 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         )
         if hasattr(self, "setBackgroundColor"):
             self.setBackgroundColor(target_bg)
+        self.ambient_bg.set_palette(self.state.palette)
+        self.ambient_bg.lower()
         if self.state.theme_mode == "dark":
             self.theme_toggle_item.setIcon(FluentIcon.BRIGHTNESS)
             self.theme_toggle_item.setText("切换浅色模式")
@@ -127,14 +140,24 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
             destroy_windows_icons(self._win32_icon_handles)
         self._win32_icon_handles = apply_windows_taskbar_icon(int(self.winId()), self.state.paths)
 
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "ambient_bg"):
+            self.ambient_bg.setGeometry(self.rect())
+            self.ambient_bg.lower()
+
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
+        if hasattr(self, "ambient_bg"):
+            self.ambient_bg.setGeometry(self.rect())
+            self.ambient_bg.lower()
         if self._win32_icon_handles == (0, 0):
             self._sync_windows_taskbar_icon()
             # 下一事件循环帧补稳一次，防止无边框窗口初始化覆盖任务栏 HICON
             QTimer.singleShot(0, self._sync_windows_taskbar_icon)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self.ambient_bg.stop_animation()
         self.collector_page.shutdown_workers()
         destroy_windows_icons(self._win32_icon_handles)
         self._win32_icon_handles = (0, 0)

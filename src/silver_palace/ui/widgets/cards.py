@@ -97,8 +97,11 @@ class KpiCard(QFrame):
             "purple": palette.purple,
         }
         color = accent_map.get(self._accent, palette.accent)
+        card_rgba = (
+            "rgba(18, 28, 45, 220)" if palette.mode == "dark" else "rgba(255, 255, 255, 226)"
+        )
         self.setStyleSheet(
-            f"QFrame#VictoriaCard {{ background-color: {palette.surface}; "
+            f"QFrame#VictoriaCard {{ background-color: {card_rgba}; "
             f"border: 1px solid {palette.border}; border-top: 2px solid {color}; "
             f"border-radius: 12px; }}"
         )

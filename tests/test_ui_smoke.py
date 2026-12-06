@@ -58,8 +58,11 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     window.show()
     qtbot.wait(30)
 
-    # 1. 验证严格仅挂载 v1.0 6 大基础页面（零 v1.1/v1.2 页面依赖）且已加载应用图标
+    # 1. 验证严格仅挂载 v1.0 6 大基础页面（零 v1.1/v1.2 页面依赖）且已加载应用图标与动态背景
     assert not window.windowIcon().isNull()
+    assert window.ambient_bg is not None
+    bg_px = window.ambient_bg.grab()
+    assert not bg_px.isNull() and bg_px.width() > 0 and bg_px.height() > 0
     assert window.page_keys == (
         "dashboard",
         "analytics",
