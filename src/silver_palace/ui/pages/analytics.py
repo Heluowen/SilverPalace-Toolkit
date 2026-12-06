@@ -1,0 +1,225 @@
+"""破幕分析页（GachaAnalyticsInterface）：五池 Pivot、头像墙、出金条、QPainter 图表与离线规划器。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import CheckBox, Pivot, PrimaryPushButton, SpinBox
+
+from silver_palace.gacha.stats import plan_pulls
+from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
+from silver_palace.ui.state import AppState
+from silver_palace.ui.theme import build_page_qss
+from silver_palace.ui.widgets.cards import (
+    PoolProgressCard,
+    PreviewNoticeBanner,
+    PullSequenceBar,
+    RosterWallWidget,
+)
+from silver_palace.ui.widgets.charts import PityHistogramChart, RarityPieChart
+
+
+class GachaAnalyticsInterface(QScrollArea):
+    """v1.0 破幕分析页面（零 matplotlib，原生 QPainter 图表 + 离线晶体规划器）。"""
+
+    def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("analytics_interface")
+        self._state = state
+        self._selected_pool: PoolType = "limited_drama"
+
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._container = QWidget()
+        self._container.setObjectName("ScrollContainer")
+        self.setWidget(self._container)
+
+        root = QVBoxLayout(self._container)
+        root.setContentsMargins(24, 20, 24, 24)
+        root.setSpacing(14)
+
+        self._preview_banner = PreviewNoticeBanner()
+        root.addWidget(self._preview_banner)
+
+        # 五大卡池 Pivot 导航栏
+        self.pool_pivot = Pivot()
+        for pool_type in ALL_POOL_TYPES:
+            rule = self._state.bundle.rules.pools[pool_type]
+            self.pool_pivot.addItem(
+                routeKey=pool_type,
+                text=rule.display_name,
+                onClick=lambda _checked=False, pt=pool_type: self.select_pool(pt),
+            )
+        self.pool_pivot.setCurrentItem(self._selected_pool)
+        root.addWidget(self.pool_pivot)
+
+        # 选中池核心保底进度卡与完整性提示
+        self._pool_card = PoolProgressCard("限时剧目")
+        root.addWidget(self._pool_card)
+
+        self._notes_label = QLabel("")
+        self._notes_label.setObjectName("DangerText")
+        self._notes_label.setWordWrap(True)
+        self._notes_label.setVisible(False)
+        root.addWidget(self._notes_label)
+
+        # 双图并排：原生 QPainter 环形饼图 + 五星出金分布柱状图
+        charts_row = QHBoxLayout()
+        charts_row.setSpacing(12)
+        self.pie_chart = RarityPieChart(palette=self._state.palette)
+        self.hist_chart = PityHistogramChart(palette=self._state.palette)
+        charts_row.addWidget(self.pie_chart, 1)
+        charts_row.addWidget(self.hist_chart, 1)
+        root.addLayout(charts_row)
+
+        # 五星头像持有墙 + 彩色出金间隔序列条
+        self._roster_wall = RosterWallWidget()
+        self._sequence_bar = PullSequenceBar()
+        root.addWidget(self._roster_wall)
+        root.addWidget(self._sequence_bar)
+
+        # 可折叠离线反应釜晶体抽数规划器
+        planner_card = QFrame()
+        planner_card.setObjectName("VictoriaCard")
+        planner_layout = QVBoxLayout(planner_card)
+        planner_layout.setContentsMargins(16, 14, 16, 14)
+        planner_layout.setSpacing(10)
+
+        planner_header = QHBoxLayout()
+        planner_title = QLabel("离线反应釜晶体抽数规划器")
+        planner_title.setObjectName("SectionTitle")
+        self.planner_toggle = CheckBox("展开规划器")
+        self.planner_toggle.setChecked(True)
+        self.planner_toggle.stateChanged.connect(self._on_toggle_planner)
+        planner_header.addWidget(planner_title)
+        planner_header.addStretch(1)
+        planner_header.addWidget(self.planner_toggle)
+        planner_layout.addLayout(planner_header)
+
+        self._planner_body = QWidget()
+        body_layout = QVBoxLayout(self._planner_body)
+        body_layout.setContentsMargins(0, 4, 0, 0)
+        body_layout.setSpacing(10)
+
+        form_grid = QGridLayout()
+        form_grid.setSpacing(10)
+
+        self.currency_spin = SpinBox()
+        self.currency_spin.setRange(0, 2_000_000)
+        self.currency_spin.setSingleStep(160)
+        self.currency_spin.setValue(8_000)
+
+        self.tickets_spin = SpinBox()
+        self.tickets_spin.setRange(0, 5_000)
+        self.tickets_spin.setValue(10)
+
+        self.target_spin = SpinBox()
+        self.target_spin.setRange(1, 10)
+        self.target_spin.setValue(1)
+
+        self.guaranteed_chk = CheckBox("已在大保底状态")
+        self.calc_btn = PrimaryPushButton("计算抽数缺口与精确概率")
+        self.calc_btn.clicked.connect(self.recalculate_plan)
+
+        form_grid.addWidget(QLabel("现有反应釜晶体："), 0, 0)
+        form_grid.addWidget(self.currency_spin, 0, 1)
+        form_grid.addWidget(QLabel("现有抽卡票券："), 0, 2)
+        form_grid.addWidget(self.tickets_spin, 0, 3)
+        form_grid.addWidget(QLabel("目标五星数量："), 1, 0)
+        form_grid.addWidget(self.target_spin, 1, 1)
+        form_grid.addWidget(self.guaranteed_chk, 1, 2)
+        form_grid.addWidget(self.calc_btn, 1, 3)
+
+        self.plan_result_label = QLabel(
+            "点击上方按钮，结合真实已垫保底计算最坏缺口与 DP 精确出货率。"
+        )
+        self.plan_result_label.setObjectName("BodyText")
+        self.plan_result_label.setWordWrap(True)
+
+        body_layout.addLayout(form_grid)
+        body_layout.addWidget(self.plan_result_label)
+        planner_layout.addWidget(self._planner_body)
+        root.addWidget(planner_card)
+        root.addStretch(1)
+
+        # 绑定全局状态信号
+        self._state.data_refreshed.connect(self._refresh_view)
+        self._state.config_reloaded.connect(self._refresh_view)
+        self._state.theme_changed.connect(self._apply_theme)
+
+        self._apply_theme()
+        self._refresh_view()
+
+    def select_pool(self, pool_type: PoolType) -> None:
+        self._selected_pool = pool_type
+        self.pool_pivot.setCurrentItem(pool_type)
+        self._refresh_view()
+
+    def _on_toggle_planner(self) -> None:
+        self._planner_body.setVisible(self.planner_toggle.isChecked())
+
+    def _apply_theme(self, *_: object) -> None:
+        pal = self._state.palette
+        self.setStyleSheet(build_page_qss(pal))
+        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        self.pie_chart.set_palette(pal)
+        self.hist_chart.set_palette(pal)
+        self._refresh_view()
+
+    def _refresh_view(self, *_: object) -> None:
+        pal = self._state.palette
+        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        stats = self._state.current_summary.pools[self._selected_pool]
+
+        self._pool_card.update_stats(stats, pal)
+        if stats.notes:
+            self._notes_label.setText(" · ".join(stats.notes))
+            self._notes_label.setVisible(True)
+        else:
+            self._notes_label.setVisible(False)
+
+        self.pie_chart.set_data(stats.count_5star, stats.count_4star, stats.count_3star)
+        self.hist_chart.set_events(stats.gold_events, hard_pity=stats.hard_pity)
+        self._roster_wall.set_events(
+            stats.gold_events,
+            bundle=self._state.bundle,
+            paths=self._state.paths,
+            palette=pal,
+        )
+        self._sequence_bar.set_events(
+            stats.gold_events,
+            hard_pity=stats.hard_pity,
+            palette=pal,
+        )
+        self.guaranteed_chk.setChecked(stats.guaranteed_up_next)
+        self.recalculate_plan()
+
+    def recalculate_plan(self) -> None:
+        stats = self._state.current_summary.pools[self._selected_pool]
+        plan = plan_pulls(
+            self._selected_pool,
+            self._state.bundle.rules,
+            current_currency=int(self.currency_spin.value()),
+            tickets=int(self.tickets_spin.value()),
+            current_pity=stats.pity_5star_current,
+            target_copies=int(self.target_spin.value()),
+            guaranteed_up_next=self.guaranteed_chk.isChecked(),
+        )
+        self.plan_result_label.setText(
+            f"【{plan.display_name}】当前已垫 {plan.current_pity} 抽 | "
+            f"可用总抽数 {plan.total_available_pulls} 抽 | "
+            f"最坏需 {plan.worst_case_pulls_needed} 抽"
+            f"（缺口 {plan.pulls_shortfall_worst_case} 抽 / "
+            f"{plan.currency_shortfall_worst_case:,} {plan.currency_name}） | "
+            f"期望约 {plan.expected_pulls_needed:.1f} 抽 | "
+            f"达成 {plan.target_copies} 个目标精确概率：{plan.hit_probability * 100:.2f}%"
+        )

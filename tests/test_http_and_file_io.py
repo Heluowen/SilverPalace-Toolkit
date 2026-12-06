@@ -1,0 +1,714 @@
+"""Gate 1 文件互通与安全测试：SPGF v1 往返、UTF-8-BOM CSV 防公式注入、演示数据导入。"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+
+from silver_palace.config_loader import ApiProfileConfig, load_config_bundle
+from silver_palace.gacha.collectors.base import CollectorProgress
+from silver_palace.gacha.collectors.cache_extractor import (
+    CacheExtractionError,
+    CollectorDisabledError,
+    extract_url_from_cache,
+)
+from silver_palace.gacha.collectors.file_io import (
+    CSV_FORMULA_PREFIXES,
+    FileIOError,
+    export_csv,
+    export_spgf_json,
+    import_csv,
+    import_demo_data,
+    import_spgf_json,
+    sanitize_csv_cell,
+    unsanitize_csv_cell,
+)
+from silver_palace.gacha.collectors.http_collector import (
+    AuthExpiredError,
+    HttpCollectorError,
+    HttpGachaCollector,
+    HttpResponseTooLargeError,
+    HttpSecurityError,
+    PaginationLimitError,
+)
+from silver_palace.models.database import Database
+from silver_palace.models.schema import GachaRecordInput
+from silver_palace.paths import AppPaths
+
+
+def _load_bundle(tmp_path: Path) -> tuple[AppPaths, object]:
+    paths = AppPaths.create(
+        project_root=Path(__file__).resolve().parents[1],
+        data_dir=tmp_path / "data",
+    )
+    return paths, load_config_bundle(paths)
+
+
+def test_spgf_v1_multi_account_cross_tz_same_second_and_unknown_roundtrip(tmp_path: Path) -> None:
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    src_db_path = tmp_path / "src.db"
+    dst_db_path = tmp_path / "dst.db"
+    spgf_file = tmp_path / "export_spgf_v1.json"
+
+    with Database(src_db_path) as src_db:
+        acct_cn = src_db.create_or_get_account(
+            "800001", region="cn", nickname="雾都侦探A", server_timezone="Etc/GMT-8"
+        )
+        acct_gl = src_db.create_or_get_account(
+            "900002", region="global", nickname="Detective B", server_timezone="America/New_York"
+        )
+        assert acct_cn.id is not None and acct_gl.id is not None
+
+        # 同秒十连 + 未知物品 + 未知扩展字段
+        cn_ten_pull = [
+            GachaRecordInput(
+                remote_id=str(95 + i),
+                pool_type="limited_drama",
+                item_id="char_arthur_silver" if i == 9 else "motive_gaslight_memo",
+                item_name="亚瑟·白银" if i == 9 else "煤气灯便笺",
+                item_type="character" if i == 9 else "motive",
+                rarity=5 if i == 9 else 3,
+                is_rate_up=True if i == 9 else False,
+                pulled_at="2026-12-14T02:30:00Z",
+                source_order=i + 1,
+                seq_in_batch=i,
+                raw_payload={"spgf_extra": {"custom_pull_tag": f"pull_{i}", "ext_ver": 42}},
+            )
+            for i in range(10)
+        ]
+        src_db.insert_records(acct_cn.id, cn_ten_pull)
+
+        src_db.insert_records(
+            acct_gl.id,
+            [
+                GachaRecordInput(
+                    remote_id="gl_1",
+                    pool_type="standard_drama",
+                    item_id=None,
+                    item_name="Mystery Unmapped Character",
+                    item_type="unknown",
+                    rarity=4,
+                    pulled_at="2026-12-14T05:00:00Z",
+                    seq_in_batch=0,
+                    raw_payload={"spgf_extra": {"client_lang": "en-US"}},
+                )
+            ],
+        )
+
+        doc = export_spgf_json(src_db, spgf_file)
+        assert doc.info.spgf_version == "1.0"
+        assert doc.info.export_app == "SilverPalace-Toolkit"
+        assert len(doc.accounts) == 2
+
+    # 校验导出的原始 JSON 保留了 UIGF 风格 "list" 键名与未知扩展字段
+    raw_json = json.loads(spgf_file.read_text(encoding="utf-8"))
+    assert raw_json["info"]["spgf_version"] == "1.0"
+    assert len(raw_json["accounts"][0]["list"]) == 10
+    assert raw_json["accounts"][0]["list"][0]["custom_pull_tag"] == "pull_0"
+    assert raw_json["accounts"][1]["region_time_zone"] == "America/New_York"
+
+    # 导入至全新数据库验证无损往返与幂等去重
+    with Database(dst_db_path) as dst_db:
+        summary1 = import_spgf_json(dst_db, spgf_file, items_config=bundle.items)
+        assert summary1.accounts_touched == 2
+        assert summary1.total_records_read == 11
+        assert summary1.inserted_count == 11
+        assert summary1.skipped_count == 0
+        assert summary1.unknown_item_count == 1
+
+        # 重复导入完全幂等
+        summary2 = import_spgf_json(dst_db, spgf_file, items_config=bundle.items)
+        assert summary2.inserted_count == 0
+        assert summary2.skipped_count == 11
+
+        dst_cn = dst_db.get_account_by_uid("800001", region="cn")
+        dst_gl = dst_db.get_account_by_uid("900002", region="global")
+        assert dst_cn is not None and dst_cn.id is not None
+        assert dst_gl is not None and dst_gl.id is not None
+        assert dst_gl.server_timezone == "America/New_York"
+
+        cn_recs = dst_db.list_records(dst_cn.id)
+        assert len(cn_recs) == 10
+        assert [r.seq_in_batch for r in cn_recs] == list(range(10))
+        assert cn_recs[0].raw_payload == {
+            "spgf_extra": {"custom_pull_tag": "pull_0", "ext_ver": 42}
+        }
+
+        gl_recs = dst_db.list_records(dst_gl.id)
+        assert len(gl_recs) == 1
+        assert gl_recs[0].item_id is None
+        assert gl_recs[0].item_type == "unknown"
+        assert gl_recs[0].raw_payload == {"spgf_extra": {"client_lang": "en-US"}}
+
+
+def test_csv_formula_injection_neutralization_and_bom_roundtrip(tmp_path: Path) -> None:
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    # 覆盖全部 6 种公式注入前导字符：= + - @ \t \r
+    payloads = [
+        "=CMD|' /C calc'!A0",
+        "+SUM(1,2)",
+        "-10+20",
+        "@SUM(A1:A10)",
+        "\t=1+1",
+        '\r=HYPERLINK("http://evil.invalid")',
+    ]
+    for sample in payloads:
+        sanitized = sanitize_csv_cell(sample)
+        assert sanitized.startswith("'")
+        assert sanitized[1:] == sample
+        assert unsanitize_csv_cell(sanitized) == sample
+
+    src_db_path = tmp_path / "csv_src.db"
+    dst_db_path = tmp_path / "csv_dst.db"
+    csv_file = tmp_path / "gacha_export.csv"
+
+    with Database(src_db_path) as src_db:
+        acct = src_db.create_or_get_account("700001", nickname='=HYPERLINK("x")')
+        assert acct.id is not None
+        records = [
+            GachaRecordInput(
+                remote_id=f"c{idx}",
+                pool_type="standard_drama",
+                item_name=text,
+                item_type="unknown",
+                rarity=3,
+                pulled_at="2026-12-14T06:00:00Z",
+                seq_in_batch=idx,
+            )
+            for idx, text in enumerate(payloads)
+        ]
+        src_db.insert_records(acct.id, records)
+        exported_count = export_csv(src_db, csv_file)
+        assert exported_count == len(payloads)
+
+    # 校验 UTF-8 BOM 与所有危险单元格均已加前导单引号中和
+    raw_bytes = csv_file.read_bytes()
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")
+
+    with csv_file.open("r", encoding="utf-8-sig", newline="") as fp:
+        rows = list(csv.reader(fp))
+    assert len(rows) == len(payloads) + 1
+    header = rows[0]
+    nickname_col = header.index("nickname")
+    name_col = header.index("item_name")
+    for data_row in rows[1:]:
+        assert data_row[nickname_col].startswith("'=")
+        assert data_row[name_col].startswith("'")
+        assert data_row[name_col][1] in CSV_FORMULA_PREFIXES
+
+    # 往返导入新数据库：精确还原且二次导入幂等
+    with Database(dst_db_path) as dst_db:
+        summary = import_csv(dst_db, csv_file, items_config=bundle.items)
+        assert summary.inserted_count == len(payloads)
+        assert summary.skipped_count == 0
+
+        acct_re = dst_db.get_account_by_uid("700001")
+        assert acct_re is not None and acct_re.id is not None
+        assert acct_re.nickname == '=HYPERLINK("x")'
+        recs = dst_db.list_records(acct_re.id)
+        # item_name 经 strip 后校验非空白字符一致
+        assert [r.item_name for r in recs] == [p.strip() for p in payloads]
+
+        summary_dup = import_csv(dst_db, csv_file, items_config=bundle.items)
+        assert summary_dup.inserted_count == 0
+        assert summary_dup.skipped_count == len(payloads)
+
+
+def test_minimal_csv_import_with_local_time_and_alias_mapping(tmp_path: Path) -> None:
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    minimal_csv = tmp_path / "manual_sheet.csv"
+    minimal_csv.write_text(
+        "pool_type,item_name,rarity,pulled_at\n"
+        "limited_drama,Cynthia II,5,2026-12-14 10:00:00\n"
+        "limited_drama,Unlisted Relic,4,2026-12-14 10:00:00\n",
+        encoding="utf-8",
+    )
+
+    with Database(tmp_path / "min_csv.db") as db:
+        summary = import_csv(
+            db,
+            minimal_csv,
+            items_config=bundle.items,
+            default_uid="600001",
+            default_region="cn",
+            default_timezone="Etc/GMT-8",
+        )
+        assert summary.inserted_count == 2
+        assert summary.unknown_item_count == 1
+        acct = db.get_account_by_uid("600001")
+        assert acct is not None and acct.id is not None
+        recs = db.list_records(acct.id)
+        assert recs[0].item_id == "char_cynthia_ii"
+        assert recs[0].item_type == "character"
+        assert recs[0].pulled_at == "2026-12-14T02:00:00Z"
+        assert recs[1].item_id is None
+        assert recs[1].item_type == "unknown"
+
+
+def test_import_demo_data_offline_end_to_end(tmp_path: Path) -> None:
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    with Database(tmp_path / "demo.db") as db:
+        first = import_demo_data(db, paths, items_config=bundle.items)
+        assert first.accounts_touched == 1
+        assert first.inserted_count == 10
+        assert first.skipped_count == 0
+
+        # 二次导入演示数据严格幂等
+        second = import_demo_data(db, paths, items_config=bundle.items)
+        assert second.inserted_count == 0
+        assert second.skipped_count == 10
+
+        acct = db.get_account_by_uid("100000001")
+        assert acct is not None and acct.id is not None
+        recs = db.list_records(acct.id, source="demo")
+        assert len(recs) == 10
+
+
+def test_spgf_local_time_conversion_redaction_and_csv_error_reporting(tmp_path: Path) -> None:
+    """自查回归：SPGF 兼容无时区本地时间+扩展字段数值脱敏；CSV 非法行输出带行号中文报错。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    spgf_local = tmp_path / "spgf_local.json"
+    spgf_local.write_text(
+        json.dumps(
+            {
+                "info": {
+                    "spgf_version": "1.0",
+                    "export_app": "ThirdPartyTool",
+                    "export_timestamp": 1797210000,
+                },
+                "accounts": [
+                    {
+                        "uid": "777001",
+                        "region": "cn",
+                        "region_time_zone": "Etc/GMT-8",
+                        "nickname": "互通测试",
+                        "list": [
+                            {
+                                "pool_type": "limited_drama",
+                                "item_name": "Cynthia II",
+                                "rarity": 5,
+                                "pulled_at": "2026-12-14 10:00:00",
+                                "token": 987654,
+                                "authkey": "my secret with space",
+                                "custom_note": "ok",
+                            }
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    with Database(tmp_path / "compat.db") as db:
+        summary = import_spgf_json(db, spgf_local, items_config=bundle.items)
+        assert summary.inserted_count == 1
+        acct = db.get_account_by_uid("777001")
+        assert acct is not None and acct.id is not None
+        rec = db.list_records(acct.id)[0]
+        assert rec.pulled_at == "2026-12-14T02:00:00Z"
+        assert rec.item_id == "char_cynthia_ii"
+        assert rec.raw_payload == {
+            "spgf_extra": {
+                "token": "[REDACTED]",
+                "authkey": "[REDACTED]",
+                "custom_note": "ok",
+            }
+        }
+
+        # CSV 非法日期与非法时区应报告带精确行号的 FileIOError
+        bad_time_csv = tmp_path / "bad_time.csv"
+        bad_time_csv.write_text(
+            "pool_type,item_name,rarity,pulled_at\nlimited_drama,亚瑟·白银,5,NOT-A-DATE\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(FileIOError, match="第 2 行"):
+            import_csv(db, bad_time_csv, default_uid="777001")
+
+        bad_tz_csv = tmp_path / "bad_tz.csv"
+        bad_tz_csv.write_text(
+            "uid,server_timezone,pool_type,item_name,rarity,pulled_at\n"
+            "777001,Mars/Olympus,limited_drama,亚瑟·白银,5,2026-12-14T02:00:00Z\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(FileIOError, match="第 2 行"):
+            import_csv(db, bad_tz_csv)
+
+
+# ---------------------------------------------------------------------------
+# Gate 2：预留缓存提取与 HTTP 采集器 MockTransport 端到端及安全硬边界（P0-02 / P2-SEC-03）
+# ---------------------------------------------------------------------------
+
+
+def _enabled_api_profile(
+    base_profile: ApiProfileConfig,
+    *,
+    allowed_hosts: list[str] | None = None,
+    page_size: int = 5,
+    max_pages: int = 10,
+    max_records: int = 100,
+    max_response_bytes: int = 65_536,
+    max_retries: int = 2,
+    total_timeout_s: float = 30.0,
+    log_paths: list[str] | None = None,
+) -> ApiProfileConfig:
+    payload: dict[str, Any] = base_profile.model_dump(mode="python")
+    payload["enabled"] = True
+    payload["allowed_hosts"] = allowed_hosts or ["gacha.silverpalace.test"]
+    payload["pagination"]["page_size"] = page_size
+    payload["pagination"]["max_pages"] = max_pages
+    payload["pagination"]["max_records"] = max_records
+    payload["pagination"]["max_response_bytes"] = max_response_bytes
+    payload["pagination"]["max_retries"] = max_retries
+    payload["pagination"]["total_timeout_s"] = total_timeout_s
+    payload["pagination"]["request_interval_ms"] = 50
+    payload["cache_discovery"]["log_relative_paths"] = log_paths or ["logs/game_webview.log"]
+    return ApiProfileConfig.model_validate(payload)
+
+
+def test_default_disabled_feature_flag_blocks_cache_and_http_collectors(tmp_path: Path) -> None:
+    """P0-02：默认 configs/api_profile.json enabled=False，缓存提取与 HTTP 采集均安全拒绝。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+    assert bundle.api_profile.enabled is False
+
+    with pytest.raises(CollectorDisabledError, match="默认处于关闭状态"):
+        extract_url_from_cache(bundle.api_profile, game_root=tmp_path)
+
+    collector = HttpGachaCollector(
+        api_profile=bundle.api_profile,
+        auth_url="https://api.silverpalace.example.invalid/gacha/records?authkey=secret",
+    )
+    with pytest.raises(CollectorDisabledError, match="默认处于关闭状态"):
+        collector.collect()
+
+
+def test_cache_extractor_reads_latest_valid_https_url_and_cleans_temp_copy(tmp_path: Path) -> None:
+    """验证只读防锁拷贝提取最新合法 HTTPS 授权 URL、脱敏展示及读取后立即销毁临时副本。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+    profile = _enabled_api_profile(bundle.api_profile)
+
+    game_root = tmp_path / "game_client"
+    log_file = game_root / "logs" / "game_webview.log"
+    log_file.parent.mkdir(parents=True)
+    temp_root = tmp_path / "isolated_tmp"
+
+    # 混合二进制噪音、旧链接、非 HTTPS/非白名单链接与最新合法链接
+    blob = (
+        b"\x00\xffBIN"
+        b"https://gacha.silverpalace.test/gacha/records?authkey=OLD_KEY_111&region=cn\x00"
+        b"http://gacha.silverpalace.test/gacha/records?authkey=INSECURE_HTTP\x00"
+        b"https://evil.attacker.invalid/gacha/records?authkey=EVIL_HOST\x00"
+        b"https://gacha.silverpalace.test/gacha/records?authkey=FRESH_SECRET_999&token=TK888\x00"
+    )
+    log_file.write_bytes(blob)
+
+    result = extract_url_from_cache(profile, game_root=game_root, temp_root=temp_root)
+    assert "FRESH_SECRET_999" in result.auth_url
+    assert "FRESH_SECRET_999" not in result.redacted_url
+    assert "TK888" not in result.redacted_url
+    assert "[REDACTED]" in result.redacted_url
+    # 临时目录绝无残留副本文件
+    assert list(temp_root.iterdir()) == []
+
+    # 无匹配链接时抛出 CacheExtractionError
+    log_file.write_bytes(b"no urls here")
+    with pytest.raises(CacheExtractionError, match="未在配置"):
+        extract_url_from_cache(profile, game_root=game_root, temp_root=temp_root)
+
+
+def test_http_collector_mock_multipage_same_second_and_incremental_early_stop(
+    tmp_path: Path,
+) -> None:
+    """MockTransport 端到端：每页 5 条切分同秒十连、规范映射、进度脱敏与增量早停。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+    profile = _enabled_api_profile(bundle.api_profile, page_size=5)
+
+    # 构造 10 条同秒十连记录（id: 1001..1010，倒序分页每页 5 条）
+    # 其中第 4 抽（id=1004）为 5★ Cynthia II
+    all_desc_items = [
+        {
+            "id": str(1000 + i),
+            "pool_type": "limited_drama",
+            "item_id": str(5000 + i),
+            "name": "Cynthia II" if i == 4 else "煤气灯便笺",
+            "item_type": "character" if i == 4 else "motive",
+            "rarity": 5 if i == 4 else 3,
+            "time": "2026-12-14 10:00:00",
+            "order": None,
+        }
+        for i in range(10, 0, -1)
+    ]
+
+    call_log: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        call_log.append(str(request.url))
+        qs = parse_qs(urlparse(str(request.url)).query)
+        end_id = qs.get("end_id", ["0"])[0]
+        if end_id == "0":
+            page_items = all_desc_items[:5]  # 1010..1006
+        elif end_id == "1006":
+            page_items = all_desc_items[5:]  # 1005..1001
+        else:
+            page_items = []
+        return httpx.Response(
+            200, json={"retcode": 0, "message": "ok", "data": {"list": page_items}}
+        )
+
+    progress_events: list[CollectorProgress] = []
+    auth_url = "https://gacha.silverpalace.test/gacha/records?authkey=MY_SECRET_TOKEN_XYZ"
+
+    collector = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=auth_url,
+        pool_types=["limited_drama"],
+        items_config=bundle.items,
+        transport=httpx.MockTransport(_handler),
+        sleep_fn=lambda _s: None,
+    )
+    records = collector.collect(on_progress=progress_events.append)
+
+    assert len(records) == 10
+    assert [r.remote_id for r in records] == [str(1000 + i) for i in range(1, 11)]
+    assert [r.seq_in_batch for r in records] == list(range(10))
+    # 英文别名自动映射至规范 item_id，且本地时间自动转 UTC
+    assert records[3].item_id == "char_cynthia_ii"
+    assert records[3].pulled_at == "2026-12-14T02:00:00Z"
+    assert len(progress_events) == 2
+    assert all("MY_SECRET_TOKEN_XYZ" not in ev.message for ev in progress_events)
+
+    # 增量早停：假设 id=1008 已在本地库中，第 1 页命中后必须立即早停，绝不请求第 2 页！
+    call_log.clear()
+    inc_collector = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=auth_url,
+        pool_types=["limited_drama"],
+        items_config=bundle.items,
+        existing_remote_ids={"1008", "1007", "1006"},
+        transport=httpx.MockTransport(_handler),
+        sleep_fn=lambda _s: None,
+    )
+    fresh = inc_collector.collect()
+    assert len(call_log) == 1
+    assert [r.remote_id for r in fresh] == ["1009", "1010"]
+
+
+def test_http_collector_security_hard_boundaries_redirects_oversize_loops_and_auth(
+    tmp_path: Path,
+) -> None:
+    """P2-SEC-03：覆盖非 HTTPS、非白名单、恶意重定向、超大响应、分页死循环、超时重试与过期凭据。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+    profile = _enabled_api_profile(
+        bundle.api_profile,
+        page_size=2,
+        max_pages=3,
+        max_response_bytes=512,
+        max_retries=2,
+    )
+    valid_url = "https://gacha.silverpalace.test/gacha/records?authkey=DO_NOT_LEAK_SECRET"
+
+    # 1. 非 HTTPS、非白名单域名、非 443 端口与 userinfo 混淆一律拦截
+    for bad_url in (
+        "http://gacha.silverpalace.test/gacha/records?authkey=x",
+        "https://evil.attacker.invalid/gacha/records?authkey=x",
+        "https://gacha.silverpalace.test:8443/gacha/records?authkey=x",
+        "https://gacha.silverpalace.test@evil.invalid/gacha/records?authkey=x",
+    ):
+        c = HttpGachaCollector(
+            api_profile=profile,
+            auth_url=bad_url,
+            pool_types=["limited_drama"],
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            sleep_fn=lambda _s: None,
+        )
+        with pytest.raises(HttpSecurityError):
+            c.collect()
+
+    # 2. 恶意重定向：302 跳转至非白名单域名或降级为 HTTP 必须立即拦截
+    def _evil_redirect(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            302, headers={"Location": "https://evil.attacker.invalid/steal?authkey=x"}
+        )
+
+    c_redir_host = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_evil_redirect),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(HttpSecurityError, match="恶意重定向"):
+        c_redir_host.collect()
+
+    def _http_downgrade_redirect(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://gacha.silverpalace.test/gacha"})
+
+    c_redir_http = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_http_downgrade_redirect),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(HttpSecurityError, match="仅允许 HTTPS"):
+        c_redir_http.collect()
+
+    # 白名单内合法 HTTPS 302 跳转应正常通过
+    def _safe_redirect(req: httpx.Request) -> httpx.Response:
+        if "redirected=1" not in str(req.url):
+            return httpx.Response(
+                302,
+                headers={"Location": "https://gacha.silverpalace.test/gacha/records?redirected=1"},
+            )
+        return httpx.Response(200, json={"retcode": 0, "data": {"list": []}})
+
+    c_safe_redir = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_safe_redirect),
+        sleep_fn=lambda _s: None,
+    )
+    assert c_safe_redir.collect() == []
+
+    # 3. 超大响应体（> 512 字节）流式中止
+    c_big = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, content=b"{" + b" " * 2048 + b"}")
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(HttpResponseTooLargeError, match="超出安全上限"):
+        c_big.collect()
+
+    # 4. 分页死循环保护（反复返回相同 remote_id）
+    stuck_page = {
+        "retcode": 0,
+        "data": {
+            "list": [
+                {"id": "10", "name": "煤气灯便笺", "rarity": 3, "time": "2026-12-14T02:00:00Z"},
+                {"id": "9", "name": "煤气灯便笺", "rarity": 3, "time": "2026-12-14T02:00:00Z"},
+            ]
+        },
+    }
+    c_loop = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=stuck_page)),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(PaginationLimitError, match="死循环"):
+        c_loop.collect()
+
+    # 5. 超出 max_pages=3 保护
+    page_counter = {"n": 0}
+
+    def _endless_pages(_req: httpx.Request) -> httpx.Response:
+        page_counter["n"] += 1
+        base = 100 - page_counter["n"] * 2
+        return httpx.Response(
+            200,
+            json={
+                "retcode": 0,
+                "data": {
+                    "list": [
+                        {
+                            "id": str(base),
+                            "name": "煤气灯便笺",
+                            "rarity": 3,
+                            "time": "2026-12-14T02:00:00Z",
+                        },
+                        {
+                            "id": str(base - 1),
+                            "name": "煤气灯便笺",
+                            "rarity": 3,
+                            "time": "2026-12-14T02:00:00Z",
+                        },
+                    ]
+                },
+            },
+        )
+
+    c_max_pages = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_endless_pages),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(PaginationLimitError, match="分页次数超过上限"):
+        c_max_pages.collect()
+
+    # 6. 过期凭据（业务 retcode=-100）立即抛出 AuthExpiredError 且不泄露凭据
+    c_expired = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json={"retcode": -100, "message": "authkey timeout"})
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(AuthExpiredError) as exp_info:
+        c_expired.collect()
+    assert "DO_NOT_LEAK_SECRET" not in str(exp_info.value)
+
+    # 7. 429 限流 -> 指数退避重试后成功；持续超时则耗尽重试并脱敏报错
+    attempts = {"count": 0}
+
+    def _flaky_429(_req: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"retcode": 0, "data": {"list": []}})
+
+    backoff_sleeps: list[float] = []
+    c_retry_ok = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_flaky_429),
+        sleep_fn=backoff_sleeps.append,
+    )
+    assert c_retry_ok.collect() == []
+    assert attempts["count"] == 2
+    assert len(backoff_sleeps) == 1
+
+    def _always_timeout(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timeout on {req.url}")
+
+    c_timeout = HttpGachaCollector(
+        api_profile=profile,
+        auth_url=valid_url,
+        pool_types=["limited_drama"],
+        transport=httpx.MockTransport(_always_timeout),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(HttpCollectorError, match="超时或传输失败") as t_exc:
+        c_timeout.collect()
+    assert "DO_NOT_LEAK_SECRET" not in str(t_exc.value)

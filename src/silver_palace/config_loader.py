@@ -1,0 +1,968 @@
+"""静态配置 Schema 校验、跨文件交叉引用校验与社区 .zip 安全白名单/防炸弹原子替换。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+import stat
+import tempfile
+import uuid
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Literal, TypeVar
+from urllib.parse import urlparse
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from silver_palace.models.schema import (
+    ALL_POOL_TYPES,
+    PoolType,
+    RarityType,
+    normalize_utc_iso8601,
+    parse_utc_iso8601,
+)
+from silver_palace.paths import (
+    AppPaths,
+    PathSecurityError,
+    ensure_user_dirs,
+    ensure_within_root,
+    is_unc_path,
+    reject_unsafe_path,
+)
+from silver_palace.sharing.item_icons import (
+    ALLOWED_ICON_EXTENSIONS,
+    IconRegistry,
+    IconSecurityError,
+    is_safe_icon_filename,
+    validate_icon_image,
+)
+
+# 社区 .zip 白名单与防炸弹硬阈值（P0-03）
+MAX_COMMUNITY_ZIP_BYTES: Final[int] = 16 * 1024 * 1024  # 16 MB
+MAX_COMMUNITY_ENTRIES: Final[int] = 2_000
+MAX_COMMUNITY_SINGLE_FILE_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MB
+MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MB
+MAX_COMMUNITY_PATH_DEPTH: Final[int] = 4
+MAX_COMMUNITY_COMPRESSION_RATIO: Final[float] = 50.0
+COMPRESSION_RATIO_MIN_BYTES: Final[int] = 4096
+STREAM_CHUNK_BYTES: Final[int] = 65_536
+
+# v1.0 社区包仅允许静态游戏数据 JSON，严禁 api_profile/memory_profile/代码/库文件
+ALLOWED_COMMUNITY_JSON_FILES: Final[frozenset[str]] = frozenset(
+    {
+        "rules.json",
+        "banners.json",
+        "items.json",
+    }
+)
+EXPLICITLY_FORBIDDEN_FILES: Final[frozenset[str]] = frozenset(
+    {
+        "api_profile.json",
+        "memory_profile.json",
+    }
+)
+FORBIDDEN_EXTENSIONS: Final[frozenset[str]] = frozenset(
+    {
+        ".py",
+        ".pyc",
+        ".pyd",
+        ".exe",
+        ".dll",
+        ".so",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".vbs",
+        ".sh",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".ini",
+        ".cfg",
+    }
+)
+
+_TModel = TypeVar("_TModel", bound=BaseModel)
+
+
+class ConfigValidationError(ValueError):
+    """配置文件格式、Schema 或跨文件交叉引用校验失败时抛出可读中文错误。"""
+
+
+class CommunityPackSecurityError(ValueError):
+    """社区 .zip 数据包触发白名单、路径穿越、ZIP 炸弹、大图炸弹或可信等级红线时抛出。"""
+
+
+def compute_config_content_hash(payload: dict[str, Any]) -> str:
+    """对去除顶层 content_hash 字段后的规范化 JSON 计算 SHA256（格式：sha256:<hex>）。"""
+    clean_payload = {k: v for k, v in payload.items() if k != "content_hash"}
+    canonical = json.dumps(
+        clean_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+
+
+def format_validation_error(exc: ValidationError, filename: str) -> str:
+    """将 Pydantic ValidationError 格式化为带文件名与精确字段路径的中文错误说明。"""
+    lines = [f"配置文件 '{filename}' 校验失败："]
+    for err in exc.errors():
+        loc = ".".join(str(part) for part in err.get("loc", ())) or "<根对象>"
+        err_type = err.get("type", "")
+        msg = err.get("msg", "字段非法")
+        if err_type == "extra_forbidden":
+            reason = f"存在未知禁止字段（{msg}）"
+        elif err_type == "missing":
+            reason = "缺少必填字段"
+        else:
+            reason = msg
+        lines.append(f"  - 字段 `{loc}`：{reason}")
+    return "\n".join(lines)
+
+
+class ConfigMetadataBase(BaseModel):
+    """所有静态配置 JSON 统一的轻量化可信元数据头（P0-05）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal["1.0"] = "1.0"
+    data_status: Literal["preview", "verified"]
+    source: str = Field(min_length=1, max_length=256)
+    verified_at: str | None = None
+    content_hash: str = Field(min_length=1, max_length=128)
+
+    @field_validator("source")
+    @classmethod
+    def _clean_source(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("元数据 source（数据来源）不能为空。")
+        return cleaned
+
+    @field_validator("verified_at")
+    @classmethod
+    def _check_verified_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_utc_iso8601(value)
+
+    @field_validator("content_hash")
+    @classmethod
+    def _check_content_hash_prefix(cls, value: str) -> str:
+        if not value.startswith("sha256:"):
+            raise ValueError("content_hash 必须以 'sha256:' 开头。")
+        return value
+
+    @model_validator(mode="after")
+    def _check_trust_consistency(self) -> ConfigMetadataBase:
+        if self.data_status == "verified" and self.verified_at is None:
+            raise ValueError("data_status 为 'verified' 时必须填写合法的 verified_at UTC 时间。")
+        return self
+
+
+class CurrencyConfig(BaseModel):
+    """抽卡货币与票券名称配置。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=64)
+    per_pull: int = Field(gt=0, le=100_000)
+    tickets: dict[str, str] = Field(default_factory=dict)
+
+
+class PoolRule(BaseModel):
+    """单个卡池的保底、概率与重置规则（P1-GC-01：与统计引擎完全解耦）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(min_length=1, max_length=64)
+    category: Literal["character", "motive"]
+    hard_pity: int = Field(ge=1, le=1000)
+    soft_pity_start: int | None = Field(default=None, ge=1, le=1000)
+    soft_pity_step: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_pulls: int | None = Field(default=None, ge=1, le=100_000)
+    hard_pity_carries_over: bool
+    hard_pity_resets_on: Literal["any_5star", "rate_up_5star"]
+    pity_4star: int = Field(ge=1, le=100)
+    base_rate_5star: float = Field(gt=0.0, le=1.0)
+    base_rate_4star: float = Field(ge=0.0, le=1.0)
+    base_rate_3star: float = Field(ge=0.0, le=1.0)
+    rate_up_share_5star: float | None = Field(default=None, ge=0.0, le=1.0)
+    rate_up_share_4star: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_math_bounds(self) -> PoolRule:
+        rate_sum = self.base_rate_5star + self.base_rate_4star + self.base_rate_3star
+        if not math.isclose(rate_sum, 1.0, abs_tol=1e-6):
+            raise ValueError(
+                f"卡池 '{self.display_name}' 各星级基础概率之和必须为 1.0，当前为 {rate_sum:.6f}。"
+            )
+
+        if self.pity_4star > self.hard_pity:
+            raise ValueError(
+                f"卡池 '{self.display_name}' 四星保底（{self.pity_4star}）"
+                f"不得大于五星硬保底（{self.hard_pity}）。"
+            )
+
+        if self.max_pulls is not None and self.max_pulls < self.hard_pity:
+            raise ValueError(
+                f"卡池 '{self.display_name}' 最大总抽数上限（{self.max_pulls}）"
+                f"不得小于硬保底（{self.hard_pity}）。"
+            )
+
+        if self.soft_pity_start is not None:
+            if self.soft_pity_start >= self.hard_pity:
+                raise ValueError(
+                    f"卡池 '{self.display_name}' 软保底起始抽数（{self.soft_pity_start}）"
+                    f"必须严格小于硬保底（{self.hard_pity}）。"
+                )
+            if self.soft_pity_step <= 0.0:
+                raise ValueError(
+                    f"卡池 '{self.display_name}' 启用软保底时 soft_pity_step 必须大于 0。"
+                )
+        elif self.soft_pity_step > 0.0:
+            raise ValueError(
+                f"卡池 '{self.display_name}' 未设置 soft_pity_start 时，soft_pity_step 必须为 0。"
+            )
+
+        if self.hard_pity_resets_on == "rate_up_5star" and self.rate_up_share_5star == 0.0:
+            raise ValueError(
+                f"卡池 '{self.display_name}' 设为 rate_up_5star 重置保底时，"
+                "rate_up_share_5star 不可为 0.0。"
+            )
+
+        return self
+
+
+class RulesConfig(ConfigMetadataBase):
+    """configs/rules.json 校验模型。"""
+
+    currency: CurrencyConfig
+    pools: dict[PoolType, PoolRule]
+
+    @model_validator(mode="after")
+    def _ensure_all_five_pools_present(self) -> RulesConfig:
+        missing = [pool for pool in ALL_POOL_TYPES if pool not in self.pools]
+        if missing:
+            raise ValueError(f"rules.json 缺少必需卡池定义：{', '.join(missing)}")
+        return self
+
+
+class ItemDefinition(BaseModel):
+    """单条物品规范词典项（用于跨语言与图鉴 item_id 关联）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9_]+$")
+    name: str = Field(min_length=1, max_length=128)
+    item_type: Literal["character", "motive"]
+    rarity: RarityType
+    aliases: list[str] = Field(default_factory=list)
+    icon_id: str | None = None
+    is_limited: bool = False
+
+    @field_validator("icon_id")
+    @classmethod
+    def _check_icon_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not is_safe_icon_filename(value):
+            raise ValueError(
+                f"非法的图标文件名 '{value}'（仅允许单段 .png/.webp 文件名，禁止路径符号）。"
+            )
+        return value
+
+
+class ItemsConfig(ConfigMetadataBase):
+    """configs/items.json 校验模型与 O(1) 规范名称查找索引。"""
+
+    items: list[ItemDefinition] = Field(min_length=1)
+    _id_index: dict[str, ItemDefinition] = PrivateAttr(default_factory=dict)
+    _alias_index: dict[str, ItemDefinition] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_unique_ids_and_aliases(self) -> ItemsConfig:
+        id_index: dict[str, ItemDefinition] = {}
+        alias_index: dict[str, ItemDefinition] = {}
+        for item in self.items:
+            if item.item_id in id_index:
+                raise ValueError(f"items.json 存在重复的 item_id：'{item.item_id}'")
+            id_index[item.item_id] = item
+
+            all_keys = [item.name, *item.aliases]
+            for label in all_keys:
+                key = label.strip().casefold()
+                if not key:
+                    raise ValueError(f"物品 '{item.item_id}' 包含空白别名。")
+                existing_owner = alias_index.get(key)
+                if existing_owner is not None and existing_owner.item_id != item.item_id:
+                    raise ValueError(
+                        f"items.json 存在冲突的名称/别名 '{label}'："
+                        f"同时指向 '{existing_owner.item_id}' 与 '{item.item_id}'。"
+                    )
+                alias_index[key] = item
+        self._id_index = id_index
+        self._alias_index = alias_index
+        return self
+
+    def by_id(self) -> dict[str, ItemDefinition]:
+        """返回 item_id -> ItemDefinition 字典副本。"""
+        return dict(self._id_index)
+
+    def resolve_item(
+        self,
+        *,
+        item_id: str | None = None,
+        item_name: str | None = None,
+    ) -> ItemDefinition | None:
+        """O(1) 精确解析规范物品：优先 item_id，其次规范名与大小写不敏感别名；未知项返回 None。"""
+        if item_id:
+            found = self._id_index.get(item_id)
+            if found is not None:
+                return found
+
+        if item_name:
+            return self._alias_index.get(item_name.strip().casefold())
+        return None
+
+
+class BannerDefinition(BaseModel):
+    """单期剧目/独白卡池时间表。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    banner_id: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9_]+$")
+    name: str = Field(min_length=1, max_length=128)
+    pool_type: PoolType
+    start_at: str
+    end_at: str | None = None
+    up_5star_ids: list[str] = Field(default_factory=list)
+    up_4star_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("start_at")
+    @classmethod
+    def _check_start_at(cls, value: str) -> str:
+        return normalize_utc_iso8601(value)
+
+    @field_validator("end_at")
+    @classmethod
+    def _check_end_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return normalize_utc_iso8601(value)
+
+    @model_validator(mode="after")
+    def _check_time_range(self) -> BannerDefinition:
+        if self.end_at is not None:
+            if parse_utc_iso8601(self.end_at) <= parse_utc_iso8601(self.start_at):
+                raise ValueError(
+                    f"卡池期数 '{self.banner_id}' 的结束时间（{self.end_at}）"
+                    f"必须晚于开始时间（{self.start_at}）。"
+                )
+        return self
+
+
+class BannersConfig(ConfigMetadataBase):
+    """configs/banners.json 校验模型。"""
+
+    banners: list[BannerDefinition] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_unique_banner_ids(self) -> BannersConfig:
+        seen: set[str] = set()
+        for banner in self.banners:
+            if banner.banner_id in seen:
+                raise ValueError(f"banners.json 存在重复的 banner_id：'{banner.banner_id}'")
+            seen.add(banner.banner_id)
+        return self
+
+
+class CacheDiscoveryConfig(BaseModel):
+    """本地只读日志/WebView 缓存发现配置（默认空列表）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    log_relative_paths: list[str] = Field(default_factory=list)
+    webview_cache_relative_paths: list[str] = Field(default_factory=list)
+    max_scan_bytes: int = Field(default=16 * 1024 * 1024, gt=0, le=128 * 1024 * 1024)
+
+
+class UrlExtractionConfig(BaseModel):
+    """授权 URL 提取与脱敏键配置。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url_pattern: str = Field(min_length=1)
+    redact_query_keys: list[str] = Field(min_length=1)
+
+
+class PaginationConfig(BaseModel):
+    """HTTP 分页与网络硬边界配置（P2-SEC-03）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["end_id", "page"] = "end_id"
+    page_size: int = Field(default=20, ge=1, le=200)
+    max_pages: int = Field(default=500, ge=1, le=1000)
+    max_records: int = Field(default=50_000, ge=1, le=200_000)
+    request_interval_ms: int = Field(default=350, ge=50, le=30_000)
+    connect_timeout_s: float = Field(default=5.0, gt=0.0, le=30.0)
+    read_timeout_s: float = Field(default=10.0, gt=0.0, le=60.0)
+    total_timeout_s: float = Field(default=120.0, gt=0.0, le=600.0)
+    max_response_bytes: int = Field(default=4 * 1024 * 1024, gt=0, le=16 * 1024 * 1024)
+    max_retries: int = Field(default=3, ge=0, le=5)
+
+
+class ResponseMappingConfig(BaseModel):
+    """接口响应 JSON 字段映射模板。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    list_path: str = Field(min_length=1)
+    remote_id: str = Field(min_length=1)
+    pool_type: str = Field(min_length=1)
+    raw_item_id: str = Field(min_length=1)
+    item_name: str = Field(min_length=1)
+    item_type: str = Field(min_length=1)
+    rarity: str = Field(min_length=1)
+    pulled_at: str = Field(min_length=1)
+    source_order: str = Field(min_length=1)
+
+
+class ApiProfileConfig(ConfigMetadataBase):
+    """configs/api_profile.json 预留采集配置（v1.0 默认 enabled=False，禁止社区 zip 覆盖）。"""
+
+    enabled: bool = False
+    require_https: Literal[True] = True
+    allowed_hosts: list[str] = Field(min_length=1)
+    cache_discovery: CacheDiscoveryConfig
+    url_extraction: UrlExtractionConfig
+    pagination: PaginationConfig
+    response_mapping: ResponseMappingConfig
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _validate_hosts(cls, hosts: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw_host in hosts:
+            host = raw_host.strip().lower()
+            if not host or "://" in host or "/" in host or "*" in host or " " in host:
+                raise ValueError(
+                    f"allowed_hosts 项 '{raw_host}' 非法"
+                    "（必须为精确域名，禁止协议前缀、通配符或路径）。"
+                )
+            parsed = urlparse(f"https://{host}")
+            if not parsed.hostname or parsed.hostname != host:
+                raise ValueError(f"allowed_hosts 项 '{raw_host}' 不是合法主机名。")
+            cleaned.append(host)
+        return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigBundle:
+    """经过 Schema 与交叉引用全量校验后的配置快照。"""
+
+    rules: RulesConfig
+    items: ItemsConfig
+    banners: BannersConfig
+    api_profile: ApiProfileConfig
+    rules_hash: str
+    warnings: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def has_preview_data(self) -> bool:
+        """若任一核心配置为 preview 状态，UI 必须显式展示「预览/待验证」标识。"""
+        return any(
+            cfg.data_status == "preview"
+            for cfg in (self.rules, self.items, self.banners, self.api_profile)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CommunityPackImportResult:
+    """社区数据包安全导入结果摘要。"""
+
+    applied_json_files: tuple[str, ...]
+    applied_icon_files: tuple[str, ...]
+    total_uncompressed_bytes: int
+    bundle: ConfigBundle
+
+
+def _read_json_file(path: Path, filename: str) -> dict[str, Any]:
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigValidationError(f"无法读取配置文件 '{filename}'：{exc}") from exc
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ConfigValidationError(
+            f"配置文件 '{filename}' 不是合法 JSON（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}"
+        ) from exc
+
+    if not isinstance(parsed, dict):
+        raise ConfigValidationError(f"配置文件 '{filename}' 根节点必须为 JSON 对象。")
+    return parsed
+
+
+def _parse_config_model(
+    data: dict[str, Any],
+    model_cls: type[_TModel],
+    filename: str,
+    *,
+    verify_content_hash: bool = False,
+) -> _TModel:
+    try:
+        model = model_cls.model_validate(data)
+    except ValidationError as exc:
+        raise ConfigValidationError(format_validation_error(exc, filename)) from exc
+
+    if verify_content_hash and isinstance(model, ConfigMetadataBase):
+        if model.content_hash != "sha256:pending":
+            expected = compute_config_content_hash(data)
+            if model.content_hash != expected:
+                raise ConfigValidationError(
+                    f"配置文件 '{filename}' 的 content_hash 校验不一致："
+                    f"声明 {model.content_hash}，实际计算 {expected}。"
+                )
+    return model
+
+
+def _validate_cross_references(
+    rules: RulesConfig,
+    items: ItemsConfig,
+    banners: BannersConfig,
+    icon_registry: IconRegistry,
+) -> list[str]:
+    """执行跨文件引用一致性校验（P2-SEC-01），缺图标降级为 warning 而非报错。"""
+    item_map = items.by_id()
+    errors: list[str] = []
+
+    for banner in banners.banners:
+        if banner.pool_type not in rules.pools:
+            errors.append(
+                f"banners.json 卡池 '{banner.banner_id}' 引用了未知 pool_type：'{banner.pool_type}'"
+            )
+
+        for item_id in banner.up_5star_ids:
+            item_def = item_map.get(item_id)
+            if item_def is None:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}' 的 up_5star_ids "
+                    f"引用了不存在的物品 ID：'{item_id}'"
+                )
+            elif item_def.rarity != 5:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}' 的 up_5star_ids "
+                    f"引用的 '{item_id}' 实际为 {item_def.rarity} 星，非 5 星。"
+                )
+
+        for item_id in banner.up_4star_ids:
+            item_def = item_map.get(item_id)
+            if item_def is None:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}' 的 up_4star_ids "
+                    f"引用了不存在的物品 ID：'{item_id}'"
+                )
+            elif item_def.rarity != 4:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}' 的 up_4star_ids "
+                    f"引用的 '{item_id}' 实际为 {item_def.rarity} 星，非 4 星。"
+                )
+
+    if errors:
+        raise ConfigValidationError("配置交叉引用校验失败：\n  - " + "\n  - ".join(errors))
+
+    warnings_list: list[str] = []
+    for item in items.items:
+        if item.icon_id and icon_registry.resolve_icon_path(item.icon_id) is None:
+            warnings_list.append(
+                f"物品 '{item.item_id}' ({item.name}) 的图标 '{item.icon_id}' 缺失，"
+                "已自动降级为内置占位图。"
+            )
+    return warnings_list
+
+
+def _resolve_config_source(
+    filename: str,
+    bundled_dir: Path,
+    override_dir: Path | None,
+    *,
+    allow_override: bool,
+) -> Path:
+    if allow_override and override_dir is not None and override_dir.exists():
+        candidate = ensure_within_root(override_dir, filename)
+        if candidate.is_file():
+            return candidate
+    bundled = ensure_within_root(bundled_dir, filename)
+    if not bundled.is_file():
+        raise ConfigValidationError(f"缺少必需的内置配置文件：{filename}")
+    return bundled
+
+
+def load_config_bundle(
+    paths: AppPaths,
+    *,
+    override_configs_dir: Path | None = None,
+    override_icons_dir: Path | None = None,
+    verify_content_hash: bool = False,
+) -> ConfigBundle:
+    """加载并全量校验配置包（支持指定临时覆盖目录以在原子提交前预校验）。
+
+    注意：`api_profile.json` 严格只从内置目录读取，永不接受普通社区覆盖目录替换（P0-03）。
+    """
+    effective_cfg_override = (
+        override_configs_dir if override_configs_dir is not None else paths.override_configs_dir
+    )
+    effective_icon_override = (
+        override_icons_dir if override_icons_dir is not None else paths.override_icons_dir
+    )
+
+    rules_path = _resolve_config_source(
+        "rules.json", paths.bundled_configs_dir, effective_cfg_override, allow_override=True
+    )
+    items_path = _resolve_config_source(
+        "items.json", paths.bundled_configs_dir, effective_cfg_override, allow_override=True
+    )
+    banners_path = _resolve_config_source(
+        "banners.json", paths.bundled_configs_dir, effective_cfg_override, allow_override=True
+    )
+    # 安全红线：api_profile.json 严禁从普通 override 目录加载
+    api_profile_path = _resolve_config_source(
+        "api_profile.json", paths.bundled_configs_dir, None, allow_override=False
+    )
+
+    rules_raw = _read_json_file(rules_path, "rules.json")
+    items_raw = _read_json_file(items_path, "items.json")
+    banners_raw = _read_json_file(banners_path, "banners.json")
+    api_raw = _read_json_file(api_profile_path, "api_profile.json")
+
+    rules = _parse_config_model(
+        rules_raw, RulesConfig, "rules.json", verify_content_hash=verify_content_hash
+    )
+    items = _parse_config_model(
+        items_raw, ItemsConfig, "items.json", verify_content_hash=verify_content_hash
+    )
+    banners = _parse_config_model(
+        banners_raw, BannersConfig, "banners.json", verify_content_hash=verify_content_hash
+    )
+    api_profile = _parse_config_model(
+        api_raw, ApiProfileConfig, "api_profile.json", verify_content_hash=verify_content_hash
+    )
+
+    temp_paths = AppPaths(
+        project_root=paths.project_root,
+        bundled_configs_dir=paths.bundled_configs_dir,
+        bundled_assets_dir=paths.bundled_assets_dir,
+        bundled_icons_dir=paths.bundled_icons_dir,
+        data_dir=paths.data_dir,
+        override_configs_dir=effective_cfg_override,
+        override_icons_dir=effective_icon_override,
+        db_path=paths.db_path,
+        backups_dir=paths.backups_dir,
+        temp_dir=paths.temp_dir,
+    )
+    icon_registry = IconRegistry(temp_paths)
+    warnings_list = _validate_cross_references(rules, items, banners, icon_registry)
+
+    return ConfigBundle(
+        rules=rules,
+        items=items,
+        banners=banners,
+        api_profile=api_profile,
+        rules_hash=compute_config_content_hash(rules_raw),
+        warnings=tuple(warnings_list),
+    )
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    """检测 ZIP 条目是否为 Unix 符号链接（mode 0o120000）。"""
+    unix_mode = (info.external_attr >> 16) & 0o170000
+    return stat.S_ISLNK(unix_mode)
+
+
+def _normalize_and_classify_zip_entry(raw_name: str) -> tuple[str, Literal["json", "icon"]]:
+    """严格规范化并按白名单分类社区 ZIP 内的相对文件路径（P0-03）。"""
+    if not raw_name or "\x00" in raw_name:
+        raise CommunityPackSecurityError("压缩包包含空路径或非法空字符条目。")
+    if is_unc_path(raw_name):
+        raise CommunityPackSecurityError(f"已拦截 UNC 路径条目：{raw_name}")
+
+    unified = raw_name.replace("\\", "/")
+    if unified.startswith("/") or ":" in unified:
+        raise CommunityPackSecurityError(f"已拦截绝对路径或盘符路径条目：{raw_name}")
+
+    parts = unified.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CommunityPackSecurityError(f"已拦截路径穿越或非法路径段：{raw_name}")
+
+    if len(parts) > MAX_COMMUNITY_PATH_DEPTH:
+        raise CommunityPackSecurityError(
+            f"条目 '{raw_name}' 目录深度超出上限（{len(parts)} > {MAX_COMMUNITY_PATH_DEPTH}）。"
+        )
+
+    filename = parts[-1]
+    lower_name = filename.lower()
+    lower_ext = Path(filename).suffix.lower()
+
+    if lower_name in EXPLICITLY_FORBIDDEN_FILES:
+        raise CommunityPackSecurityError(
+            f"安全红线拦截：社区数据包严禁包含高敏采集配置文件 '{filename}'。"
+        )
+    if lower_ext in FORBIDDEN_EXTENSIONS:
+        raise CommunityPackSecurityError(
+            f"安全红线拦截：社区数据包严禁包含可执行/脚本/数据库文件 '{raw_name}'。"
+        )
+
+    # 情况 1：根目录或 configs/ 下的静态 JSON 白名单
+    if len(parts) == 1 and lower_name in ALLOWED_COMMUNITY_JSON_FILES:
+        return f"configs/{lower_name}", "json"
+    if (
+        len(parts) == 2
+        and parts[0].lower() == "configs"
+        and lower_name in ALLOWED_COMMUNITY_JSON_FILES
+    ):
+        return f"configs/{lower_name}", "json"
+
+    # 情况 2：icons/<file>.png|webp 或 assets/icons/<file>.png|webp
+    if (len(parts) == 2 and parts[0].lower() == "icons") or (
+        len(parts) == 3 and parts[0].lower() == "assets" and parts[1].lower() == "icons"
+    ):
+        if lower_ext not in ALLOWED_ICON_EXTENSIONS or not is_safe_icon_filename(filename):
+            raise CommunityPackSecurityError(
+                f"图标条目 '{raw_name}' 不符合安全文件名或格式白名单（仅允许 .png / .webp）。"
+            )
+        return f"icons/{filename}", "icon"
+
+    raise CommunityPackSecurityError(
+        f"条目 '{raw_name}' 不在社区数据包白名单范围内"
+        "（仅允许 rules/banners/items JSON 与 icons 图像）。"
+    )
+
+
+def _atomic_swap_directory(target_dir: Path, staging_dir: Path) -> None:
+    """将 staging_dir 原子替换至 target_dir；失败时自动还原原目录，绝不留下半更新状态。"""
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not target_dir.exists():
+        staging_dir.rename(target_dir)
+        return
+
+    backup_old = target_dir.parent / f".{target_dir.name}.rollback.{uuid.uuid4().hex}"
+    target_dir.rename(backup_old)
+    try:
+        staging_dir.rename(target_dir)
+    except Exception:
+        # 回滚还原旧目录
+        if not target_dir.exists() and backup_old.exists():
+            backup_old.rename(target_dir)
+        raise
+    else:
+        shutil.rmtree(backup_old, ignore_errors=True)
+
+
+def import_community_pack(
+    zip_path: Path,
+    paths: AppPaths,
+    *,
+    apply_dacl: bool = True,
+) -> CommunityPackImportResult:
+    """执行 6 层安全纵深防御校验并以临时目录原子替换方式导入社区 .zip 静态数据包（P0-03）。"""
+    try:
+        safe_zip = reject_unsafe_path(zip_path, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise CommunityPackSecurityError(str(exc)) from exc
+
+    if not safe_zip.is_file():
+        raise CommunityPackSecurityError(f"数据包路径不是常规文件：{safe_zip}")
+
+    zip_size = safe_zip.stat().st_size
+    if zip_size > MAX_COMMUNITY_ZIP_BYTES:
+        raise CommunityPackSecurityError(
+            f"社区压缩包体积超过上限（{zip_size} 字节 > {MAX_COMMUNITY_ZIP_BYTES} 字节）。"
+        )
+
+    ensure_user_dirs(paths, apply_dacl=apply_dacl)
+    overrides_root = paths.data_dir / "overrides"
+    overrides_root.parent.mkdir(parents=True, exist_ok=True)
+
+    staging_root = Path(
+        tempfile.mkdtemp(prefix=".community_stage_", dir=str(overrides_root.parent))
+    )
+    staging_configs = staging_root / "configs"
+    staging_icons = staging_root / "icons"
+    staging_configs.mkdir(parents=True, exist_ok=True)
+    staging_icons.mkdir(parents=True, exist_ok=True)
+    staging_root_moved = False
+
+    try:
+        # 预拷贝现有已生效的 override 内容（确保增量更新不丢失旧的有效覆盖项）
+        if paths.override_configs_dir.exists():
+            for existing in paths.override_configs_dir.iterdir():
+                if existing.is_file() and existing.name.lower() in ALLOWED_COMMUNITY_JSON_FILES:
+                    shutil.copy2(existing, staging_configs / existing.name)
+        if paths.override_icons_dir.exists():
+            for existing in paths.override_icons_dir.iterdir():
+                if existing.is_file() and is_safe_icon_filename(existing.name):
+                    shutil.copy2(existing, staging_icons / existing.name)
+
+        extracted_jsons: list[Path] = []
+        extracted_icons: list[tuple[str, Path]] = []
+        seen_casefolded: set[str] = set()
+        total_uncompressed = 0
+        file_entry_count = 0
+
+        try:
+            zf_cm = zipfile.ZipFile(safe_zip, "r")
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise CommunityPackSecurityError(
+                f"无法打开压缩包（文件损坏或非合法 ZIP）：{exc}"
+            ) from exc
+
+        with zf_cm as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_COMMUNITY_ENTRIES:
+                raise CommunityPackSecurityError(
+                    f"压缩包条目总数超限（{len(infos)} > {MAX_COMMUNITY_ENTRIES}）。"
+                )
+
+            # 阶段 1：严格白名单 + 路径穿越 + 防伪造 Header + 流式防 ZIP 炸弹全量解压
+            for info in infos:
+                if _is_zip_symlink(info):
+                    raise CommunityPackSecurityError(f"已拦截压缩包内符号链接条目：{info.filename}")
+                if info.is_dir():
+                    cleaned_dir = info.filename.replace("\\", "/").rstrip("/")
+                    if cleaned_dir:
+                        dir_parts = cleaned_dir.split("/")
+                        if (
+                            cleaned_dir.startswith("/")
+                            or ":" in cleaned_dir
+                            or any(p in ("", ".", "..") for p in dir_parts)
+                            or len(dir_parts) > MAX_COMMUNITY_PATH_DEPTH
+                        ):
+                            raise CommunityPackSecurityError(
+                                f"已拦截压缩包内非法目录条目：{info.filename}"
+                            )
+                    continue
+
+                file_entry_count += 1
+                if file_entry_count > MAX_COMMUNITY_ENTRIES:
+                    raise CommunityPackSecurityError(
+                        f"压缩包文件数量超限（> {MAX_COMMUNITY_ENTRIES}）。"
+                    )
+
+                normalized_rel, kind = _normalize_and_classify_zip_entry(info.filename)
+                folded_key = normalized_rel.casefold()
+                if folded_key in seen_casefolded:
+                    raise CommunityPackSecurityError(
+                        f"已拦截重复或大小写冲突的压缩包路径：{info.filename} -> {normalized_rel}"
+                    )
+                seen_casefolded.add(folded_key)
+
+                # 拦截恶意篡改 ZIP header 虚报压缩/解压尺寸以绕过校验的行为
+                if info.compress_size < 0 or info.compress_size > zip_size:
+                    raise CommunityPackSecurityError(
+                        f"条目 '{info.filename}' 的压缩尺寸元数据异常（疑似恶意构造 ZIP）。"
+                    )
+                if info.file_size > MAX_COMMUNITY_SINGLE_FILE_BYTES:
+                    raise CommunityPackSecurityError(
+                        f"条目 '{info.filename}' 声明解压体积超出单文件上限"
+                        f"（{info.file_size} > {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
+                    )
+
+                dest_path = ensure_within_root(staging_root, normalized_rel)
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+                # 流式读取防 ZIP 炸弹（绝不轻信 header 中可能虚报偏小的 file_size）
+                single_written = 0
+                compressed_size = max(info.compress_size, 1)
+                with zf.open(info, "r") as src_stream, dest_path.open("wb") as dst_stream:
+                    while True:
+                        chunk = src_stream.read(STREAM_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        chunk_len = len(chunk)
+                        single_written += chunk_len
+                        total_uncompressed += chunk_len
+
+                        if single_written > MAX_COMMUNITY_SINGLE_FILE_BYTES:
+                            raise CommunityPackSecurityError(
+                                f"条目 '{info.filename}' 解压体积超出单文件上限"
+                                f"（> {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
+                            )
+                        if total_uncompressed > MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES:
+                            raise CommunityPackSecurityError(
+                                f"压缩包累计解压体积超出安全上限"
+                                f"（> {MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES} 字节）。"
+                            )
+                        if (
+                            single_written >= COMPRESSION_RATIO_MIN_BYTES
+                            and (single_written / compressed_size) > MAX_COMMUNITY_COMPRESSION_RATIO
+                        ):
+                            raise CommunityPackSecurityError(
+                                f"条目 '{info.filename}' 压缩比异常（疑似 ZIP 炸弹，超过 "
+                                f"{MAX_COMMUNITY_COMPRESSION_RATIO:.0f}:1 上限）。"
+                            )
+                        dst_stream.write(chunk)
+
+                if kind == "icon":
+                    extracted_icons.append((info.filename, dest_path))
+                else:
+                    extracted_jsons.append(dest_path)
+
+        if not extracted_jsons and not extracted_icons:
+            raise CommunityPackSecurityError("社区数据包为空，未包含任何白名单 JSON 或图标文件。")
+
+        # 阶段 2：防大图解压炸弹与可信等级红线校验
+        applied_icons: list[str] = []
+        for orig_name, icon_path in extracted_icons:
+            try:
+                validate_icon_image(icon_path, expected_extension=icon_path.suffix.lower())
+            except IconSecurityError as exc:
+                raise CommunityPackSecurityError(f"图标 '{orig_name}' 安全校验失败：{exc}") from exc
+            applied_icons.append(icon_path.name)
+
+        applied_jsons: list[str] = []
+        for json_path in extracted_jsons:
+            raw_obj = _read_json_file(json_path, json_path.name)
+            if raw_obj.get("data_status") == "verified":
+                raise CommunityPackSecurityError(
+                    f"安全红线拦截：社区数据包中的 '{json_path.name}' "
+                    "不可声明 data_status='verified'（未核验社区包仅允许 'preview' 状态）。"
+                )
+            applied_jsons.append(json_path.name)
+
+        # 阶段 3：合并后执行完整 Schema + 交叉引用 + content_hash 校验
+        validated_bundle = load_config_bundle(
+            paths,
+            override_configs_dir=staging_configs,
+            override_icons_dir=staging_icons,
+            verify_content_hash=True,
+        )
+
+        # 阶段 4：全部校验 100% 通过后再原子替换 overrides 目录
+        _atomic_swap_directory(overrides_root, staging_root)
+        staging_root_moved = True
+    finally:
+        if not staging_root_moved and staging_root.exists():
+            shutil.rmtree(staging_root, ignore_errors=True)
+
+    return CommunityPackImportResult(
+        applied_json_files=tuple(sorted(applied_jsons)),
+        applied_icon_files=tuple(sorted(applied_icons)),
+        total_uncompressed_bytes=total_uncompressed,
+        bundle=validated_bundle,
+    )

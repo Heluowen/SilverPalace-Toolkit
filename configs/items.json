@@ -1,0 +1,194 @@
+{
+  "schema_version": "1.0",
+  "data_status": "preview",
+  "source": "2026-12-05 公测前瞻特别节目（待 2026-12-14 实机校准）",
+  "verified_at": null,
+  "content_hash": "sha256:5292f2d3bafee123730a276c5edcfd821c6b6b2031ad19b6133c4d9c3dd6b4eb",
+  "items": [
+    {
+      "item_id": "char_cynthia_ii",
+      "name": "馨西亚二世",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Cynthia II",
+        "馨西亚",
+        "Cynthia"
+      ],
+      "icon_id": "char_cynthia_ii.png",
+      "is_limited": true
+    },
+    {
+      "item_id": "char_arthur_silver",
+      "name": "亚瑟·白银",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Arthur Silver",
+        "亚瑟"
+      ],
+      "icon_id": "char_arthur_silver.png",
+      "is_limited": true
+    },
+    {
+      "item_id": "char_victoria_ash",
+      "name": "维多利亚·灰烬",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Victoria Ash",
+        "维多利亚"
+      ],
+      "icon_id": "char_victoria_ash.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_edgar_fog",
+      "name": "埃德加·雾钟",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Edgar Fog",
+        "埃德加"
+      ],
+      "icon_id": "char_edgar_fog.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_clara_brass",
+      "name": "克拉拉·黄铜",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Clara Brass",
+        "克拉拉"
+      ],
+      "icon_id": "char_clara_brass.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_iris_lantern",
+      "name": "艾莉丝·提灯",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Iris Lantern",
+        "艾莉丝"
+      ],
+      "icon_id": "char_iris_lantern.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_oliver_quill",
+      "name": "奥利弗·羽笔",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Oliver Quill",
+        "奥利弗"
+      ],
+      "icon_id": "char_oliver_quill.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_nora_steam",
+      "name": "诺拉·蒸汽",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Nora Steam",
+        "诺拉"
+      ],
+      "icon_id": "char_nora_steam.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_clockwork_oath",
+      "name": "钟摆誓言",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "Clockwork Oath"
+      ],
+      "icon_id": "motive_clockwork_oath.png",
+      "is_limited": true
+    },
+    {
+      "item_id": "motive_crimson_lens",
+      "name": "绯红镜片",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "Crimson Lens"
+      ],
+      "icon_id": "motive_crimson_lens.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_silver_folio",
+      "name": "银灰卷宗",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "Silver Folio"
+      ],
+      "icon_id": "motive_silver_folio.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_brass_compass",
+      "name": "黄铜罗盘",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "Brass Compass"
+      ],
+      "icon_id": "motive_brass_compass.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_amber_monocle",
+      "name": "琥珀单片镜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "Amber Monocle"
+      ],
+      "icon_id": "motive_amber_monocle.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_gaslight_memo",
+      "name": "煤气灯便笺",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "Gaslight Memo"
+      ],
+      "icon_id": "motive_gaslight_memo.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_iron_key",
+      "name": "铸铁钥匙",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "Iron Key"
+      ],
+      "icon_id": "motive_iron_key.png",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_velvet_glove",
+      "name": "天鹅绒手套",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "Velvet Glove"
+      ],
+      "icon_id": "motive_velvet_glove.png",
+      "is_limited": false
+    }
+  ]
+}

@@ -1,0 +1,548 @@
+"""httpx 破幕记录分页采集器（默认关闭，具备 HTTPS 白名单、重定向重检、限流与早停，P2-SEC-03）。"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from typing import Any, Final, Literal, cast
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+
+import httpx
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from silver_palace.config_loader import ApiProfileConfig, ItemsConfig
+from silver_palace.gacha.collectors.base import BaseCollector, CollectorProgress, ProgressCallback
+from silver_palace.gacha.collectors.cache_extractor import (
+    CollectorDisabledError,
+    UrlSecurityError,
+    validate_authorized_url,
+)
+from silver_palace.gacha.collectors.dedup import merge_paginated_records
+from silver_palace.models.schema import (
+    ALL_POOL_TYPES,
+    DEFAULT_SERVER_TIMEZONE,
+    HASH_VERSION_V1,
+    GachaRecordInput,
+    ItemType,
+    PoolType,
+    RarityType,
+    RecordSourceType,
+    compute_record_hash,
+    local_time_to_utc_iso8601,
+    normalize_utc_iso8601,
+    redact_sensitive_mapping,
+    redact_sensitive_text,
+)
+
+logger = logging.getLogger(__name__)
+
+REDIRECT_STATUS_CODES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+MAX_REDIRECT_HOPS: Final[int] = 5
+AUTH_EXPIRED_RETCODES: Final[frozenset[int]] = frozenset({-100, -101, 401, 403, 10001})
+AUTH_EXPIRED_KEYWORDS: Final[tuple[str, ...]] = (
+    "authkey",
+    "expired",
+    "invalid token",
+    "token invalid",
+    "过期",
+    "失效",
+    "凭据",
+)
+
+
+class HttpCollectorError(RuntimeError):
+    """HTTP 采集通用错误基类（异常消息自动脱敏）。"""
+
+
+class HttpSecurityError(HttpCollectorError):
+    """拦截非 HTTPS、非白名单域名或恶意重定向时抛出。"""
+
+
+class AuthExpiredError(HttpCollectorError):
+    """授权凭据过期或失效时抛出（绝不泄露完整凭据）。"""
+
+
+class HttpResponseTooLargeError(HttpCollectorError):
+    """单次响应体字节数超出硬上限时抛出。"""
+
+
+class PaginationLimitError(HttpCollectorError):
+    """触发最大分页数、最大记录数或分页死循环保护时抛出。"""
+
+
+class _ApiEnvelope(BaseModel):
+    """接口顶层响应基础结构校验。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    retcode: int = 0
+    message: str = ""
+    data: dict[str, Any] | None = None
+
+
+def _extract_nested(obj: dict[str, Any], dotted_path: str) -> Any:
+    current: Any = obj
+    for part in dotted_path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _with_query_params(
+    url: str,
+    updates: dict[str, str],
+    *,
+    remove_keys: Iterable[str] = (),
+) -> str:
+    parsed = urlparse(url)
+    params = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    for k in remove_keys:
+        params.pop(k, None)
+    params.update(updates)
+    new_query = urlencode(params)
+    return urlunparse(parsed._replace(query=new_query))
+
+
+class HttpGachaCollector(BaseCollector):
+    """受严格网络硬边界保护的破幕 HTTP 分页采集器（默认关闭，支持 MockTransport 测试）。"""
+
+    def __init__(
+        self,
+        *,
+        api_profile: ApiProfileConfig,
+        auth_url: str,
+        pool_types: Sequence[PoolType] = ALL_POOL_TYPES,
+        items_config: ItemsConfig | None = None,
+        server_timezone: str = DEFAULT_SERVER_TIMEZONE,
+        uid: str = "",
+        region: str = "cn",
+        source: RecordSourceType = "http_manual_url",
+        response_order: Literal["desc", "asc"] = "desc",
+        existing_remote_ids: Iterable[str] = (),
+        existing_hashes: Iterable[str] = (),
+        transport: httpx.BaseTransport | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._profile = api_profile
+        self._auth_url = auth_url
+        self._pool_types = tuple(pool_types)
+        self._items_config = items_config
+        self._server_timezone = server_timezone
+        self._uid = uid
+        self._region = region
+        self._source = source
+        self._response_order = response_order
+        self._existing_remotes = frozenset(
+            rid.strip() for rid in existing_remote_ids if rid and rid.strip()
+        )
+        self._existing_hashes = frozenset(existing_hashes)
+        self._transport = transport
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
+
+    @property
+    def collector_name(self) -> str:
+        return "http_gacha_collector"
+
+    def _redact(self, text: str) -> str:
+        return redact_sensitive_text(
+            text, extra_keys=self._profile.url_extraction.redact_query_keys
+        )
+
+    def _check_total_timeout(self, started_at: float) -> None:
+        elapsed = self._monotonic() - started_at
+        if elapsed > self._profile.pagination.total_timeout_s:
+            raise HttpCollectorError(
+                f"单次采集任务总耗时超出上限（>{self._profile.pagination.total_timeout_s:.0f}s），已中止。"
+            )
+
+    def _request_json_with_guards(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        started_at: float,
+    ) -> dict[str, Any]:
+        """发送单次 GET：关闭自动跳转并逐跳重检 HTTPS+白名单，流式限体并有限重试。"""
+        pagination = self._profile.pagination
+        max_attempts = pagination.max_retries + 1
+        last_error: Exception | None = None
+
+        for attempt in range(max_attempts):
+            self._check_total_timeout(started_at)
+            try:
+                current_url = validate_authorized_url(url, self._profile)
+            except UrlSecurityError as exc:
+                raise HttpSecurityError(self._redact(str(exc))) from exc
+
+            try:
+                hops = 0
+                while True:
+                    self._check_total_timeout(started_at)
+                    with client.stream("GET", current_url) as resp:
+                        status = resp.status_code
+
+                        # 1. 手工处理重定向，每次跳转必须重新严格校验 scheme / host / port
+                        if status in REDIRECT_STATUS_CODES:
+                            hops += 1
+                            if hops > MAX_REDIRECT_HOPS:
+                                raise HttpSecurityError(
+                                    f"重定向次数超出安全上限（>{MAX_REDIRECT_HOPS} 跳），已拦截。"
+                                )
+                            location = resp.headers.get("location")
+                            if not location:
+                                raise HttpSecurityError("收到重定向响应但缺少 Location 头。")
+                            next_url = urljoin(current_url, location)
+                            try:
+                                current_url = validate_authorized_url(next_url, self._profile)
+                            except UrlSecurityError as exc:
+                                raise HttpSecurityError(
+                                    f"已拦截恶意重定向：{self._redact(str(exc))}"
+                                ) from exc
+                            continue
+
+                        # 2. 鉴权失败直接报告凭据过期，绝不重试
+                        if status in (401, 403):
+                            raise AuthExpiredError("授权凭据已过期或被服务端拒绝，请重新获取链接。")
+
+                        # 3. 可安全重试状态（429 / 5xx）
+                        if status in RETRYABLE_STATUS_CODES:
+                            if attempt < max_attempts - 1:
+                                backoff = min(8.0, 0.25 * (2**attempt))
+                                self._sleep(backoff)
+                                break
+                            raise HttpCollectorError(
+                                f"服务端持续返回 HTTP {status}，已达最大重试次数。"
+                            )
+
+                        if status >= 400:
+                            raise HttpCollectorError(f"服务端返回非预期 HTTP 状态码：{status}。")
+
+                        # 4. 流式读取并严格限制单次响应体字节数（防 OOM）
+                        buf = bytearray()
+                        max_bytes = pagination.max_response_bytes
+                        for chunk in resp.iter_bytes(65_536):
+                            buf.extend(chunk)
+                            if len(buf) > max_bytes:
+                                raise HttpResponseTooLargeError(
+                                    f"单次响应体积超出安全上限（>{max_bytes} 字节），已中止连接。"
+                                )
+
+                        try:
+                            parsed_json = json.loads(buf.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            raise HttpCollectorError(
+                                f"服务端响应不是合法 UTF-8 JSON：{exc}"
+                            ) from exc
+
+                        if not isinstance(parsed_json, dict):
+                            raise HttpCollectorError("服务端响应根节点必须为 JSON 对象。")
+                        return parsed_json
+                # 若内层因 429/5xx break，继续下一轮重试
+                continue
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error = exc
+                if attempt < max_attempts - 1:
+                    backoff = min(8.0, 0.25 * (2**attempt))
+                    self._sleep(backoff)
+                    continue
+                raise HttpCollectorError(
+                    f"网络请求超时或传输失败（已重试 {pagination.max_retries} 次）："
+                    f"{self._redact(str(exc))}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise HttpCollectorError(f"HTTP 客户端请求异常：{self._redact(str(exc))}") from exc
+
+        raise HttpCollectorError(
+            f"网络请求失败：{self._redact(str(last_error) if last_error else '未知错误')}"
+        )
+
+    def _parse_page_records(
+        self,
+        raw_payload: dict[str, Any],
+        *,
+        pool_type: PoolType,
+        batch_id: str,
+    ) -> list[GachaRecordInput]:
+        """对单页 JSON 执行 Pydantic 结构校验与字段映射（校验失败不落盘）。"""
+        try:
+            envelope = _ApiEnvelope.model_validate(raw_payload)
+        except ValidationError as exc:
+            raise HttpCollectorError(f"接口响应结构不符合预期：{exc}") from exc
+
+        msg_lower = envelope.message.lower()
+        if envelope.retcode in AUTH_EXPIRED_RETCODES or (
+            envelope.retcode != 0 and any(kw in msg_lower for kw in AUTH_EXPIRED_KEYWORDS)
+        ):
+            raise AuthExpiredError(
+                f"授权凭据已过期或失效（retcode={envelope.retcode}），请重新获取最新链接。"
+            )
+        if envelope.retcode != 0:
+            raise HttpCollectorError(
+                f"接口返回业务错误（retcode={envelope.retcode}）：{self._redact(envelope.message)}"
+            )
+
+        mapping = self._profile.response_mapping
+        raw_list = _extract_nested(raw_payload, mapping.list_path)
+        if raw_list is None:
+            return []
+        if not isinstance(raw_list, list):
+            raise HttpCollectorError(f"响应字段 '{mapping.list_path}' 必须为列表。")
+
+        parsed_records: list[GachaRecordInput] = []
+        for idx, entry in enumerate(raw_list):
+            if not isinstance(entry, dict):
+                raise HttpCollectorError(f"响应列表第 {idx} 项必须为 JSON 对象。")
+
+            raw_remote = entry.get(mapping.remote_id)
+            remote_id = None if raw_remote is None else str(raw_remote).strip() or None
+
+            raw_name = entry.get(mapping.item_name)
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise HttpCollectorError(f"响应列表第 {idx} 项缺少合法物品名称。")
+            item_name = raw_name.strip()
+
+            raw_rarity = entry.get(mapping.rarity)
+            try:
+                rarity_int = int(raw_rarity)  # type: ignore[arg-type]
+            except (TypeError, ValueError) as exc:
+                raise HttpCollectorError(f"响应列表第 {idx} 项稀有度非法：{raw_rarity}") from exc
+            if rarity_int not in (3, 4, 5):
+                raise HttpCollectorError(f"响应列表第 {idx} 项稀有度超出范围：{rarity_int}")
+            rarity = cast(RarityType, rarity_int)
+
+            raw_time = entry.get(mapping.pulled_at)
+            if not isinstance(raw_time, str) or not raw_time.strip():
+                raise HttpCollectorError(f"响应列表第 {idx} 项缺少合法时间字段。")
+            try:
+                pulled_utc = normalize_utc_iso8601(raw_time)
+            except ValueError:
+                try:
+                    pulled_utc = local_time_to_utc_iso8601(raw_time, self._server_timezone)
+                except ValueError as exc:
+                    raise HttpCollectorError(
+                        f"响应列表第 {idx} 项时间格式非法：{raw_time}"
+                    ) from exc
+
+            raw_order = entry.get(mapping.source_order)
+            source_order: int | None = None
+            if raw_order is not None and str(raw_order).strip() != "":
+                try:
+                    source_order = int(raw_order)
+                except (TypeError, ValueError) as exc:
+                    raise HttpCollectorError(f"响应列表第 {idx} 项顺序号非法：{raw_order}") from exc
+
+            raw_pool = str(entry.get(mapping.pool_type) or pool_type).strip()
+            effective_pool: PoolType = raw_pool if raw_pool in ALL_POOL_TYPES else pool_type
+
+            raw_item_id_val = entry.get(mapping.raw_item_id)
+            raw_item_id = None if raw_item_id_val is None else str(raw_item_id_val).strip() or None
+
+            raw_item_type_val = str(entry.get(mapping.item_type) or "unknown").strip().lower()
+            item_type: ItemType = (
+                cast(ItemType, raw_item_type_val)
+                if raw_item_type_val in ("character", "motive", "unknown")
+                else "unknown"
+            )
+
+            mapped_id: str | None = None
+            mapping_ver = "1.0"
+            if self._items_config is not None:
+                matched = self._items_config.resolve_item(item_name=item_name)
+                if matched is not None:
+                    mapped_id = matched.item_id
+                    item_type = matched.item_type
+                mapping_ver = self._items_config.schema_version
+
+            # 精简单条脱敏负载（严禁包含授权参数）
+            clean_entry = redact_sensitive_mapping(
+                entry, extra_keys=self._profile.url_extraction.redact_query_keys
+            )
+
+            parsed_records.append(
+                GachaRecordInput(
+                    remote_id=remote_id,
+                    pool_type=effective_pool,
+                    item_id=mapped_id,
+                    raw_item_id=raw_item_id,
+                    item_name=item_name,
+                    item_type=item_type,
+                    rarity=rarity,
+                    pulled_at=pulled_utc,
+                    source_order=source_order,
+                    seq_in_batch=idx,
+                    source_batch_id=batch_id,
+                    source_row_index=idx,
+                    mapping_version=mapping_ver,
+                    source=self._source,
+                    raw_payload=clean_entry if isinstance(clean_entry, dict) else None,
+                )
+            )
+        return parsed_records
+
+    def _is_known_record(self, rec: GachaRecordInput) -> bool:
+        if rec.remote_id is not None and rec.remote_id in self._existing_remotes:
+            return True
+        if self._existing_hashes and self._uid:
+            rec_hash = compute_record_hash(
+                uid=self._uid,
+                region=self._region,
+                pool_type=rec.pool_type,
+                pulled_at=rec.pulled_at,
+                seq_in_batch=rec.seq_in_batch,
+                item_name=rec.item_name,
+                rarity=rec.rarity,
+                hash_version=HASH_VERSION_V1,
+            )
+            if rec_hash in self._existing_hashes:
+                return True
+        return False
+
+    def collect(
+        self,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> list[GachaRecordInput]:
+        """执行多卡池受限分页采集，全量校验通过后返回四级定序后的记录列表（失败零半截入库）。"""
+        if not self._profile.enabled:
+            raise CollectorDisabledError(
+                "HTTP 自动采集通道默认处于关闭状态（api_profile.enabled=false），"
+                "待 2026-12-14 公测实机核验后再通过配置激活。"
+            )
+
+        try:
+            base_url = validate_authorized_url(self._auth_url, self._profile)
+        except UrlSecurityError as exc:
+            raise HttpSecurityError(self._redact(str(exc))) from exc
+
+        pagination = self._profile.pagination
+        timeout = httpx.Timeout(
+            connect=pagination.connect_timeout_s,
+            read=pagination.read_timeout_s,
+            write=pagination.read_timeout_s,
+            pool=pagination.connect_timeout_s,
+        )
+        started_at = self._monotonic()
+        batch_id = f"http_{uuid.uuid4().hex[:12]}"
+        all_collected: list[GachaRecordInput] = []
+        total_record_count = 0
+        interval_s = pagination.request_interval_ms / 1000.0
+        request_made = False
+
+        with httpx.Client(
+            follow_redirects=False,
+            timeout=timeout,
+            transport=self._transport,
+        ) as client:
+            for pool_type in self._pool_types:
+                pool_pages: list[list[GachaRecordInput]] = []
+                seen_page_cursors: set[str] = set()
+                seen_remote_ids_in_pool: set[str] = set()
+                seen_page_signatures: set[tuple[tuple[str, str, int], ...]] = set()
+                end_id = "0"
+
+                for page_num in range(1, pagination.max_pages + 2):
+                    if page_num > pagination.max_pages:
+                        raise PaginationLimitError(
+                            f"卡池 '{pool_type}' 分页次数超过上限"
+                            f"（>{pagination.max_pages} 页），已中止。"
+                        )
+                    self._check_total_timeout(started_at)
+                    if request_made and interval_s > 0:
+                        self._sleep(interval_s)
+
+                    query_updates = {
+                        "pool_type": pool_type,
+                        "size": str(pagination.page_size),
+                    }
+                    if pagination.mode == "end_id":
+                        query_updates["end_id"] = end_id
+                        remove_keys: tuple[str, ...] = ("page",)
+                    else:
+                        query_updates["page"] = str(page_num)
+                        remove_keys = ("end_id",)
+
+                    page_url = _with_query_params(base_url, query_updates, remove_keys=remove_keys)
+                    request_made = True
+                    payload = self._request_json_with_guards(
+                        client, page_url, started_at=started_at
+                    )
+                    page_records = self._parse_page_records(
+                        payload, pool_type=pool_type, batch_id=batch_id
+                    )
+
+                    if not page_records:
+                        break
+
+                    # 防分页死循环：既检测 remote_id 重复页，也检测无 remote_id 时的整页内容签名重复
+                    page_remotes = [r.remote_id for r in page_records if r.remote_id is not None]
+                    page_sig = tuple(
+                        (r.pulled_at, r.item_name, int(r.rarity)) for r in page_records
+                    )
+                    if (
+                        page_remotes and all(rid in seen_remote_ids_in_pool for rid in page_remotes)
+                    ) or (not page_remotes and page_sig in seen_page_signatures):
+                        raise PaginationLimitError(
+                            f"卡池 '{pool_type}' 检测到分页游标死循环（重复历史页），已安全中止。"
+                        )
+                    seen_remote_ids_in_pool.update(page_remotes)
+                    seen_page_signatures.add(page_sig)
+
+                    # 增量早停检测：保留本页未见过的新记录；若命中本地已有记录，则完成本页后停止翻页
+                    hit_existing = False
+                    fresh_in_page: list[GachaRecordInput] = []
+                    for rec in page_records:
+                        if self._is_known_record(rec):
+                            hit_existing = True
+                            continue
+                        fresh_in_page.append(rec)
+
+                    if fresh_in_page:
+                        pool_pages.append(fresh_in_page)
+                        total_record_count += len(fresh_in_page)
+                        if total_record_count > pagination.max_records:
+                            raise PaginationLimitError(
+                                f"单次拉取记录总数超过硬上限"
+                                f"（>{pagination.max_records} 条），已中止。"
+                            )
+
+                    if on_progress is not None:
+                        on_progress(
+                            CollectorProgress.create(
+                                stage="fetching",
+                                message=f"正在拉取 {pool_type} 第 {page_num} 页",
+                                pool_type=pool_type,
+                                fetched_count=total_record_count,
+                                page_index=page_num,
+                            )
+                        )
+
+                    if hit_existing:
+                        break
+                    if len(page_records) < pagination.page_size:
+                        break
+
+                    if pagination.mode == "end_id":
+                        next_end_id = page_records[-1].remote_id
+                        if not next_end_id or next_end_id in seen_page_cursors:
+                            raise PaginationLimitError(
+                                f"卡池 '{pool_type}' 分页 end_id 停滞或缺失，已防止死循环并中止。"
+                            )
+                        seen_page_cursors.add(next_end_id)
+                        end_id = next_end_id
+
+                if pool_pages:
+                    merged = merge_paginated_records(
+                        pool_pages,
+                        response_order=self._response_order,
+                        source_batch_id=batch_id,
+                    )
+                    all_collected.extend(merged)
+
+        return all_collected

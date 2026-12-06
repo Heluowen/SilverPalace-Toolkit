@@ -1,0 +1,380 @@
+"""维多利亚雾都银金可复用业务卡片控件（预览横幅、KPI卡、保底条、出金序列与头像墙）。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+
+from PIL import Image
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPaintEvent, QPixmap
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from silver_palace.config_loader import ConfigBundle
+from silver_palace.gacha.stats import GoldPullEvent, PoolStats
+from silver_palace.paths import AppPaths
+from silver_palace.sharing.item_icons import IconRegistry
+from silver_palace.ui.theme import DARK_PALETTE, VictoriaPalette
+
+
+def pil_to_qpixmap(img: Image.Image) -> QPixmap:
+    """将 Pillow Image 无落盘转换为 Qt QPixmap（RGBA 字节深拷贝保障生命周期安全）。"""
+    rgba = img.convert("RGBA")
+    raw = rgba.tobytes("raw", "RGBA")
+    qimg = QImage(raw, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
+    return QPixmap.fromImage(qimg.copy())
+
+
+class PreviewNoticeBanner(QFrame):
+    """P0-05：当加载含 data_status='preview' 的配置时在页面顶部显式警示「预览/待验证」。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("PreviewBanner")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 8, 14, 8)
+        self._label = QLabel(
+            "【预览 / 待验证】当前使用公测前瞻卡池规则与词典数据，待 2026-12-14 公测实机核验校准。"
+        )
+        self._label.setWordWrap(True)
+        layout.addWidget(self._label)
+
+    def set_preview_visible(self, has_preview: bool, palette: VictoriaPalette) -> None:
+        self.setVisible(has_preview)
+        self._label.setStyleSheet(f"color: {palette.gold}; font-size: 12px; font-weight: 600;")
+
+
+class KpiCard(QFrame):
+    """维多利亚银金单指标 KPI 卡片。"""
+
+    def __init__(
+        self,
+        title: str,
+        value: str = "--",
+        subtitle: str = "",
+        *,
+        accent: str = "gold",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("VictoriaCard")
+        self._accent = accent
+        self.setMinimumHeight(96)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(4)
+
+        self._title_lbl = QLabel(title)
+        self._title_lbl.setObjectName("MutedText")
+        self._value_lbl = QLabel(value)
+        self._sub_lbl = QLabel(subtitle)
+        self._sub_lbl.setObjectName("MutedText")
+
+        layout.addWidget(self._title_lbl)
+        layout.addWidget(self._value_lbl)
+        layout.addWidget(self._sub_lbl)
+        self.apply_palette(DARK_PALETTE)
+
+    def set_content(self, value: str, subtitle: str = "") -> None:
+        self._value_lbl.setText(value)
+        self._sub_lbl.setText(subtitle)
+
+    def apply_palette(self, palette: VictoriaPalette) -> None:
+        accent_map = {
+            "gold": palette.gold,
+            "silver": palette.silver,
+            "emerald": palette.emerald,
+            "crimson": palette.crimson,
+            "purple": palette.purple,
+        }
+        color = accent_map.get(self._accent, palette.gold)
+        self._value_lbl.setStyleSheet(f"color: {color}; font-size: 22px; font-weight: 700;")
+
+
+class _SmoothProgressBar(QWidget):
+    """原生 QPainter 抗锯齿圆角进度条（用于保底进度与出金消耗可视化）。"""
+
+    def __init__(
+        self,
+        *,
+        palette: VictoriaPalette = DARK_PALETTE,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._ratio = 0.0
+        self._fill_color = palette.gold
+        self.setFixedHeight(10)
+
+    def set_progress(self, ratio: float, fill_hex: str, palette: VictoriaPalette) -> None:
+        self._ratio = max(0.0, min(1.0, ratio))
+        self._fill_color = fill_hex
+        self._palette = palette
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        _ = event
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        r = h / 2.0
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self._palette.track))
+        painter.drawRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
+
+        if self._ratio > 0.0:
+            fw = max(h, w * self._ratio)
+            painter.setBrush(QColor(self._fill_color))
+            painter.drawRoundedRect(QRectF(0.0, 0.0, min(w, fw), h), r, r)
+        painter.end()
+
+
+class PoolProgressCard(QFrame):
+    """单卡池保底进度、均抽与状态徽标卡片。"""
+
+    def __init__(self, pool_title: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("VictoriaCard")
+        self.setMinimumHeight(104)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        self._name_lbl = QLabel(pool_title)
+        self._badge_lbl = QLabel("")
+        self._badge_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self._name_lbl)
+        top.addStretch(1)
+        top.addWidget(self._badge_lbl)
+
+        self._meta_lbl = QLabel("总计 0 抽 · 5★ 0 · 暂无五星")
+        self._meta_lbl.setObjectName("MutedText")
+
+        bar_row = QHBoxLayout()
+        self._bar = _SmoothProgressBar()
+        self._pity_lbl = QLabel("0/80")
+        self._pity_lbl.setMinimumWidth(56)
+        self._pity_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bar_row.addWidget(self._bar, 1)
+        bar_row.addWidget(self._pity_lbl)
+
+        layout.addLayout(top)
+        layout.addWidget(self._meta_lbl)
+        layout.addLayout(bar_row)
+
+    def update_stats(self, stats: PoolStats, palette: VictoriaPalette) -> None:
+        self._name_lbl.setText(stats.display_name)
+        self._name_lbl.setStyleSheet(f"color: {palette.gold}; font-size: 14px; font-weight: 700;")
+
+        avg_str = (
+            f"均抽 {stats.avg_pulls_per_5star:.1f}" if stats.avg_pulls_per_5star else "暂无五星"
+        )
+        self._meta_lbl.setText(
+            f"共 {stats.total_pulls} 抽 · 5★ {stats.count_5star} · "
+            f"4★ {stats.count_4star} · {avg_str}"
+        )
+
+        ratio = stats.pity_5star_current / max(1, stats.hard_pity)
+        bar_color = palette.crimson if ratio >= 0.85 else palette.gold
+        self._bar.set_progress(ratio, bar_color, palette)
+        self._pity_lbl.setText(f"{stats.pity_5star_current}/{stats.hard_pity}")
+        self._pity_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 12px; font-weight: 600;")
+
+        if stats.max_pulls is not None:
+            rem = stats.remaining_max_pulls or 0
+            badge = "已抽满" if stats.is_exhausted else f"剩余 {rem}/{stats.max_pulls} 抽 · 不继承"
+            self._badge_lbl.setText(badge)
+            self._badge_lbl.setStyleSheet(f"color: {palette.muted}; font-size: 11px;")
+        elif stats.guaranteed_up_next:
+            self._badge_lbl.setText("已触发大保底")
+            self._badge_lbl.setStyleSheet(
+                f"color: {palette.emerald}; font-size: 11px; font-weight: 600;"
+            )
+        elif stats.history_incomplete:
+            self._badge_lbl.setText("基于已知记录")
+            self._badge_lbl.setStyleSheet(f"color: {palette.crimson}; font-size: 11px;")
+        else:
+            self._badge_lbl.setText("保底跨期继承" if stats.hard_pity_carries_over else "独立计数")
+            self._badge_lbl.setStyleSheet(f"color: {palette.muted}; font-size: 11px;")
+
+
+class PullSequenceBar(QFrame):
+    """彩色出金间隔序列条（展示近期 5★ 名称、UP 状态与消耗抽数条）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("VictoriaCard")
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(16, 12, 16, 12)
+        self._root.setSpacing(8)
+
+        self._title = QLabel("五星出金间隔序列")
+        self._title.setObjectName("SectionTitle")
+        self._root.addWidget(self._title)
+
+        self._rows_box = QVBoxLayout()
+        self._rows_box.setSpacing(6)
+        self._root.addLayout(self._rows_box)
+
+    def _clear_rows(self) -> None:
+        while self._rows_box.count():
+            item = self._rows_box.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def set_events(
+        self,
+        events: Sequence[GoldPullEvent],
+        *,
+        hard_pity: int,
+        palette: VictoriaPalette,
+    ) -> None:
+        self._clear_rows()
+        if not events:
+            empty = QLabel("该卡池暂无五星出金记录")
+            empty.setObjectName("MutedText")
+            self._rows_box.addWidget(empty)
+            return
+
+        for ev in reversed(events[-15:]):
+            row_widget = QWidget()
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(0, 2, 0, 2)
+            row_layout.setSpacing(10)
+
+            up_tag = ""
+            if ev.is_rate_up is True:
+                up_tag = " [UP]"
+            elif ev.is_rate_up is False:
+                up_tag = " [常驻]"
+
+            name_lbl = QLabel(f"{ev.item_name}{up_tag}")
+            name_lbl.setMinimumWidth(140)
+            name_lbl.setMaximumWidth(200)
+            name_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 12px;")
+
+            ratio = min(1.0, max(0.04, ev.pulls_used / max(1, hard_pity)))
+            if ev.pulls_used <= int(0.35 * hard_pity):
+                color_hex = palette.emerald
+            elif ev.pulls_used >= int(0.85 * hard_pity):
+                color_hex = palette.crimson
+            else:
+                color_hex = palette.gold
+
+            bar = _SmoothProgressBar(palette=palette)
+            bar.set_progress(ratio, color_hex, palette)
+
+            pulls_lbl = QLabel(f"{ev.pulls_used} 抽")
+            pulls_lbl.setMinimumWidth(52)
+            pulls_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            pulls_lbl.setStyleSheet(f"color: {color_hex}; font-size: 12px; font-weight: 700;")
+
+            row_layout.addWidget(name_lbl)
+            row_layout.addWidget(bar, 1)
+            row_layout.addWidget(pulls_lbl)
+            self._rows_box.addWidget(row_widget)
+
+
+class RosterWallWidget(QFrame):
+    """五星头像持有墙（结合 IconRegistry 安全加载，缺失自动降级维多利亚占位图）。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("VictoriaCard")
+        self._root = QVBoxLayout(self)
+        self._root.setContentsMargins(16, 12, 16, 12)
+        self._root.setSpacing(8)
+
+        self._title = QLabel("五星持有墙")
+        self._title.setObjectName("SectionTitle")
+        self._root.addWidget(self._title)
+
+        self._grid_host = QWidget()
+        self._grid = QGridLayout(self._grid_host)
+        self._grid.setContentsMargins(0, 4, 0, 4)
+        self._grid.setSpacing(12)
+        self._root.addWidget(self._grid_host)
+
+    def _clear_grid(self) -> None:
+        while self._grid.count():
+            item = self._grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def set_events(
+        self,
+        events: Sequence[GoldPullEvent],
+        *,
+        bundle: ConfigBundle,
+        paths: AppPaths,
+        palette: VictoriaPalette,
+    ) -> None:
+        self._clear_grid()
+        if not events:
+            empty = QLabel("当前卡池暂无五星持有记录")
+            empty.setObjectName("MutedText")
+            self._grid.addWidget(empty, 0, 0)
+            return
+
+        counter: Counter[str] = Counter()
+        display_names: dict[str, str] = {}
+        icon_ids: dict[str, str | None] = {}
+        item_by_id = bundle.items.by_id()
+
+        for ev in events:
+            key = ev.item_id or f"raw:{ev.item_name}"
+            counter[key] += 1
+            if ev.item_id and ev.item_id in item_by_id:
+                item_def = item_by_id[ev.item_id]
+                display_names[key] = item_def.name
+                icon_ids[key] = item_def.icon_id
+            else:
+                display_names[key] = ev.item_name
+                icon_ids[key] = None
+
+        registry = IconRegistry(paths)
+        ranked = sorted(counter.items(), key=lambda kv: (-kv[1], display_names[kv[0]]))
+        cols = 6
+
+        for idx, (key, count) in enumerate(ranked[:24]):
+            tile = QWidget()
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(4, 4, 4, 4)
+            tile_layout.setSpacing(4)
+            tile_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            pil_img, _ = registry.load_icon(
+                icon_ids[key], label=display_names[key], rarity=5, size=64
+            )
+            pic_lbl = QLabel()
+            pic_lbl.setPixmap(pil_to_qpixmap(pil_img))
+            pic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            short_name = display_names[key]
+            if len(short_name) > 8:
+                short_name = short_name[:7] + "…"
+            caption = f"{short_name} ×{count}" if count > 1 else short_name
+            txt_lbl = QLabel(caption)
+            txt_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            txt_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 11px;")
+
+            tile_layout.addWidget(pic_lbl)
+            tile_layout.addWidget(txt_lbl)
+            self._grid.addWidget(tile, idx // cols, idx % cols)

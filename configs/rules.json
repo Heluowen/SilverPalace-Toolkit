@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0",
+  "data_status": "preview",
+  "source": "2026-12-05 公测前瞻特别节目",
+  "verified_at": null,
+  "content_hash": "sha256:52708af685a167b43d372588c1459021be670d97297d1ff193879c4d50d63415",
+  "currency": {
+    "name": "反应釜晶体",
+    "per_pull": 160,
+    "tickets": {
+      "limited_drama": "星辉戏票",
+      "limited_monologue": "银羽书签",
+      "standard": "雾都通票"
+    }
+  },
+  "pools": {
+    "limited_drama": {
+      "display_name": "限时剧目",
+      "category": "character",
+      "hard_pity": 100,
+      "soft_pity_start": null,
+      "soft_pity_step": 0.0,
+      "max_pulls": null,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "rate_up_5star",
+      "pity_4star": 10,
+      "base_rate_5star": 0.015,
+      "base_rate_4star": 0.085,
+      "base_rate_3star": 0.9,
+      "rate_up_share_5star": 1.0,
+      "rate_up_share_4star": 0.5
+    },
+    "limited_monologue": {
+      "display_name": "限时独白",
+      "category": "motive",
+      "hard_pity": 80,
+      "soft_pity_start": null,
+      "soft_pity_step": 0.0,
+      "max_pulls": null,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "rate_up_5star",
+      "pity_4star": 10,
+      "base_rate_5star": 0.015,
+      "base_rate_4star": 0.085,
+      "base_rate_3star": 0.9,
+      "rate_up_share_5star": 1.0,
+      "rate_up_share_4star": 0.5
+    },
+    "standard_drama": {
+      "display_name": "基础剧目",
+      "category": "character",
+      "hard_pity": 80,
+      "soft_pity_start": null,
+      "soft_pity_step": 0.0,
+      "max_pulls": null,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "any_5star",
+      "pity_4star": 10,
+      "base_rate_5star": 0.015,
+      "base_rate_4star": 0.085,
+      "base_rate_3star": 0.9,
+      "rate_up_share_5star": null,
+      "rate_up_share_4star": null
+    },
+    "standard_monologue": {
+      "display_name": "固定独白",
+      "category": "motive",
+      "hard_pity": 80,
+      "soft_pity_start": null,
+      "soft_pity_step": 0.0,
+      "max_pulls": null,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "any_5star",
+      "pity_4star": 10,
+      "base_rate_5star": 0.015,
+      "base_rate_4star": 0.085,
+      "base_rate_3star": 0.9,
+      "rate_up_share_5star": null,
+      "rate_up_share_4star": null
+    },
+    "debut_drama": {
+      "display_name": "首演剧目",
+      "category": "character",
+      "hard_pity": 50,
+      "soft_pity_start": null,
+      "soft_pity_step": 0.0,
+      "max_pulls": 50,
+      "hard_pity_carries_over": false,
+      "hard_pity_resets_on": "any_5star",
+      "pity_4star": 10,
+      "base_rate_5star": 0.015,
+      "base_rate_4star": 0.085,
+      "base_rate_3star": 0.9,
+      "rate_up_share_5star": null,
+      "rate_up_share_4star": null
+    }
+  }
+}

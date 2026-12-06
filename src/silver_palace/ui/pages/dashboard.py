@@ -1,0 +1,214 @@
+"""总览手账页（DashboardInterface）：破幕 KPI、五池保底进度、快速账号切换与演示数据入口。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+from qfluentwidgets import ComboBox, InfoBar, PrimaryPushButton, PushButton
+
+from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
+from silver_palace.ui.state import AppState
+from silver_palace.ui.theme import build_page_qss
+from silver_palace.ui.widgets.cards import KpiCard, PoolProgressCard, PreviewNoticeBanner
+
+
+class DashboardInterface(QScrollArea):
+    """v1.0 总览手账页面。"""
+
+    def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dashboard_interface")
+        self._state = state
+        self._syncing_combo = False
+
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._container = QWidget()
+        self._container.setObjectName("ScrollContainer")
+        self.setWidget(self._container)
+
+        root = QVBoxLayout(self._container)
+        root.setContentsMargins(24, 20, 24, 24)
+        root.setSpacing(16)
+
+        # 顶部预览提示横幅（P0-05）
+        self._preview_banner = PreviewNoticeBanner()
+        root.addWidget(self._preview_banner)
+
+        # 标题与快速操作栏
+        header_card = QFrame()
+        header_card.setObjectName("VictoriaCard")
+        header_layout = QHBoxLayout(header_card)
+        header_layout.setContentsMargins(18, 14, 18, 14)
+        header_layout.setSpacing(12)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self._heading = QLabel("白银之城 · 侦探手账总览")
+        self._heading.setObjectName("GoldHeading")
+        self._subtitle = QLabel("纯本地离线运行 · 五大破幕卡池保底与血统概览")
+        self._subtitle.setObjectName("MutedText")
+        title_col.addWidget(self._heading)
+        title_col.addWidget(self._subtitle)
+
+        self.account_combo = ComboBox()
+        self.account_combo.setMinimumWidth(200)
+        self.account_combo.currentIndexChanged.connect(self._on_account_combo_changed)
+
+        self.demo_btn = PrimaryPushButton("一键导入演示数据")
+        self.demo_btn.clicked.connect(self._on_import_demo)
+
+        self.goto_sync_btn = PushButton("前往记录同步")
+        self.goto_sync_btn.clicked.connect(lambda: self._state.navigate_requested.emit("collector"))
+
+        header_layout.addLayout(title_col, 1)
+        header_layout.addWidget(self.account_combo)
+        header_layout.addWidget(self.demo_btn)
+        header_layout.addWidget(self.goto_sync_btn)
+        root.addWidget(header_card)
+
+        # 4 枚核心破幕 KPI 卡（2x2 网格兼顾 100%~200% DPI 缩放防截断）
+        kpi_grid = QGridLayout()
+        kpi_grid.setSpacing(12)
+        self._kpi_pulls = KpiCard("累计破幕总抽数", "0", "全五池合并统计", accent="silver")
+        self._kpi_five = KpiCard("五星总出货数", "0", "综合出金率 --", accent="gold")
+        self._kpi_currency = KpiCard(
+            "折合反应釜晶体", "0", "单抽 160 晶体（预览）", accent="purple"
+        )
+        self._kpi_luck = KpiCard("血统评级", "--", "点击欧非档案查看详情", accent="emerald")
+
+        kpi_grid.addWidget(self._kpi_pulls, 0, 0)
+        kpi_grid.addWidget(self._kpi_five, 0, 1)
+        kpi_grid.addWidget(self._kpi_currency, 1, 0)
+        kpi_grid.addWidget(self._kpi_luck, 1, 1)
+        root.addLayout(kpi_grid)
+
+        # 五大卡池核心保底进度卡片网格
+        pools_heading = QLabel("五大破幕卡池保底进度")
+        pools_heading.setObjectName("SectionTitle")
+        root.addWidget(pools_heading)
+
+        pools_grid = QGridLayout()
+        pools_grid.setSpacing(12)
+        self._pool_cards: dict[PoolType, PoolProgressCard] = {}
+        for idx, pool_type in enumerate(ALL_POOL_TYPES):
+            rule = self._state.bundle.rules.pools[pool_type]
+            card = PoolProgressCard(rule.display_name)
+            self._pool_cards[pool_type] = card
+            pools_grid.addWidget(card, idx // 2, idx % 2)
+        root.addLayout(pools_grid)
+        root.addStretch(1)
+
+        # 绑定信号（账号列表变化同步下拉项；数据/欧非刷新更新 KPI 与五池卡片）
+        self._state.accounts_changed.connect(self._refresh_accounts)
+        self._state.current_account_changed.connect(self._sync_account_combo_selection)
+        self._state.data_refreshed.connect(self._refresh_view)
+        self._state.luck_updated.connect(self._refresh_luck_kpi)
+        self._state.config_reloaded.connect(self._refresh_view)
+        self._state.theme_changed.connect(self._apply_theme)
+
+        self._apply_theme()
+        self._refresh_accounts()
+        self._refresh_view()
+
+    def _apply_theme(self, *_: object) -> None:
+        pal = self._state.palette
+        self.setStyleSheet(build_page_qss(pal))
+        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        for card in (self._kpi_pulls, self._kpi_five, self._kpi_currency, self._kpi_luck):
+            card.apply_palette(pal)
+        self._refresh_view()
+
+    def _refresh_accounts(self) -> None:
+        self._syncing_combo = True
+        try:
+            self.account_combo.clear()
+            accounts = self._state.list_accounts()
+            current_id = self._state.current_account.id if self._state.current_account else None
+            selected_idx = -1
+            for idx, acct in enumerate(accounts):
+                label = f"{acct.nickname} ({acct.region.upper()} · {acct.uid})"
+                self.account_combo.addItem(label, userData=acct.id)
+                if acct.id == current_id:
+                    selected_idx = idx
+            if not accounts:
+                self.account_combo.addItem("暂无账号（可导入演示数据）", userData=None)
+                self.account_combo.setCurrentIndex(0)
+            elif selected_idx >= 0:
+                self.account_combo.setCurrentIndex(selected_idx)
+        finally:
+            self._syncing_combo = False
+
+    def _sync_account_combo_selection(self, *_: object) -> None:
+        current_id = self._state.current_account.id if self._state.current_account else None
+        self._syncing_combo = True
+        try:
+            for idx in range(self.account_combo.count()):
+                if self.account_combo.itemData(idx) == current_id:
+                    self.account_combo.setCurrentIndex(idx)
+                    break
+        finally:
+            self._syncing_combo = False
+
+    def _refresh_luck_kpi(self, *_: object) -> None:
+        luck = self._state.current_luck
+        if luck is not None:
+            self._kpi_luck.set_content(f"{luck.grade} · {luck.composite_score:.1f}", luck.title)
+
+    def _on_account_combo_changed(self, index: int) -> None:
+        if self._syncing_combo or index < 0:
+            return
+        acct_id = self.account_combo.itemData(index)
+        if isinstance(acct_id, int):
+            self._state.select_account(acct_id)
+
+    def _on_import_demo(self) -> None:
+        res = self._state.import_demo_records()
+        InfoBar.success(
+            title="演示数据已就绪",
+            content=f"新增 {res.inserted_count} 条记录（跳过重复 {res.skipped_count} 条）。",
+            parent=self,
+            duration=2500,
+        )
+
+    def _refresh_view(self, *_: object) -> None:
+        pal = self._state.palette
+        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        summary = self._state.current_summary
+
+        self._kpi_pulls.set_content(
+            f"{summary.total_pulls:,}",
+            f"4★ {summary.total_4star} · 3★ {summary.total_3star}",
+        )
+        rate_str = (
+            f"综合出金率 {(summary.total_5star / summary.total_pulls) * 100:.2f}%"
+            if summary.total_pulls > 0
+            else "尚无破幕记录"
+        )
+        self._kpi_five.set_content(f"{summary.total_5star}", rate_str)
+        self._kpi_currency.set_content(
+            f"{summary.estimated_currency_spent:,}",
+            f"{summary.currency_name}（{summary.currency_per_pull}/抽）",
+        )
+
+        luck = self._state.current_luck
+        if luck is not None:
+            self._kpi_luck.set_content(f"{luck.grade} · {luck.composite_score:.1f}", luck.title)
+        elif summary.total_pulls > 0:
+            rep = self._state.ensure_luck_report(simulations=2_000)
+            if rep is not None:
+                self._kpi_luck.set_content(f"{rep.grade} · {rep.composite_score:.1f}", rep.title)
+        else:
+            self._kpi_luck.set_content("--", "导入记录后自动评定")
+
+        for pool_type, card in self._pool_cards.items():
+            card.update_stats(summary.pools[pool_type], pal)
