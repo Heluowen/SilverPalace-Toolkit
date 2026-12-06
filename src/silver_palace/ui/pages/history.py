@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from PySide6.QtCore import Qt
+from PIL import Image, ImageDraw
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCompleter,
@@ -41,9 +43,10 @@ from silver_palace.models.schema import (
     RecordSourceType,
     format_in_server_timezone,
 )
+from silver_palace.sharing.item_icons import IconRegistry
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import PreviewNoticeBanner
+from silver_palace.ui.widgets.cards import PreviewNoticeBanner, pil_to_qpixmap
 
 
 class _BatchEditDialog(QDialog):
@@ -176,6 +179,8 @@ class HistoryInterface(QScrollArea):
         self._state = state
         self._visible_records: list[GachaRecord] = []
         self._populating_table = False
+        self._icon_registry = IconRegistry(state.paths)
+        self._icon_cache: dict[tuple[str | None, int], QIcon] = {}
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -315,6 +320,8 @@ class HistoryInterface(QScrollArea):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setIconSize(QSize(34, 34))
+        self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.setMinimumHeight(420)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -327,17 +334,60 @@ class HistoryInterface(QScrollArea):
         root.addWidget(self.table, 1)
 
         self._state.data_refreshed.connect(self.refresh_table)
-        self._state.config_reloaded.connect(self.refresh_table)
+        self._state.config_reloaded.connect(self._on_config_reloaded)
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
+
+    def _on_config_reloaded(self, *_: object) -> None:
+        self._icon_cache.clear()
         self.refresh_table()
+
+    def _get_record_icon(self, rec: GachaRecord) -> QIcon:
+        """解析并缓存记录对应的角色/武器圆角缩略图标（含星级描边与缺失优雅占位降级）。"""
+        resolved = self._state.bundle.items.resolve_item(
+            item_id=rec.item_id, item_name=rec.item_name
+        )
+        icon_id = resolved.icon_id if resolved is not None else None
+        cache_key = (icon_id, int(rec.rarity))
+        cached = self._icon_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        # 2x 超采样圆角裁剪 + 星级主题色描边，保证高分屏下清晰锐利
+        size = 68
+        raw_img, _ = self._icon_registry.load_icon(
+            icon_id, label=rec.item_name, rarity=int(rec.rarity), size=size
+        )
+        rgba = raw_img.convert("RGBA")
+        radius = 14
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
+        framed = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        framed.paste(rgba, (0, 0), mask)
+
+        border_rgba = (
+            (232, 208, 162, 235)
+            if rec.rarity == 5
+            else ((169, 146, 235, 220) if rec.rarity == 4 else (116, 152, 192, 180))
+        )
+        ImageDraw.Draw(framed).rounded_rectangle(
+            (1, 1, size - 2, size - 2),
+            radius=radius,
+            outline=border_rgba,
+            width=3,
+        )
+
+        qicon = QIcon(pil_to_qpixmap(framed))
+        self._icon_cache[cache_key] = qicon
+        return qicon
 
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self._update_selection_indicators()
+        self.refresh_table()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if self._populating_table:
@@ -440,7 +490,11 @@ class HistoryInterface(QScrollArea):
                 "padding: 5px 14px; font-weight: 600; }"
             )
         else:
-            self.batch_delete_btn.setStyleSheet("")
+            self.batch_delete_btn.setStyleSheet(
+                f"PushButton {{ color: {pal.silver}; background-color: {pal.surface}; "
+                f"border: 1px solid {pal.border}; border-radius: 6px; "
+                "padding: 5px 14px; }"
+            )
 
     def refresh_table(self, *_: object) -> None:
         self._preview_banner.set_preview_visible(
@@ -490,7 +544,9 @@ class HistoryInterface(QScrollArea):
             self.table.setRowCount(len(self._visible_records))
             self.count_lbl.setText(f"共 {len(self._visible_records)} 条")
 
+            pal = self._state.palette
             for row_idx, rec in enumerate(self._visible_records):
+                self.table.setRowHeight(row_idx, 44)
                 chk_item = QTableWidgetItem()
                 chk_item.setFlags(
                     Qt.ItemFlag.ItemIsEnabled
@@ -518,8 +574,21 @@ class HistoryInterface(QScrollArea):
                     "已锁定" if rec.is_manual_override else "-",
                     rec.source,
                 ]
+                rarity_brush: QBrush | None = None
+                if rec.rarity == 5:
+                    rarity_brush = QBrush(QColor(pal.gold))
+                elif rec.rarity == 4:
+                    rarity_brush = QBrush(QColor(pal.purple))
+
                 for offset, txt in enumerate(values, start=1):
-                    self.table.setItem(row_idx, offset, QTableWidgetItem(txt))
+                    cell = QTableWidgetItem(txt)
+                    if offset == self._COL_NAME:
+                        cell.setIcon(self._get_record_icon(rec))
+                        if rarity_brush is not None:
+                            cell.setForeground(rarity_brush)
+                    elif offset == self._COL_RARITY and rarity_brush is not None:
+                        cell.setForeground(rarity_brush)
+                    self.table.setItem(row_idx, offset, cell)
         finally:
             self._populating_table = False
 

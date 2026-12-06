@@ -178,6 +178,10 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
 
     window.navigate_to("history")
     assert window.history_page.table.rowCount() == 11
+    # 验证历史数据库表格每一行「物品名称」均挂载对应角色/物品图标
+    for row_idx in range(window.history_page.table.rowCount()):
+        name_cell = window.history_page.table.item(row_idx, window.history_page._COL_NAME)
+        assert name_cell is not None and not name_cell.icon().isNull()
     window.history_page.recalculate_banners_action()
     assert window.history_page.undo_last_action() is True
     assert window.state.current_summary.total_pulls == 10
