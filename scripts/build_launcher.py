@@ -1,4 +1,4 @@
-"""编译原生 C# 无黑窗安全隔离启动器 launch.exe（使用 Windows 内置 .NET csc.exe）。"""
+"""编译原生 C# 无黑窗安全隔离启动器 SilverPalace-Toolkit.exe（使用 Windows 内置 csc.exe）。"""
 
 from __future__ import annotations
 
@@ -28,10 +28,13 @@ def find_csc_compiler() -> Path:
     raise FileNotFoundError("未在系统目录找到 .NET Framework 4.x csc.exe。")
 
 
+LAUNCHER_FILENAME = "SilverPalace-Toolkit.exe"
+
+
 def build_launcher(output_path: Path | None = None) -> Path:
-    """将 scripts/launcher/Launcher.cs 编译为原生无黑窗 launch.exe。"""
+    """将 scripts/launcher/Launcher.cs 编译为原生无黑窗 SilverPalace-Toolkit.exe。"""
     if sys.platform != "win32":
-        raise RuntimeError("原生 C# launch.exe 仅支持在 Windows 上编译。")
+        raise RuntimeError(f"原生 C# {LAUNCHER_FILENAME} 仅支持在 Windows 上编译。")
 
     paths = AppPaths.create()
     source_cs = paths.project_root / "scripts" / "launcher" / "Launcher.cs"
@@ -41,7 +44,7 @@ def build_launcher(output_path: Path | None = None) -> Path:
     target_exe = (
         output_path.resolve()
         if output_path is not None
-        else (paths.project_root / "dist" / "launch.exe").resolve()
+        else (paths.project_root / "dist" / LAUNCHER_FILENAME).resolve()
     )
     target_exe.parent.mkdir(parents=True, exist_ok=True)
 
@@ -52,19 +55,21 @@ def build_launcher(output_path: Path | None = None) -> Path:
         "/target:winexe",
         "/optimize+",
         "/platform:x64",
+        "/codepage:65001",
+        "/utf8output",
         f"/out:{target_exe}",
         str(source_cs),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode != 0:
-        raise RuntimeError(f"编译 launch.exe 失败：\n{proc.stdout}\n{proc.stderr}")
+        raise RuntimeError(f"编译 {LAUNCHER_FILENAME} 失败：\n{proc.stdout}\n{proc.stderr}")
 
     return target_exe
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="编译原生 C# 安全启动器 launch.exe")
-    parser.add_argument("--output", type=Path, default=None, help="输出 launch.exe 路径")
+    parser = argparse.ArgumentParser(description=f"编译原生 C# 安全启动器 {LAUNCHER_FILENAME}")
+    parser.add_argument("--output", type=Path, default=None, help=f"输出 {LAUNCHER_FILENAME} 路径")
     args = parser.parse_args(argv)
     out = build_launcher(args.output)
     print(f"原生安全启动器编译完成：{out}")

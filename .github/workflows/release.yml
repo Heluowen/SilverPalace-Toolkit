@@ -36,18 +36,18 @@ jobs:
           uv run mypy --strict src tests scripts
           uv run pytest -v
 
-      - name: Build launch.exe, portable ZIP, Setup.exe and SHA256SUMS.txt
+      - name: Build SilverPalace-Toolkit.exe, portable ZIP, Setup.exe and SHA256SUMS.txt
         run: uv run python -m scripts.build_exe
 
-      - name: Smoke test frozen SilverPalace.exe & launch.exe
+      - name: Smoke test frozen SilverPalace.exe & SilverPalace-Toolkit.exe
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
           $portableDir = (Get-ChildItem dist -Directory -Filter "*-win64-portable" | Select-Object -First 1).FullName
-          $pSelf = Start-Process -FilePath "$portableDir\launch.exe" -ArgumentList "--self-test" -Wait -PassThru
+          $pSelf = Start-Process -FilePath "$portableDir\SilverPalace-Toolkit.exe" -ArgumentList "--self-test" -Wait -PassThru
           if ($pSelf.ExitCode -ne 0) { exit 1 }
-          $pUnc = Start-Process -FilePath "$portableDir\launch.exe" -ArgumentList "\\evil\share\x" -Wait -PassThru
+          $pUnc = Start-Process -FilePath "$portableDir\SilverPalace-Toolkit.exe" -ArgumentList "\\evil\share\x" -Wait -PassThru
           if ($pUnc.ExitCode -ne 2) { exit 1 }
           $env:SILVER_PALACE_DATA_DIR = "$env:RUNNER_TEMP\sp_frozen_smoke"
           $pApp = Start-Process -FilePath "$portableDir\app\SilverPalace.exe" -ArgumentList "--smoke-test" -Wait -PassThru

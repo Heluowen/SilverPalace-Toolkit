@@ -18,13 +18,13 @@
 
 ### `P0-01` 将原 Phase 1～6 切分为三个产品版本
 - **涉及位置**：`PLAN.md` 第十节（实施路线图）
-- [x] **v1.0（2026-12-14 前 · 公测首发 MVP）**（核心引擎、6 页桌面端、破幕卷宗长图、C# `launch.exe`、冻结态 `--smoke-test`、便携 ZIP、`Setup.exe` 沙箱安装/卸载保库与双产物 `SHA256SUMS.txt` 已全部本地实测通过）
+- [x] **v1.0（2026-12-14 前 · 公测首发 MVP）**（核心引擎、6 页桌面端、破幕卷宗长图、C# `SilverPalace-Toolkit.exe`、冻结态 `--smoke-test`、便携 ZIP、`Setup.exe` 沙箱安装/卸载保库与双产物 `SHA256SUMS.txt` 已全部本地实测通过）
   - 工程底座、配置校验、SQLite、多账号隔离、Schema 迁移与在线热备份恢复。
   - 手动补录、`SPGF v1` JSON / UTF-8-BOM CSV 导入导出、一键演示数据。
   - 缓存提取与 `httpx` 分页采集器**代码骨架就绪且 Mock 测试通过**（Feature Flag 默认关闭，开服确认合规后热配置启用）。
   - 五大卡池统计、保底追踪、破幕明细（含撤销）、蒙特卡洛欧非分析。
   - 仅交付 **1 张** 破幕卷宗分享长图（默认隐藏 UID）。
-  - 基础桌面 UI、CI、原生 C# 启动器 `launch.exe` 与 Windows 安装包/便携 ZIP。
+  - 基础桌面 UI、CI、原生 C# 启动器 `SilverPalace-Toolkit.exe` 与 Windows 安装包/便携 ZIP。
 - [ ] **v1.1（公测后 1～2 周 · 图鉴与养成）**
   - 角色/动机卡图鉴、抽卡持有联动、活动赠送手动补录。
   - 多目标培养规划、材料库存、3:1 合成折算与混合副本体力估算。
@@ -223,7 +223,7 @@
 ### `P2-UI-04` Windows 打包、安全隔离与卸载规范
 - **涉及位置**：`scripts/build_exe.py`、`scripts/installer.iss`、`scripts/launcher/Launcher.cs`、`README.md`
 - [x] PyInstaller 显式关闭 UPX（`upx=False`），降低杀软误报；产物附带 `SHA256SUMS.txt`。（`scripts/build_exe.py`, `test_packaging_scripts_enforce_noupx_and_uninstall_preserve`）
-- [x] 验证原生 C# `launch.exe`（`-P -s` 隔离启动与 UNC 拦截）及 Win32 DACL 用户数据目录权限。（`test_native_csharp_launcher_compiles_and_blocks_unc`, `test_win32_dacl_protection_on_user_data_dir`）
+- [x] 验证原生 C# `SilverPalace-Toolkit.exe`（`-P -s` 隔离启动与 UNC 拦截）及 Win32 DACL 用户数据目录权限。（`test_native_csharp_launcher_compiles_and_blocks_unc`, `test_win32_dacl_protection_on_user_data_dir`）
 - [x] Inno Setup 安装目录与用户数据目录分离；**卸载默认保留用户数据库**（除非用户主动勾选清除）。（`scripts/installer.iss`, `test_packaging_scripts_enforce_noupx_and_uninstall_preserve`；已实测 Inno Setup 6.7.3 编译 `Setup.exe`、沙箱静默安装、冻结启动与静默卸载保库全绿）
 - **验收标准**：安装版与便携版均可正常启动、升级、保留数据并卸载；哈希可复算一致。
 
@@ -262,7 +262,7 @@
 - [x] ZIP 允许列表、路径穿越、ZIP 炸弹、大图炸弹、原子替换均通过。（`test_config_and_security.py`）
 - [x] HTTP 非 HTTPS、恶意重定向、超大响应与分页上限测试通过（Mock）。（`test_http_collector_security_hard_boundaries_redirects_oversize_loops_and_auth`）
 - [x] 日志、导出与分享图不泄露凭据；CSV 中和 `= + - @ \t \r`；分享图默认隐藏 UID 且清除元数据。（`test_http_and_file_io.py`, `test_gacha_dossier_hides_uid_by_default_and_strips_png_metadata`）
-- [x] Win32 DACL 目录权限保护与 C# `launch.exe`（`-P -s`）验证通过。（`test_win32_dacl_protection_on_user_data_dir`, `test_native_csharp_launcher_compiles_and_blocks_unc`）
+- [x] Win32 DACL 目录权限保护与 C# `SilverPalace-Toolkit.exe`（`-P -s`）验证通过。（`test_win32_dacl_protection_on_user_data_dir`, `test_native_csharp_launcher_compiles_and_blocks_unc`）
 - [x] 完成 100% / 125% / 150% / 200% DPI 实测。（`test_multi_dpi_scale_factors_offscreen_geometry_integrity`）
 - [x] `ruff`、`mypy --strict`、`pytest` 与 `pytest-qt` 无头冒烟测试全绿。
 - [x] Windows 安装包、便携 ZIP 与 `SHA256SUMS.txt` 生成成功，卸载默认保留用户数据库。（`SilverPalace-Toolkit-v0.1.0-win64-Setup.exe` 与 `SilverPalace-Toolkit-v0.1.0-win64-portable.zip` 及 `SHA256SUMS.txt` 均已本地生成复算一致，并实测沙箱安装、冻结运行与静默卸载保库通过）

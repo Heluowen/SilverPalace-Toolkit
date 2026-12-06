@@ -1,9 +1,17 @@
-// SilverPalace-Toolkit 原生 C# 无黑窗安全隔离启动器（-P -s 隔离 + UNC 路径拦截）
+// SilverPalace-Toolkit.exe 原生 C# 无黑窗安全隔离启动器（-P -s 隔离 + UNC 路径拦截）
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Text;
+
+[assembly: AssemblyTitle("SilverPalace-Toolkit")]
+[assembly: AssemblyDescription("白银之城侦探手账安全隔离启动器 (SilverPalace-Toolkit Launcher)")]
+[assembly: AssemblyProduct("SilverPalace-Toolkit")]
+[assembly: AssemblyCopyright("Copyright (c) 2026 SilverPalace-Toolkit Contributors")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
 
 namespace SilverPalaceLauncher
 {

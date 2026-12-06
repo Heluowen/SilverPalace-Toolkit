@@ -30,7 +30,7 @@
 3. **凭据零落盘**：若未来公测实机核验合规并由用户主动启用授权 URL 拉取，凭据（`authkey` / `token` / `ticket`）仅驻留内存，绝不写入配置、数据库、日志或导出文件，且全程强制 HTTPS + 官方域名白名单 + 重定向逐跳重检。
 4. **本地数据与导出防护**：
    - 用户数据目录受 Windows 原生 `win32security` DACL 权限隔离保护（仅当前用户与 `SYSTEM` 可访问）；
-   - 原生 C# 无黑窗启动器 `launch.exe` 启用 `-P -s` 隔离并拦截 UNC 路径；
+   - 原生 C# 无黑窗启动器 `SilverPalace-Toolkit.exe` 启用 `-P -s` 隔离并拦截 UNC 路径；
    - CSV 导出全量中和 `=`、`+`、`-`、`@`、`\t`、`\r` 公式注入前缀；
    - 分享战报图默认隐藏 UID（画面、文件名与 PNG 字节均零泄露）并剥离全部 EXIF / 文本元数据；
    - 安装目录与用户数据目录严格分离，**卸载默认保留用户数据库与热备份**。
@@ -56,7 +56,7 @@
 ### 1. 发行版（Windows x64）
 - 前往 [GitHub Releases](https://github.com/Heluowen/SilverPalace-Toolkit/releases) 下载对应版本产物：
 - **安装版**：运行 `SilverPalace-Toolkit-v<version>-win64-Setup.exe`，安装目录位于 `Program Files\SilverPalace-Toolkit`，用户数据独立存于 `%LOCALAPPDATA%\SilverPalace-Toolkit`。
-- **绿色便携版**：解压 `SilverPalace-Toolkit-v<version>-win64-portable.zip` 后双击 `launch.exe` 即可无黑窗启动。
+- **绿色便携版**：解压 `SilverPalace-Toolkit-v<version>-win64-portable.zip` 后双击 `SilverPalace-Toolkit.exe` 即可无黑窗启动。
 - **完整性校验**：下载后请对照 `SHA256SUMS.txt` 复算安装包/压缩包 SHA256 哈希。
 
 ### 2. 源码开发运行（Python 3.11 + `uv`）
@@ -79,7 +79,7 @@ uv run pytest -v --cov=silver_palace
 ### 3. 本地打包构建（Windows）
 
 ```powershell
-# 编译原生 C# launch.exe + PyInstaller (upx=False) + 便携 ZIP + Setup.exe + SHA256SUMS.txt
+# 编译原生 C# SilverPalace-Toolkit.exe + PyInstaller (upx=False) + 便携 ZIP + Setup.exe + SHA256SUMS.txt
 uv run python -m scripts.build_exe
 ```
 

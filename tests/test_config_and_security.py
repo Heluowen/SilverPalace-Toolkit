@@ -283,7 +283,7 @@ def test_community_pack_valid_import_via_builder_and_icon_override(tmp_path: Pat
         ("api_profile.json", b"{}", "高敏采集配置"),
         ("memory_profile.json", b"{}", "高敏采集配置"),
         ("evil.py", b"import os", "可执行/脚本/数据库"),
-        ("launch.exe", b"MZ", "可执行/脚本/数据库"),
+        ("SilverPalace-Toolkit.exe", b"MZ", "可执行/脚本/数据库"),
         ("silver_palace.db", b"SQLite", "可执行/脚本/数据库"),
         ("../rules.json", b"{}", "路径穿越"),
         ("configs/../../rules.json", b"{}", "路径穿越"),
@@ -617,12 +617,15 @@ def test_repo_contains_no_memory_reading_or_matplotlib_dependency() -> None:
         assert "import matplotlib" not in content
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="原生 C# launch.exe 仅适用于 Windows")
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="原生 C# SilverPalace-Toolkit.exe 仅适用于 Windows"
+)
 def test_native_csharp_launcher_compiles_and_blocks_unc(tmp_path: Path) -> None:
-    """P2-UI-04：实测编译原生 C# launch.exe，验证 --self-test 正常且 UNC 参数返回退出码 2。"""
-    from scripts.build_launcher import build_launcher
+    """P2-UI-04：实测编译原生 C# 启动器，验证 --self-test 正常且 UNC 参数返回退出码 2。"""
+    from scripts.build_launcher import LAUNCHER_FILENAME, build_launcher
 
-    launcher_exe = build_launcher(tmp_path / "launch.exe")
+    launcher_exe = build_launcher(tmp_path / LAUNCHER_FILENAME)
+    assert launcher_exe.name == "SilverPalace-Toolkit.exe"
     assert launcher_exe.is_file() and launcher_exe.stat().st_size > 2048
 
     ok_proc = subprocess.run(  # noqa: S603
@@ -662,12 +665,13 @@ def test_packaging_scripts_enforce_noupx_and_uninstall_preserve() -> None:
     assert "MB_DEFBUTTON2" in iss_script
     assert "IDNO" in iss_script
     assert "= IDYES) then" in iss_script
-    assert r"{app}\launch.exe" in iss_script
+    assert r"{app}\SilverPalace-Toolkit.exe" in iss_script
     # 严禁在 [UninstallDelete] 无条件删除用户数据目录
     assert "[UninstallDelete]" not in iss_script
 
     release_yml = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "python -m scripts.build_exe" in release_yml
+    assert "SilverPalace-Toolkit.exe" in release_yml
     assert "--smoke-test" in release_yml
 
     ci_yml = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

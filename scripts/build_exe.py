@@ -1,4 +1,4 @@
-"""Windows 打包构建：C# launch.exe + PyInstaller (upx=False) + ZIP + Inno Setup + SHA256。"""
+"""Windows 打包构建：C# 启动器 + PyInstaller (upx=False) + ZIP + Inno Setup + SHA256。"""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ if __package__ in (None, ""):
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
 
-from scripts.build_launcher import build_launcher
+from scripts.build_launcher import LAUNCHER_FILENAME, build_launcher
 from silver_palace import APP_NAME, __version__
 from silver_palace.paths import AppPaths
 
@@ -105,8 +105,8 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
         shutil.rmtree(stage_dir)
     dist_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 编译原生 C# 无黑窗安全启动器 launch.exe
-    launcher_exe = build_launcher(dist_dir / "launch.exe")
+    # 1. 编译原生 C# 无黑窗安全启动器 SilverPalace-Toolkit.exe
+    launcher_exe = build_launcher(dist_dir / LAUNCHER_FILENAME)
 
     # 2. 调用 PyInstaller 打包（P2-UI-04：显式 --noupx 关闭 UPX，排除 matplotlib 等无关依赖）
     entry_script = root / "src" / "silver_palace" / "__main__.py"
@@ -145,9 +145,9 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
     if not (pyinstaller_out / "SilverPalace.exe").is_file():
         raise RuntimeError("未生成预期的 SilverPalace.exe。")
 
-    # 3. 组装便携发布目录：顶层 launch.exe + app/ 隔离目录 + LICENSE/README
+    # 3. 组装便携发布目录：顶层 SilverPalace-Toolkit.exe + app/ 隔离目录 + LICENSE/README
     shutil.copytree(pyinstaller_out, stage_dir / "app")
-    shutil.copy2(launcher_exe, stage_dir / "launch.exe")
+    shutil.copy2(launcher_exe, stage_dir / LAUNCHER_FILENAME)
     for doc_name in ("LICENSE", "README.md"):
         doc_src = root / doc_name
         if doc_src.is_file():
@@ -193,7 +193,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--skip-installer",
         action="store_true",
-        help="跳过 Inno Setup 安装包（仅构建 launch.exe、便携 ZIP 与 SHA256SUMS.txt）。",
+        help=(
+            "跳过 Inno Setup 安装包"
+            "（仅构建 SilverPalace-Toolkit.exe、便携 ZIP 与 SHA256SUMS.txt）。"
+        ),
     )
     args = parser.parse_args(argv)
     build_release_artifacts(skip_installer=args.skip_installer)
