@@ -105,8 +105,12 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
         shutil.rmtree(stage_dir)
     dist_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. 编译原生 C# 无黑窗安全启动器 SilverPalace-Toolkit.exe
-    launcher_exe = build_launcher(dist_dir / LAUNCHER_FILENAME)
+    # 1. 编译原生 C# 无黑窗安全启动器至项目最外层根目录（方便本地直接双击启动）
+    launcher_exe = build_launcher(root / LAUNCHER_FILENAME)
+    # 清理旧版位于 dist/ 下的孤立启动器文件，避免脱离 app/ 与 .venv/ 误双击无目标
+    stale_dist_launcher = dist_dir / LAUNCHER_FILENAME
+    if stale_dist_launcher.is_file():
+        stale_dist_launcher.unlink()
 
     # 2. 调用 PyInstaller 打包（P2-UI-04：显式 --noupx 关闭 UPX，排除 matplotlib 等无关依赖）
     entry_script = root / "src" / "silver_palace" / "__main__.py"

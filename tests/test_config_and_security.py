@@ -644,6 +644,14 @@ def test_native_csharp_launcher_compiles_and_blocks_unc(tmp_path: Path) -> None:
     )
     assert unc_proc.returncode == 2
 
+    missing_proc = subprocess.run(  # noqa: S603
+        [str(launcher_exe), "--no-ui"],
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert missing_proc.returncode == 3
+
 
 def test_packaging_scripts_enforce_noupx_and_uninstall_preserve() -> None:
     """P2-UI-04：静态核验 build_exe.py、installer.iss（含 UTF-8 BOM）与 CI/Release 工作流。"""

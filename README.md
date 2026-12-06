@@ -65,8 +65,9 @@
 # 1. 严格按 uv.lock 同步隔离依赖（零 OCR / 零 matplotlib）
 uv sync --frozen --all-groups
 
-# 2. 启动桌面客户端
+# 2. 启动桌面客户端（或先生成根目录 SilverPalace-Toolkit.exe 后直接双击启动）
 uv run python -m silver_palace
+uv run python -m scripts.build_launcher  # 在项目最外层生成 SilverPalace-Toolkit.exe
 
 # 3. 运行质量门禁与全量测试套件
 uv run ruff check .

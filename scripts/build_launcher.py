@@ -44,7 +44,7 @@ def build_launcher(output_path: Path | None = None) -> Path:
     target_exe = (
         output_path.resolve()
         if output_path is not None
-        else (paths.project_root / "dist" / LAUNCHER_FILENAME).resolve()
+        else (paths.project_root / LAUNCHER_FILENAME).resolve()
     )
     target_exe.parent.mkdir(parents=True, exist_ok=True)
 
