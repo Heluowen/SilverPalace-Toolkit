@@ -113,10 +113,11 @@ class GachaAnalyticsInterface(QScrollArea):
         form_grid = QGridLayout()
         form_grid.setSpacing(10)
 
+        per_pull = self._state.bundle.rules.currency.per_pull
         self.currency_spin = SpinBox()
         self.currency_spin.setRange(0, 2_000_000)
-        self.currency_spin.setSingleStep(160)
-        self.currency_spin.setValue(8_000)
+        self.currency_spin.setSingleStep(per_pull)
+        self.currency_spin.setValue(per_pull * 50)
 
         self.tickets_spin = SpinBox()
         self.tickets_spin.setRange(0, 5_000)
@@ -175,6 +176,7 @@ class GachaAnalyticsInterface(QScrollArea):
 
     def _refresh_view(self, *_: object) -> None:
         pal = self._state.palette
+        self.currency_spin.setSingleStep(self._state.bundle.rules.currency.per_pull)
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         stats = self._state.current_summary.pools[self._selected_pool]
 

@@ -174,11 +174,13 @@ def test_offline_pull_planner_worst_case_dp_probability_and_soft_pity() -> None:
     """验证离线反应釜晶体规划器的最坏保底缺口、大保底与精确 DP 概率单调性。"""
     _, bundle = _repo_bundle()
 
-    # 1. 不歪百抽池：已垫 40 抽，已有 9600 晶体（=60 抽） -> 刚好满足最坏 60 抽，概率严格 1.0
+    # 1. 不歪百抽池：已垫 40 抽，已有 60 抽晶体（21,600） -> 刚好满足最坏 60 抽，概率严格 1.0
+    per_pull = bundle.rules.currency.per_pull
+    assert per_pull == 360
     plan_exact = plan_pulls(
         "limited_drama",
         bundle.rules,
-        current_currency=9600,
+        current_currency=60 * per_pull,
         tickets=0,
         current_pity=40,
         target_copies=1,
@@ -193,7 +195,7 @@ def test_offline_pull_planner_worst_case_dp_probability_and_soft_pity() -> None:
     plan_20 = plan_pulls("limited_drama", bundle.rules, tickets=20, current_pity=0)
     plan_50 = plan_pulls("limited_drama", bundle.rules, tickets=50, current_pity=0)
     assert plan_20.pulls_shortfall_worst_case == 80
-    assert plan_20.currency_shortfall_worst_case == 80 * 160
+    assert plan_20.currency_shortfall_worst_case == 80 * per_pull
     assert 0.0 < plan_20.hit_probability < plan_50.hit_probability < 1.0
 
     # 3. 经典 50/50 大小保底池（any_5star 重置 + share=0.5，最坏 200 抽）+ 软保底对比平直概率

@@ -197,11 +197,15 @@ class PoolRule(BaseModel):
     hard_pity_carries_over: bool
     hard_pity_resets_on: Literal["any_5star", "rate_up_5star"]
     pity_4star: int = Field(ge=1, le=100)
+    pity_4star_up: int | None = Field(default=None, ge=1, le=200)
     base_rate_5star: float = Field(gt=0.0, le=1.0)
     base_rate_4star: float = Field(ge=0.0, le=1.0)
     base_rate_3star: float = Field(ge=0.0, le=1.0)
+    comprehensive_rate_5star: float | None = Field(default=None, gt=0.0, le=1.0)
+    comprehensive_rate_4star: float | None = Field(default=None, gt=0.0, le=1.0)
     rate_up_share_5star: float | None = Field(default=None, ge=0.0, le=1.0)
     rate_up_share_4star: float | None = Field(default=None, ge=0.0, le=1.0)
+    pool_scope_note: str | None = Field(default=None, max_length=128)
 
     @model_validator(mode="after")
     def _validate_math_bounds(self) -> PoolRule:

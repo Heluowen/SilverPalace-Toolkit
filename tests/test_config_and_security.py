@@ -83,7 +83,17 @@ def test_default_config_bundle_loads_and_flags_preview(tmp_path: Path) -> None:
     assert bundle.api_profile.enabled is False
     assert bundle.api_profile.require_https is True
     assert len(bundle.rules.pools) == 5
+    assert bundle.rules.currency.per_pull == 360
     assert bundle.rules.pools["limited_drama"].hard_pity == 100
+    assert bundle.rules.pools["limited_drama"].base_rate_5star == pytest.approx(0.008)
+    assert bundle.rules.pools["limited_drama"].base_rate_4star == pytest.approx(0.06)
+    assert bundle.rules.pools["limited_drama"].base_rate_3star == pytest.approx(0.932)
+    assert bundle.rules.pools["limited_drama"].comprehensive_rate_5star == pytest.approx(0.018)
+    assert bundle.rules.pools["limited_drama"].comprehensive_rate_4star == pytest.approx(0.13)
+    assert bundle.rules.pools["limited_drama"].pity_4star_up == 20
+    assert bundle.rules.pools["limited_monologue"].hard_pity == 80
+    assert bundle.rules.pools["standard_drama"].hard_pity == 80
+    assert bundle.rules.pools["standard_monologue"].hard_pity == 80
     assert bundle.rules.pools["debut_drama"].max_pulls == 50
     assert bundle.rules_hash.startswith("sha256:")
     # 内置全部 13 位真实角色 + 40 张动机卡图标已打包，校验零缺图告警
@@ -127,7 +137,7 @@ def test_rules_schema_rejects_invalid_probabilities_and_pity(tmp_path: Path) -> 
         load_config_bundle(paths, override_configs_dir=bad_dir)
 
     # 软保底起始抽数 >= 硬保底
-    limited["base_rate_5star"] = 0.015
+    limited["base_rate_5star"] = 0.008
     limited["soft_pity_start"] = 100
     limited["soft_pity_step"] = 0.05
     pools["limited_drama"] = limited

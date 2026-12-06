@@ -246,13 +246,14 @@ class SettingsInterface(QScrollArea):
         rules_layout.addLayout(rules_header)
 
         self.rules_meta_lbl = QLabel("")
-        self.rules_meta_lbl.setVisible(False)
+        self.rules_meta_lbl.setObjectName("MutedText")
+        self.rules_meta_lbl.setWordWrap(True)
         rules_layout.addWidget(self.rules_meta_lbl)
 
         self.rules_table = TableWidget()
         self.rules_table.setColumnCount(6)
         self.rules_table.setHorizontalHeaderLabels(
-            ["卡池", "保底抽数", "保底机制", "UP 占比", "5★ 概率", "继承规则"]
+            ["卡池", "保底抽数", "保底机制", "UP 占比", "5★ 概率", "卡池说明"]
         )
         self.rules_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.rules_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -395,13 +396,9 @@ class SettingsInterface(QScrollArea):
 
     def _refresh_rules_table(self) -> None:
         rules = self._state.bundle.rules
-        status_label = (
-            "预览/待验证 (preview)" if rules.data_status == "preview" else "已核实 (verified)"
-        )
         self.rules_meta_lbl.setText(
-            f"状态：{status_label} | 来源：{rules.source} | "
-            f"货币：{rules.currency.name} ({rules.currency.per_pull}/抽) | "
-            f"规则哈希：{self._state.bundle.rules_hash[:22]}…"
+            f"单抽消耗：{rules.currency.per_pull} {rules.currency.name}  ·  "
+            "4★ 基础 6%（综合 13%，10 抽保底 / 20 抽必出 UP）  ·  角色池与武器池 4★/5★ 互不串池"
         )
         self.rules_table.setRowCount(len(ALL_POOL_TYPES))
         for row_idx, pt in enumerate(ALL_POOL_TYPES):
@@ -409,8 +406,15 @@ class SettingsInterface(QScrollArea):
             share_txt = (
                 "无 UP" if r.rate_up_share_5star is None else f"{r.rate_up_share_5star * 100:.0f}%"
             )
-            reset_txt = "必出 UP 5★" if r.hard_pity_resets_on == "rate_up_5star" else "任意 5★ 重置"
-            limit_txt = (
+            reset_txt = (
+                "无小保·必出 UP" if r.hard_pity_resets_on == "rate_up_5star" else "任意 5★ 重置"
+            )
+            rate_txt = (
+                f"{r.base_rate_5star * 100:.1f}%（综合 {r.comprehensive_rate_5star * 100:.1f}%）"
+                if r.comprehensive_rate_5star is not None
+                else f"{r.base_rate_5star * 100:.1f}%"
+            )
+            limit_txt = r.pool_scope_note or (
                 f"限 {r.max_pulls} 抽·不继承"
                 if r.max_pulls is not None
                 else ("跨期继承" if r.hard_pity_carries_over else "不继承")
@@ -420,7 +424,7 @@ class SettingsInterface(QScrollArea):
                 f"{r.hard_pity} 抽",
                 reset_txt,
                 share_txt,
-                f"{r.base_rate_5star * 100:.2f}%",
+                rate_txt,
                 limit_txt,
             ]
             for col_idx, txt in enumerate(cells):

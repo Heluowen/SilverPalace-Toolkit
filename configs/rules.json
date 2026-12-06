@@ -1,16 +1,17 @@
 {
   "schema_version": "1.0",
   "data_status": "preview",
-  "source": "2026-12-05 公测前瞻特别节目",
+  "source": "实机测试破幕概率说明截图（360 晶体/抽，基础 0.8%/6%/93.2%，待公测最终核验）",
   "verified_at": null,
-  "content_hash": "sha256:52708af685a167b43d372588c1459021be670d97297d1ff193879c4d50d63415",
+  "content_hash": "sha256:595f0714f5069e6e77ec58656613e731f0e224dc2149ffaeb391873a7d5f3c24",
   "currency": {
     "name": "反应釜晶体",
-    "per_pull": 160,
+    "per_pull": 360,
     "tickets": {
-      "limited_drama": "星辉戏票",
-      "limited_monologue": "银羽书签",
-      "standard": "雾都通票"
+      "limited_drama": "限定角色票",
+      "limited_monologue": "限定武器票",
+      "standard_drama": "常驻角色票",
+      "standard_monologue": "常驻武器票"
     }
   },
   "pools": {
@@ -24,11 +25,15 @@
       "hard_pity_carries_over": true,
       "hard_pity_resets_on": "rate_up_5star",
       "pity_4star": 10,
-      "base_rate_5star": 0.015,
-      "base_rate_4star": 0.085,
-      "base_rate_3star": 0.9,
+      "pity_4star_up": 20,
+      "base_rate_5star": 0.008,
+      "base_rate_4star": 0.06,
+      "base_rate_3star": 0.932,
+      "comprehensive_rate_5star": 0.018,
+      "comprehensive_rate_4star": 0.13,
       "rate_up_share_5star": 1.0,
-      "rate_up_share_4star": 0.5
+      "rate_up_share_4star": 0.5,
+      "pool_scope_note": "仅出角色（不出 4★/5★ 武器）"
     },
     "limited_monologue": {
       "display_name": "限时独白",
@@ -40,11 +45,15 @@
       "hard_pity_carries_over": true,
       "hard_pity_resets_on": "rate_up_5star",
       "pity_4star": 10,
-      "base_rate_5star": 0.015,
-      "base_rate_4star": 0.085,
-      "base_rate_3star": 0.9,
+      "pity_4star_up": 20,
+      "base_rate_5star": 0.008,
+      "base_rate_4star": 0.06,
+      "base_rate_3star": 0.932,
+      "comprehensive_rate_5star": null,
+      "comprehensive_rate_4star": 0.13,
       "rate_up_share_5star": 1.0,
-      "rate_up_share_4star": 0.5
+      "rate_up_share_4star": 0.5,
+      "pool_scope_note": "仅出武器（不出 4★/5★ 角色）"
     },
     "standard_drama": {
       "display_name": "基础剧目",
@@ -56,11 +65,15 @@
       "hard_pity_carries_over": true,
       "hard_pity_resets_on": "any_5star",
       "pity_4star": 10,
-      "base_rate_5star": 0.015,
-      "base_rate_4star": 0.085,
-      "base_rate_3star": 0.9,
+      "pity_4star_up": null,
+      "base_rate_5star": 0.008,
+      "base_rate_4star": 0.06,
+      "base_rate_3star": 0.932,
+      "comprehensive_rate_5star": null,
+      "comprehensive_rate_4star": 0.13,
       "rate_up_share_5star": null,
-      "rate_up_share_4star": null
+      "rate_up_share_4star": null,
+      "pool_scope_note": "仅出角色 · 独立常驻代币"
     },
     "standard_monologue": {
       "display_name": "固定独白",
@@ -72,11 +85,15 @@
       "hard_pity_carries_over": true,
       "hard_pity_resets_on": "any_5star",
       "pity_4star": 10,
-      "base_rate_5star": 0.015,
-      "base_rate_4star": 0.085,
-      "base_rate_3star": 0.9,
+      "pity_4star_up": null,
+      "base_rate_5star": 0.008,
+      "base_rate_4star": 0.06,
+      "base_rate_3star": 0.932,
+      "comprehensive_rate_5star": null,
+      "comprehensive_rate_4star": 0.13,
       "rate_up_share_5star": null,
-      "rate_up_share_4star": null
+      "rate_up_share_4star": null,
+      "pool_scope_note": "仅出武器 · 独立常驻代币"
     },
     "debut_drama": {
       "display_name": "首演剧目",
@@ -88,11 +105,15 @@
       "hard_pity_carries_over": false,
       "hard_pity_resets_on": "any_5star",
       "pity_4star": 10,
-      "base_rate_5star": 0.015,
-      "base_rate_4star": 0.085,
-      "base_rate_3star": 0.9,
+      "pity_4star_up": null,
+      "base_rate_5star": 0.008,
+      "base_rate_4star": 0.06,
+      "base_rate_3star": 0.932,
+      "comprehensive_rate_5star": null,
+      "comprehensive_rate_4star": 0.13,
       "rate_up_share_5star": null,
-      "rate_up_share_4star": null
+      "rate_up_share_4star": null,
+      "pool_scope_note": "仅出角色 · 限 50 抽不继承"
     }
   }
 }

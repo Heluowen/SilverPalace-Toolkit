@@ -112,9 +112,12 @@ class DashboardInterface(QScrollArea):
         # 4 枚核心破幕 KPI 卡（2x2 网格兼顾 100%~200% DPI 缩放防截断）
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(12)
+        per_pull = self._state.bundle.rules.currency.per_pull
         self._kpi_pulls = KpiCard("累计破幕总抽数", "0", "全五池合并统计", accent="accent")
         self._kpi_five = KpiCard("五星总出货数", "0", "综合出金率 --", accent="gold")
-        self._kpi_currency = KpiCard("折合反应釜晶体", "0", "每抽 160 晶体", accent="purple")
+        self._kpi_currency = KpiCard(
+            "折合反应釜晶体", "0", f"每抽 {per_pull} 晶体", accent="purple"
+        )
         self._kpi_luck = KpiCard("血统评级", "--", "点击欧非档案查看", accent="emerald")
 
         kpi_grid.addWidget(self._kpi_pulls, 0, 0)
