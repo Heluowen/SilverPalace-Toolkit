@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
+    QProgressBar,
     QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
@@ -29,6 +34,7 @@ from qfluentwidgets import (
     TableWidget,
 )
 
+from silver_palace import __version__
 from silver_palace.config_loader import (
     CommunityPackSecurityError,
     ConfigValidationError,
@@ -45,6 +51,14 @@ from silver_palace.ui.scaling import (
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner
+from silver_palace.ui.workers import UpdateApplyWorker, UpdateCheckWorker
+from silver_palace.updater import (
+    GITHUB_REPO_URL,
+    UpdateApplyResult,
+    UpdateCheckResult,
+    UpdateSecurityError,
+    validate_github_url,
+)
 
 COMMON_TIMEZONES: tuple[tuple[str, str], ...] = (
     ("东八区（国服默认）", "Etc/GMT-8"),
@@ -53,6 +67,7 @@ COMMON_TIMEZONES: tuple[tuple[str, str], ...] = (
     ("美东时间", "America/New_York"),
     ("UTC 标准时", "UTC"),
 )
+logger = logging.getLogger(__name__)
 
 
 class SettingsInterface(QScrollArea):
@@ -63,6 +78,9 @@ class SettingsInterface(QScrollArea):
         self.setObjectName("settings_interface")
         self._state = state
         self._syncing = False
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_apply_worker: UpdateApplyWorker | None = None
+        self._latest_update_check: UpdateCheckResult | None = None
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -77,6 +95,58 @@ class SettingsInterface(QScrollArea):
 
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
+
+        # 0. 内置 GitHub 版本检测与同步更新卡片
+        self.update_card = QFrame()
+        self.update_card.setObjectName("VictoriaCard")
+        upd_layout = QVBoxLayout(self.update_card)
+        upd_layout.setContentsMargins(18, 14, 18, 14)
+        upd_layout.setSpacing(10)
+
+        upd_header = QHBoxLayout()
+        upd_title = QLabel("软件更新")
+        upd_title.setObjectName("SectionTitle")
+        self.version_badge_lbl = QLabel(f"当前版本 v{__version__}")
+        self.version_badge_lbl.setObjectName("SilverTagBadge")
+        upd_header.addWidget(upd_title)
+        upd_header.addStretch(1)
+        upd_header.addWidget(self.version_badge_lbl)
+        upd_layout.addLayout(upd_header)
+
+        self.update_status_lbl = QLabel("点击「检查更新」检测 GitHub 仓库最新版本。")
+        self.update_status_lbl.setObjectName("MutedText")
+        self.update_status_lbl.setWordWrap(True)
+        upd_layout.addWidget(self.update_status_lbl)
+
+        self.update_notes_lbl = QLabel("")
+        self.update_notes_lbl.setObjectName("BodyText")
+        self.update_notes_lbl.setWordWrap(True)
+        self.update_notes_lbl.setVisible(False)
+        upd_layout.addWidget(self.update_notes_lbl)
+
+        self.update_progress_bar = QProgressBar()
+        self.update_progress_bar.setRange(0, 100)
+        self.update_progress_bar.setFixedHeight(8)
+        self.update_progress_bar.setTextVisible(False)
+        self.update_progress_bar.setVisible(False)
+        upd_layout.addWidget(self.update_progress_bar)
+
+        upd_btn_row = QHBoxLayout()
+        upd_btn_row.setSpacing(10)
+        self.check_update_btn = PrimaryPushButton("检查更新")
+        self.check_update_btn.clicked.connect(self.start_update_check)
+        self.apply_update_btn = PushButton("立即更新")
+        self.apply_update_btn.setEnabled(False)
+        self.apply_update_btn.clicked.connect(self._on_apply_update_clicked)
+        self.open_github_btn = PushButton("前往 GitHub")
+        self.open_github_btn.clicked.connect(self._on_open_github)
+
+        upd_btn_row.addWidget(self.check_update_btn)
+        upd_btn_row.addWidget(self.apply_update_btn)
+        upd_btn_row.addWidget(self.open_github_btn)
+        upd_btn_row.addStretch(1)
+        upd_layout.addLayout(upd_btn_row)
+        root.addWidget(self.update_card)
 
         # 1. 多账号与服务器时区管理
         acct_card = QFrame()
@@ -428,3 +498,178 @@ class SettingsInterface(QScrollArea):
             parent=self,
             duration=3500,
         )
+
+    def shutdown_workers(self) -> None:
+        """窗口关闭前安全中止并等待更新检测/下载线程退出。"""
+        for worker in (self._update_check_worker, self._update_apply_worker):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(3000)
+        self._update_check_worker = None
+        self._update_apply_worker = None
+
+    def _is_update_busy(self) -> bool:
+        return (
+            self._update_check_worker is not None and self._update_check_worker.isRunning()
+        ) or (self._update_apply_worker is not None and self._update_apply_worker.isRunning())
+
+    def start_update_check(self) -> None:
+        """异步检查 GitHub 最新版本。"""
+        if self._is_update_busy():
+            return
+        self.check_update_btn.setEnabled(False)
+        self.apply_update_btn.setEnabled(False)
+        self.update_progress_bar.setVisible(False)
+        self.update_status_lbl.setText("正在连接 GitHub 检查最新版本…")
+
+        worker = UpdateCheckWorker(project_root=self._state.paths.project_root, parent=self)
+        worker.finished_check.connect(self.apply_update_check_result)
+        worker.failed.connect(self._on_update_check_failed)
+        self._update_check_worker = worker
+        worker.start()
+
+    def apply_update_check_result(self, result_obj: object) -> None:
+        """将 GitHub 更新检测结果渲染到卡片（支持后台回调与无头单元测试）。"""
+        self._update_check_worker = None
+        self.check_update_btn.setEnabled(True)
+        if not isinstance(result_obj, UpdateCheckResult):
+            return
+
+        self._latest_update_check = result_obj
+        self.update_status_lbl.setText(result_obj.summary_text)
+        notes = result_obj.release_notes.strip()
+        if notes:
+            preview = notes if len(notes) <= 220 else notes[:217] + "…"
+            self.update_notes_lbl.setText(preview)
+            self.update_notes_lbl.setVisible(True)
+        else:
+            self.update_notes_lbl.setVisible(False)
+
+        can_apply = result_obj.has_update and (
+            result_obj.update_channel == "git_main"
+            or result_obj.installer_asset is not None
+            or result_obj.portable_asset is not None
+        )
+        self.apply_update_btn.setEnabled(can_apply)
+        if result_obj.update_channel == "git_main":
+            self.apply_update_btn.setText("同步最新代码")
+        elif result_obj.has_update:
+            self.apply_update_btn.setText(f"立即升级 {result_obj.latest_version}")
+        else:
+            self.apply_update_btn.setText("已是最新")
+
+        if result_obj.has_update:
+            InfoBar.success(
+                title="发现新版本",
+                content=result_obj.summary_text,
+                parent=self,
+                duration=4000,
+            )
+        else:
+            InfoBar.info(
+                title="检查完成",
+                content=result_obj.summary_text,
+                parent=self,
+                duration=3000,
+            )
+
+    def _on_update_check_failed(self, reason: str) -> None:
+        self._update_check_worker = None
+        self.check_update_btn.setEnabled(True)
+        self.update_status_lbl.setText(f"检查更新失败：{reason}")
+        InfoBar.error(title="检查更新失败", content=reason, parent=self, duration=4500)
+
+    def _on_apply_update_clicked(self) -> None:
+        res = self._latest_update_check
+        if res is None or not res.has_update or self._is_update_busy():
+            return
+
+        mode_hint = (
+            "将从 GitHub 快进拉取最新代码（不会修改您的本地抽卡数据库）。"
+            if res.update_channel == "git_main"
+            else "将下载官方安装包并通过 SHA-256 完整性校验，升级前会自动备份本地数据库。"
+        )
+        reply = QMessageBox.question(
+            self,
+            "确认同步最新版本",
+            f"即将更新至 {res.latest_version}。\n\n{mode_hint}\n是否立即开始？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        # 更新前自动执行一次数据库热备份，确保玩家数据万无一失
+        try:
+            self._state.db.backup_database(self._state.paths.backups_dir, keep_last=10)
+        except (DatabaseError, OSError, PathSecurityError) as exc:
+            logger.warning("更新前自动热备份跳过：%s", exc)
+
+        self.check_update_btn.setEnabled(False)
+        self.apply_update_btn.setEnabled(False)
+        self.update_progress_bar.setValue(0)
+        self.update_progress_bar.setVisible(res.update_channel == "release")
+        self.update_status_lbl.setText(
+            "正在同步 GitHub 最新代码…"
+            if res.update_channel == "git_main"
+            else f"正在下载并校验 {res.latest_version} 更新包…"
+        )
+
+        worker = UpdateApplyWorker(check_result=res, paths=self._state.paths, parent=self)
+        worker.progress.connect(self._on_update_download_progress)
+        worker.finished_apply.connect(self._on_update_applied)
+        worker.failed.connect(self._on_update_apply_failed)
+        self._update_apply_worker = worker
+        worker.start()
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        if total > 0:
+            pct = max(0, min(100, int(downloaded * 100 / total)))
+            self.update_progress_bar.setValue(pct)
+            self.update_status_lbl.setText(
+                f"正在下载更新包：{downloaded / (1024 * 1024):.1f} MB / "
+                f"{total / (1024 * 1024):.1f} MB ({pct}%)"
+            )
+        else:
+            self.update_status_lbl.setText(f"正在下载更新包：{downloaded / (1024 * 1024):.1f} MB…")
+
+    def _on_update_applied(self, applied_obj: object) -> None:
+        self._update_apply_worker = None
+        self.check_update_btn.setEnabled(True)
+        self.update_progress_bar.setValue(100)
+        if not isinstance(applied_obj, UpdateApplyResult):
+            return
+
+        self.update_status_lbl.setText(applied_obj.message)
+        InfoBar.success(
+            title="更新准备就绪",
+            content=applied_obj.message,
+            parent=self,
+            duration=4500,
+        )
+        if applied_obj.mode in ("installer_launched", "portable_staged"):
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+
+    def _on_update_apply_failed(self, reason: str) -> None:
+        self._update_apply_worker = None
+        self.check_update_btn.setEnabled(True)
+        self.apply_update_btn.setEnabled(
+            self._latest_update_check is not None and self._latest_update_check.has_update
+        )
+        self.update_progress_bar.setVisible(False)
+        self.update_status_lbl.setText(f"更新失败：{reason}")
+        InfoBar.error(title="更新失败", content=reason, parent=self, duration=5000)
+
+    def _on_open_github(self) -> None:
+        target = (
+            self._latest_update_check.release_url
+            if self._latest_update_check is not None
+            else GITHUB_REPO_URL
+        )
+        try:
+            safe_url = validate_github_url(target)
+        except UpdateSecurityError:
+            safe_url = GITHUB_REPO_URL
+        QDesktopServices.openUrl(QUrl(safe_url))

@@ -159,6 +159,7 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.ambient_bg.stop_animation()
         self.collector_page.shutdown_workers()
+        self.settings_page.shutdown_workers()
         destroy_windows_icons(self._win32_icon_handles)
         self._win32_icon_handles = (0, 0)
         self.state.db.close()

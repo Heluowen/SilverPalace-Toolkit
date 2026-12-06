@@ -24,6 +24,12 @@ from silver_palace.models.schema import (
 )
 from silver_palace.paths import AppPaths
 from silver_palace.sharing.gacha_card import render_gacha_dossier
+from silver_palace.updater import (
+    GITHUB_REPO,
+    UpdateCheckResult,
+    apply_update_result,
+    check_github_updates,
+)
 
 
 class LuckWorker(QThread):
@@ -224,3 +230,64 @@ class CacheSyncWorker(QThread):
 
     def _on_progress(self, event: CollectorProgress) -> None:
         self.progress.emit(event)
+
+
+class UpdateCheckWorker(QThread):
+    """后台异步检查 GitHub 最新 Release 与主分支版本。"""
+
+    finished_check = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        project_root: Path,
+        repo: str = GITHUB_REPO,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._project_root = project_root
+        self._repo = repo
+
+    def run(self) -> None:
+        try:
+            result = check_github_updates(repo=self._repo, project_root=self._project_root)
+        except Exception as exc:
+            self.failed.emit(redact_sensitive_text(str(exc)))
+            return
+        self.finished_check.emit(result)
+
+
+class UpdateApplyWorker(QThread):
+    """后台异步下载校验或快进同步 GitHub 最新版本（支持取消与实时进度）。"""
+
+    progress = Signal(int, int)
+    finished_apply = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        check_result: UpdateCheckResult,
+        paths: AppPaths,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._check_result = check_result
+        self._paths = paths
+
+    def run(self) -> None:
+        try:
+            applied = apply_update_result(
+                self._check_result,
+                paths=self._paths,
+                on_progress=self._emit_progress,
+                cancel_check=self.isInterruptionRequested,
+            )
+        except Exception as exc:
+            self.failed.emit(redact_sensitive_text(str(exc)))
+            return
+        self.finished_apply.emit(applied)
+
+    def _emit_progress(self, downloaded: int, total: int) -> None:
+        self.progress.emit(downloaded, total)

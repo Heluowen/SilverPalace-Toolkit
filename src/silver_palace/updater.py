@@ -1,0 +1,874 @@
+"""内置 GitHub 版本检测与安全更新程序（HTTPS 白名单 + SHA256 强制校验 + 便携/安装/Git 三模式）。"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Literal
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from silver_palace import APP_NAME, __version__
+from silver_palace.paths import AppPaths, PathSecurityError, ensure_within_root, reject_unsafe_path
+
+GITHUB_REPO: Final[str] = "Heluowen/SilverPalace-Toolkit"
+GITHUB_REPO_URL: Final[str] = f"https://github.com/{GITHUB_REPO}"
+GITHUB_API_BASE: Final[str] = "https://api.github.com"
+
+ALLOWED_UPDATE_HOSTS: Final[frozenset[str]] = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+REDIRECT_STATUS_CODES: Final[frozenset[int]] = frozenset({301, 302, 303, 307, 308})
+MAX_REDIRECT_HOPS: Final[int] = 5
+MAX_API_JSON_BYTES: Final[int] = 2 * 1024 * 1024
+MAX_CHECKSUMS_BYTES: Final[int] = 256 * 1024
+MAX_ASSET_BYTES: Final[int] = 350 * 1024 * 1024
+
+_SEMVER_RE = re.compile(r"^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+_SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
+
+ProgressFn = Callable[[int, int], None]
+CancelFn = Callable[[], bool]
+
+
+class UpdateError(RuntimeError):
+    """更新检查、下载或应用失败通用异常。"""
+
+
+class UpdateSecurityError(UpdateError):
+    """触发 HTTPS/白名单域名拦截、SHA256 校验失败或压缩包路径穿越拦截时抛出。"""
+
+
+class UpdateCancelledError(UpdateError):
+    """用户主动取消下载任务时抛出。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseAsset:
+    """GitHub Release 附件元数据。"""
+
+    name: str
+    download_url: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateCheckResult:
+    """GitHub 最新版本检查结果（自动兼容 Release 正式版与 main 分支源码同步）。"""
+
+    current_version: str
+    latest_version: str
+    has_update: bool
+    update_channel: Literal["release", "git_main", "up_to_date"]
+    release_url: str
+    release_notes: str
+    published_at: str | None
+    installer_asset: ReleaseAsset | None
+    portable_asset: ReleaseAsset | None
+    checksums_asset: ReleaseAsset | None
+    local_commit: str | None
+    remote_commit: str | None
+    remote_commit_message: str | None
+    is_git_checkout: bool
+    summary_text: str
+
+
+@dataclass(frozen=True, slots=True)
+class UpdateApplyResult:
+    """更新同步/安装触发结果。"""
+
+    mode: Literal["installer_launched", "portable_staged", "git_synced"]
+    message: str
+    requires_restart: bool
+    downloaded_file: Path | None = None
+
+
+def parse_semver(raw: str) -> tuple[int, int, int, int, str]:
+    """解析语义化版本号，返回可比较五元组（正式版高于同号预发布版）。"""
+    cleaned = raw.strip()
+    match = _SEMVER_RE.match(cleaned)
+    if match is None:
+        raise ValueError(f"无法解析版本号：'{raw}'")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4) or ""
+    is_stable = 1 if not prerelease else 0
+    return (major, minor, patch, is_stable, prerelease)
+
+
+def is_newer_version(current: str, candidate: str) -> bool:
+    """判断 candidate 版本是否严格高于 current 版本。"""
+    try:
+        return parse_semver(candidate) > parse_semver(current)
+    except ValueError:
+        return False
+
+
+def validate_github_url(url: str) -> str:
+    """强校验更新请求/下载 URL：仅允许 HTTPS、标准 443 端口、无 userinfo 且命中 GitHub 白名单。"""
+    cleaned = url.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00", " ")):
+        raise UpdateSecurityError("更新链接为空或包含非法字符。")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise UpdateSecurityError(f"安全拦截：仅允许 HTTPS 更新链接，拒绝 '{parsed.scheme}'。")
+    if parsed.username is not None or parsed.password is not None:
+        raise UpdateSecurityError("安全拦截：更新链接禁止携带 userinfo 凭据。")
+
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_UPDATE_HOSTS:
+        raise UpdateSecurityError(
+            f"安全拦截：更新域名 '{host or '<empty>'}' 不在 GitHub 白名单中。"
+        )
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UpdateSecurityError("安全拦截：更新链接端口格式非法。") from exc
+    if port is not None and port != 443:
+        raise UpdateSecurityError(f"安全拦截：更新链接仅允许 443 端口，拒绝端口 {port}。")
+    return cleaned
+
+
+def compute_file_sha256(path: Path) -> str:
+    """流式计算本地文件 SHA-256 十六进制摘要。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(65_536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def parse_sha256sums(content: str) -> dict[str, str]:
+    """解析标准 SHA256SUMS.txt 文本，返回 `{filename: sha256_lower}` 映射。"""
+    mapping: dict[str, str] = {}
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _SHA256_LINE_RE.match(line)
+        if match is None:
+            continue
+        digest_hex = match.group(1).lower()
+        filename = Path(match.group(2).strip()).name
+        if filename:
+            mapping[filename] = digest_hex
+    return mapping
+
+
+def _default_headers() -> dict[str, str]:
+    return {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": f"{APP_NAME}/{__version__}",
+    }
+
+
+def _stream_get_bytes(
+    client: httpx.Client,
+    url: str,
+    *,
+    max_bytes: int,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
+    """受限 HTTPS GET：手工逐跳校验重定向白名单并严格限制响应体大小。"""
+    current_url = validate_github_url(url)
+    hops = 0
+    while True:
+        with client.stream("GET", current_url, headers=headers) as resp:
+            status = resp.status_code
+            if status in REDIRECT_STATUS_CODES:
+                hops += 1
+                if hops > MAX_REDIRECT_HOPS:
+                    raise UpdateSecurityError(f"更新重定向超过 {MAX_REDIRECT_HOPS} 跳，已拦截。")
+                loc = resp.headers.get("location")
+                if not loc:
+                    raise UpdateSecurityError("重定向缺少 Location 响应头。")
+                current_url = validate_github_url(urljoin(current_url, loc))
+                continue
+
+            buf = bytearray()
+            for chunk in resp.iter_bytes(65_536):
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise UpdateSecurityError(f"更新响应体积超出安全上限（>{max_bytes} 字节）。")
+            return status, bytes(buf)
+
+
+def _stream_download_to_file(
+    client: httpx.Client,
+    url: str,
+    dest_path: Path,
+    *,
+    max_bytes: int,
+    on_progress: ProgressFn | None = None,
+    cancel_check: CancelFn | None = None,
+) -> int:
+    """受限流式下载文件至磁盘，支持实时进度回调、重定向重检与用户取消。"""
+    current_url = validate_github_url(url)
+    hops = 0
+    while True:
+        with client.stream(
+            "GET",
+            current_url,
+            headers={"User-Agent": f"{APP_NAME}/{__version__}"},
+        ) as resp:
+            status = resp.status_code
+            if status in REDIRECT_STATUS_CODES:
+                hops += 1
+                if hops > MAX_REDIRECT_HOPS:
+                    raise UpdateSecurityError(f"下载重定向超过 {MAX_REDIRECT_HOPS} 跳，已拦截。")
+                loc = resp.headers.get("location")
+                if not loc:
+                    raise UpdateSecurityError("下载重定向缺少 Location 响应头。")
+                current_url = validate_github_url(urljoin(current_url, loc))
+                continue
+
+            if status != 200:
+                raise UpdateError(f"下载更新包失败（HTTP {status}）。")
+
+            raw_len = resp.headers.get("content-length")
+            total_bytes = int(raw_len) if raw_len and raw_len.isdigit() else 0
+            if total_bytes > max_bytes:
+                raise UpdateSecurityError(f"更新包体积超出安全上限（>{max_bytes} 字节）。")
+
+            downloaded = 0
+            with dest_path.open("wb") as fp:
+                for chunk in resp.iter_bytes(65_536):
+                    if cancel_check is not None and cancel_check():
+                        raise UpdateCancelledError("已取消下载更新包。")
+                    downloaded += len(chunk)
+                    if downloaded > max_bytes:
+                        raise UpdateSecurityError(f"下载体积超出安全上限（>{max_bytes} 字节）。")
+                    fp.write(chunk)
+                    if on_progress is not None:
+                        on_progress(downloaded, total_bytes)
+            return downloaded
+
+
+def _read_local_git_head(project_root: Path | None) -> tuple[bool, str | None]:
+    """检测当前工作目录是否为本地 Git 源码仓库并读取当前 HEAD 提交哈希。"""
+    if project_root is None or not (project_root / ".git").exists():
+        return False, None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return True, None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [git_bin, "rev-parse", "HEAD"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        return True, None
+    if proc.returncode != 0:
+        return True, None
+    sha = proc.stdout.strip()
+    return True, sha if len(sha) >= 7 else None
+
+
+def _read_remote_git_main_sha(project_root: Path | None) -> str | None:
+    """在本地 Git 仓库下通过 `git ls-remote` 直查远端 main 提交（不消耗 GitHub API 限额）。"""
+    if project_root is None or not (project_root / ".git").exists():
+        return None
+    git_bin = shutil.which("git")
+    if not git_bin:
+        return None
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [git_bin, "ls-remote", "origin", "refs/heads/main"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    sha = proc.stdout.strip().split()[0]
+    return sha if len(sha) >= 7 else None
+
+
+def _probe_release_via_web_redirect(
+    client: httpx.Client,
+    repo: str,
+) -> tuple[str, str, ReleaseAsset, ReleaseAsset, ReleaseAsset] | None:
+    """api.github.com 限流时，改用 github.com/releases/latest 302 跳转识别最新 Tag。"""
+    web_latest = validate_github_url(f"https://github.com/{repo}/releases/latest")
+    with client.stream(
+        "GET",
+        web_latest,
+        headers={"User-Agent": f"{APP_NAME}/{__version__}"},
+    ) as resp:
+        if resp.status_code not in REDIRECT_STATUS_CODES:
+            return None
+        loc = resp.headers.get("location")
+        if not loc:
+            return None
+        target = validate_github_url(urljoin(web_latest, loc))
+    marker = "/releases/tag/"
+    if marker not in target:
+        return None
+    tag = target.split(marker, 1)[1].split("?", 1)[0].strip("/")
+    if not tag:
+        return None
+    ver_tag = tag if tag.lower().startswith("v") else f"v{tag}"
+    dl_base = f"https://github.com/{repo}/releases/download/{tag}"
+    installer = ReleaseAsset(
+        name=f"{APP_NAME}-{ver_tag}-win64-Setup.exe",
+        download_url=f"{dl_base}/{APP_NAME}-{ver_tag}-win64-Setup.exe",
+        size_bytes=0,
+    )
+    portable = ReleaseAsset(
+        name=f"{APP_NAME}-{ver_tag}-win64-portable.zip",
+        download_url=f"{dl_base}/{APP_NAME}-{ver_tag}-win64-portable.zip",
+        size_bytes=0,
+    )
+    checksums = ReleaseAsset(
+        name="SHA256SUMS.txt",
+        download_url=f"{dl_base}/SHA256SUMS.txt",
+        size_bytes=0,
+    )
+    return tag, target, installer, portable, checksums
+
+
+def _parse_release_assets(
+    raw_assets: Any,
+) -> tuple[ReleaseAsset | None, ReleaseAsset | None, ReleaseAsset | None]:
+    installer: ReleaseAsset | None = None
+    portable: ReleaseAsset | None = None
+    checksums: ReleaseAsset | None = None
+    if not isinstance(raw_assets, list):
+        return installer, portable, checksums
+
+    for item in raw_assets:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("browser_download_url") or "").strip()
+        size = int(item.get("size") or 0)
+        if not name or not url:
+            continue
+        lower = name.lower()
+        asset = ReleaseAsset(name=name, download_url=url, size_bytes=size)
+        if lower == "sha256sums.txt":
+            checksums = asset
+        elif lower.endswith("-setup.exe") or lower.endswith("setup.exe"):
+            installer = asset
+        elif lower.endswith("-portable.zip") or lower.endswith(".zip"):
+            portable = asset
+    return installer, portable, checksums
+
+
+def check_github_updates(
+    *,
+    repo: str = GITHUB_REPO,
+    current_version: str = __version__,
+    project_root: Path | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout_s: float = 15.0,
+) -> UpdateCheckResult:
+    """检查 GitHub 最新 Release 与主分支提交，自动判断是否存在可同步更新。"""
+    is_git_checkout, local_commit = _read_local_git_head(project_root)
+    repo_url = f"https://github.com/{repo}"
+    release_api = f"{GITHUB_API_BASE}/repos/{repo}/releases/latest"
+    commit_api = f"{GITHUB_API_BASE}/repos/{repo}/commits/main"
+
+    timeout = httpx.Timeout(connect=5.0, read=timeout_s, write=5.0, pool=5.0)
+    headers = _default_headers()
+
+    latest_tag = f"v{current_version}"
+    release_url = repo_url
+    release_notes = ""
+    published_at: str | None = None
+    installer_asset: ReleaseAsset | None = None
+    portable_asset: ReleaseAsset | None = None
+    checksums_asset: ReleaseAsset | None = None
+    release_found = False
+
+    remote_commit: str | None = None
+    remote_commit_msg: str | None = None
+
+    try:
+        with httpx.Client(
+            follow_redirects=False,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            api_rate_limited = False
+            status, body = _stream_get_bytes(
+                client, release_api, max_bytes=MAX_API_JSON_BYTES, headers=headers
+            )
+            if status == 200:
+                payload = json.loads(body.decode("utf-8"))
+                if isinstance(payload, dict):
+                    release_found = True
+                    latest_tag = str(payload.get("tag_name") or latest_tag).strip()
+                    release_url = str(payload.get("html_url") or repo_url).strip()
+                    release_notes = str(payload.get("body") or "").strip()
+                    pub = payload.get("published_at")
+                    published_at = str(pub) if pub else None
+                    installer_asset, portable_asset, checksums_asset = _parse_release_assets(
+                        payload.get("assets")
+                    )
+            elif status in (403, 429):
+                # api.github.com 限流时，自动切至无配额限制的 github.com/releases/latest 跳转探测
+                api_rate_limited = True
+                web_probe = _probe_release_via_web_redirect(client, repo)
+                if web_probe is not None:
+                    release_found = True
+                    (
+                        latest_tag,
+                        release_url,
+                        installer_asset,
+                        portable_asset,
+                        checksums_asset,
+                    ) = web_probe
+            elif status not in (404,):
+                raise UpdateError(f"查询 GitHub Release 失败（HTTP {status}）。")
+
+            # 若有更新的 Release，直接返回 Release 更新通道
+            if release_found and is_newer_version(current_version, latest_tag):
+                summary = (
+                    f"发现新版本 {latest_tag}（当前 v{current_version}），可一键下载并校验升级。"
+                )
+                return UpdateCheckResult(
+                    current_version=current_version,
+                    latest_version=latest_tag,
+                    has_update=True,
+                    update_channel="release",
+                    release_url=release_url,
+                    release_notes=release_notes,
+                    published_at=published_at,
+                    installer_asset=installer_asset,
+                    portable_asset=portable_asset,
+                    checksums_asset=checksums_asset,
+                    local_commit=local_commit,
+                    remote_commit=None,
+                    remote_commit_message=None,
+                    is_git_checkout=is_git_checkout,
+                    summary_text=summary,
+                )
+
+            # 无更新 Release 时，检查 GitHub main 分支最新提交（API 限流时自动回退至 git ls-remote）
+            if not api_rate_limited:
+                c_status, c_body = _stream_get_bytes(
+                    client, commit_api, max_bytes=MAX_API_JSON_BYTES, headers=headers
+                )
+                if c_status == 200:
+                    c_payload = json.loads(c_body.decode("utf-8"))
+                    if isinstance(c_payload, dict):
+                        sha_val = str(c_payload.get("sha") or "").strip()
+                        remote_commit = sha_val or None
+                        commit_obj = c_payload.get("commit")
+                        if isinstance(commit_obj, dict):
+                            raw_msg = str(commit_obj.get("message") or "").strip()
+                            remote_commit_msg = raw_msg.splitlines()[0] if raw_msg else None
+                            committer = commit_obj.get("committer")
+                            if (
+                                isinstance(committer, dict)
+                                and committer.get("date")
+                                and not published_at
+                            ):
+                                published_at = str(committer["date"])
+                        if not release_found and c_payload.get("html_url"):
+                            release_url = str(c_payload["html_url"])
+                elif c_status in (403, 429):
+                    api_rate_limited = True
+
+            if remote_commit is None and is_git_checkout and transport is None:
+                remote_commit = _read_remote_git_main_sha(project_root)
+
+            if not release_found and remote_commit is None and api_rate_limited:
+                raw_init = (
+                    f"https://raw.githubusercontent.com/{repo}/main/src/silver_palace/__init__.py"
+                )
+                r_status, r_bytes = _stream_get_bytes(
+                    client,
+                    raw_init,
+                    max_bytes=MAX_CHECKSUMS_BYTES,
+                    headers={"User-Agent": f"{APP_NAME}/{__version__}"},
+                )
+                if r_status == 200:
+                    ver_match = re.search(
+                        r'__version__\s*=\s*["\']([^"\']+)["\']',
+                        r_bytes.decode("utf-8", errors="replace"),
+                    )
+                    if ver_match:
+                        latest_tag = f"v{ver_match.group(1)}"
+    except (httpx.TimeoutException, httpx.TransportError) as exc:
+        raise UpdateError(f"无法连接 GitHub（请检查网络环境）：{exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpdateError(f"GitHub 返回数据格式异常：{exc}") from exc
+
+    if is_git_checkout and local_commit and remote_commit and local_commit != remote_commit:
+        short_local = local_commit[:7]
+        short_remote = remote_commit[:7]
+        summary = (
+            f"检测到 GitHub 主分支有新提交（{short_local} → {short_remote}）："
+            f"{remote_commit_msg or '代码更新'}，可一键同步。"
+        )
+        return UpdateCheckResult(
+            current_version=current_version,
+            latest_version=f"{latest_tag} ({short_remote})",
+            has_update=True,
+            update_channel="git_main",
+            release_url=release_url,
+            release_notes=remote_commit_msg or "",
+            published_at=published_at,
+            installer_asset=installer_asset,
+            portable_asset=portable_asset,
+            checksums_asset=checksums_asset,
+            local_commit=local_commit,
+            remote_commit=remote_commit,
+            remote_commit_message=remote_commit_msg,
+            is_git_checkout=is_git_checkout,
+            summary_text=summary,
+        )
+
+    short_tip = f"（GitHub 最新提交 {remote_commit[:7]}）" if remote_commit else ""
+    summary = f"当前已是最新版本 v{current_version}{short_tip}。"
+    return UpdateCheckResult(
+        current_version=current_version,
+        latest_version=latest_tag,
+        has_update=False,
+        update_channel="up_to_date",
+        release_url=release_url,
+        release_notes=release_notes or (remote_commit_msg or ""),
+        published_at=published_at,
+        installer_asset=installer_asset,
+        portable_asset=portable_asset,
+        checksums_asset=checksums_asset,
+        local_commit=local_commit,
+        remote_commit=remote_commit,
+        remote_commit_message=remote_commit_msg,
+        is_git_checkout=is_git_checkout,
+        summary_text=summary,
+    )
+
+
+def download_and_verify_release_asset(
+    *,
+    asset: ReleaseAsset,
+    checksums_asset: ReleaseAsset | None,
+    dest_dir: Path,
+    transport: httpx.BaseTransport | None = None,
+    on_progress: ProgressFn | None = None,
+    cancel_check: CancelFn | None = None,
+    timeout_s: float = 60.0,
+) -> Path:
+    """下载 GitHub Release 附件并强制通过 SHA256SUMS.txt 完整性校验，不匹配立即销毁。"""
+    if checksums_asset is None:
+        raise UpdateSecurityError("该 Release 缺少 SHA256SUMS.txt 校验文件，已拒绝自动安装。")
+
+    safe_dest_dir = reject_unsafe_path(dest_dir, allow_missing=True).resolve()
+    safe_dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(asset.name).name
+    if safe_name != asset.name or not safe_name:
+        raise UpdateSecurityError(f"非法的更新包文件名：'{asset.name}'")
+
+    timeout = httpx.Timeout(connect=8.0, read=timeout_s, write=8.0, pool=8.0)
+    part_path = safe_dest_dir / f".{safe_name}.part"
+    final_path = safe_dest_dir / safe_name
+
+    try:
+        with httpx.Client(
+            follow_redirects=False,
+            timeout=timeout,
+            transport=transport,
+        ) as client:
+            c_status, c_bytes = _stream_get_bytes(
+                client,
+                checksums_asset.download_url,
+                max_bytes=MAX_CHECKSUMS_BYTES,
+                headers={"User-Agent": f"{APP_NAME}/{__version__}"},
+            )
+            if c_status != 200:
+                raise UpdateError(f"下载 SHA256SUMS.txt 失败（HTTP {c_status}）。")
+            sums = parse_sha256sums(c_bytes.decode("utf-8"))
+            expected_sha = sums.get(safe_name)
+            if not expected_sha:
+                raise UpdateSecurityError(f"SHA256SUMS.txt 中未找到 '{safe_name}' 的校验摘要。")
+
+            _stream_download_to_file(
+                client,
+                asset.download_url,
+                part_path,
+                max_bytes=MAX_ASSET_BYTES,
+                on_progress=on_progress,
+                cancel_check=cancel_check,
+            )
+
+        actual_sha = compute_file_sha256(part_path)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise UpdateSecurityError(
+                f"更新包 SHA-256 校验失败（期望 {expected_sha[:12]}…，"
+                f"实际 {actual_sha[:12]}…），已销毁。"
+            )
+        part_path.replace(final_path)
+        return final_path
+    except Exception:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
+def sync_git_workspace(project_root: Path) -> UpdateApplyResult:
+    """在本地 Git 仓库执行安全快进拉取（仅工作区干净时执行 `git pull --ff-only origin main`）。"""
+    safe_root = reject_unsafe_path(project_root, allow_missing=False).resolve()
+    if not (safe_root / ".git").exists():
+        raise UpdateError("当前目录不是 Git 仓库，无法执行 Git 同步。")
+
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise UpdateError("系统未安装 git 命令，无法自动同步源码。")
+
+    status_proc = subprocess.run(  # noqa: S603
+        [git_bin, "status", "--porcelain"],
+        cwd=str(safe_root),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if status_proc.returncode != 0:
+        raise UpdateError(f"检测 Git 工作区状态失败：{status_proc.stderr.strip()}")
+    if status_proc.stdout.strip():
+        raise UpdateError(
+            "检测到本地存在未提交修改，为保护您的数据已跳过自动覆盖，请先清理或提交后再同步。"
+        )
+
+    pull_proc = subprocess.run(  # noqa: S603
+        [git_bin, "pull", "--ff-only", "origin", "main"],
+        cwd=str(safe_root),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if pull_proc.returncode != 0:
+        raise UpdateError(
+            f"Git 快进同步失败：{pull_proc.stderr.strip() or pull_proc.stdout.strip()}"
+        )
+
+    _, new_head = _read_local_git_head(safe_root)
+    short_head = new_head[:7] if new_head else "main"
+    return UpdateApplyResult(
+        mode="git_synced",
+        message=f"已同步至 GitHub 最新提交（{short_head}），重启软件即可应用全部更新。",
+        requires_restart=True,
+    )
+
+
+def _safe_extract_zip(zip_path: Path, target_dir: Path) -> Path:
+    """安全解压便携更新包：拦截目录穿越、绝对路径与符号链接。"""
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise UpdateSecurityError(f"更新压缩包包含符号链接 '{info.filename}'，已拦截。")
+            if info.filename.startswith(("/", "\\")) or ":" in info.filename:
+                raise UpdateSecurityError(f"更新压缩包包含非法绝对路径 '{info.filename}'，已拦截。")
+            try:
+                dest = ensure_within_root(target_dir, info.filename)
+            except PathSecurityError as exc:
+                raise UpdateSecurityError(f"更新压缩包存在目录穿越风险：{exc}") from exc
+
+            if info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_fp, dest.open("wb") as dst_fp:
+                    shutil.copyfileobj(src_fp, dst_fp)
+    return target_dir
+
+
+def stage_portable_zip_update(
+    zip_path: Path,
+    *,
+    install_root: Path,
+    temp_root: Path,
+    launch_swapper: bool = True,
+) -> UpdateApplyResult:
+    """安全解压便携 ZIP 并准备脱离进程的自替换脚本（绝不触碰用户数据库目录）。"""
+    safe_install = reject_unsafe_path(install_root, allow_missing=False).resolve()
+    safe_temp = reject_unsafe_path(temp_root, allow_missing=True).resolve()
+    stage_dir = safe_temp / "portable_update_stage"
+    _safe_extract_zip(zip_path, stage_dir)
+
+    # 定位解压后的顶层目录（含 SilverPalace-Toolkit.exe 与 app/）
+    payload_root = stage_dir
+    top_dirs = [p for p in stage_dir.iterdir() if p.is_dir()]
+    if len(top_dirs) == 1 and (top_dirs[0] / "app").is_dir():
+        payload_root = top_dirs[0]
+    if not (payload_root / "app").is_dir():
+        raise UpdateSecurityError("便携更新包结构异常：缺少 app/ 目录。")
+
+    if launch_swapper and sys.platform == "win32":
+        swap_bat = safe_temp / "apply_silverpalace_update.cmd"
+        launcher_exe = safe_install / f"{APP_NAME}.exe"
+        script_lines = [
+            "@echo off",
+            "chcp 65001 >nul",
+            f'set "SRC={payload_root}"',
+            f'set "DST={safe_install}"',
+            "timeout /t 2 /nobreak >nul",
+            'robocopy "%SRC%\\app" "%DST%\\app" /MIR /R:5 /W:1 >nul',
+            (
+                f'if exist "%SRC%\\{APP_NAME}.exe" '
+                f'copy /Y "%SRC%\\{APP_NAME}.exe" "%DST%\\{APP_NAME}.exe" >nul'
+            ),
+            f'if exist "{launcher_exe}" start "" "{launcher_exe}"',
+            'rmdir /S /Q "%SRC%" >nul 2>&1',
+            'del "%~f0" >nul 2>&1',
+        ]
+        swap_bat.write_text("\r\n".join(script_lines) + "\r\n", encoding="utf-8")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        comspec = os.environ.get("COMSPEC") or shutil.which("cmd")
+        if not comspec:
+            raise UpdateError("未找到 Windows 命令解释器，无法启动便携替换脚本。")
+        subprocess.Popen(  # noqa: S603
+            [comspec, "/c", str(swap_bat)],
+            creationflags=creationflags,
+            close_fds=True,
+        )
+
+    return UpdateApplyResult(
+        mode="portable_staged",
+        message="便携更新包已通过 SHA-256 校验，正在退出并自动替换新版程序（个人数据完整保留）。",
+        requires_restart=True,
+        downloaded_file=zip_path,
+    )
+
+
+def launch_verified_installer(installer_path: Path) -> UpdateApplyResult:
+    """启动已通过 SHA-256 校验的 Windows Setup.exe 安装向导。"""
+    safe_installer = reject_unsafe_path(installer_path, allow_missing=False).resolve()
+    if not safe_installer.is_file():
+        raise UpdateError(f"未找到安装包文件：{safe_installer}")
+    if sys.platform == "win32":
+        subprocess.Popen([str(safe_installer)], close_fds=True)  # noqa: S603
+    return UpdateApplyResult(
+        mode="installer_launched",
+        message=f"安装包 {safe_installer.name} 已通过 SHA-256 校验并启动，请按向导完成升级。",
+        requires_restart=True,
+        downloaded_file=safe_installer,
+    )
+
+
+def apply_update_result(
+    check_result: UpdateCheckResult,
+    *,
+    paths: AppPaths,
+    transport: httpx.BaseTransport | None = None,
+    on_progress: ProgressFn | None = None,
+    cancel_check: CancelFn | None = None,
+    launch_external: bool = True,
+) -> UpdateApplyResult:
+    """根据检查结果执行对应通道的一键更新（Release 安装包 / 便携包 / Git 源码快进）。"""
+    if not check_result.has_update:
+        raise UpdateError("当前已是最新版本，无需更新。")
+
+    if check_result.update_channel == "git_main":
+        return sync_git_workspace(paths.project_root)
+
+    updates_dir = paths.temp_dir / "updates"
+    if check_result.installer_asset is not None:
+        verified_exe = download_and_verify_release_asset(
+            asset=check_result.installer_asset,
+            checksums_asset=check_result.checksums_asset,
+            dest_dir=updates_dir,
+            transport=transport,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+        )
+        if launch_external:
+            return launch_verified_installer(verified_exe)
+        return UpdateApplyResult(
+            mode="installer_launched",
+            message=f"安装包 {verified_exe.name} 已下载并通过 SHA-256 校验。",
+            requires_restart=True,
+            downloaded_file=verified_exe,
+        )
+
+    if check_result.portable_asset is not None:
+        verified_zip = download_and_verify_release_asset(
+            asset=check_result.portable_asset,
+            checksums_asset=check_result.checksums_asset,
+            dest_dir=updates_dir,
+            transport=transport,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+        )
+        install_root = (
+            Path(sys.executable).resolve().parent.parent
+            if getattr(sys, "frozen", False)
+            else paths.project_root
+        )
+        return stage_portable_zip_update(
+            verified_zip,
+            install_root=install_root,
+            temp_root=updates_dir,
+            launch_swapper=launch_external,
+        )
+
+    raise UpdateError("该 GitHub Release 未包含可用的 Windows 更新包，请前往 GitHub 页面手动下载。")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """内置独立 CLI 更新器入口：`python -m silver_palace.updater --check / --apply`。"""
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} 内置 GitHub 更新程序")
+    parser.add_argument("--check", action="store_true", help="检查 GitHub 最新版本")
+    parser.add_argument("--apply", action="store_true", help="检查并同步最新 GitHub 版本")
+    parser.add_argument("--repo", default=GITHUB_REPO, help="目标 GitHub 仓库 (owner/repo)")
+    args = parser.parse_args(argv)
+
+    paths = AppPaths.create()
+    try:
+        res = check_github_updates(repo=args.repo, project_root=paths.project_root)
+    except UpdateError as exc:
+        print(f"[Updater] 检查失败：{exc}", file=sys.stderr)
+        return 1
+
+    print(f"[Updater] {res.summary_text}")
+    if args.apply and res.has_update:
+        try:
+            applied = apply_update_result(res, paths=paths)
+        except UpdateError as exc:
+            print(f"[Updater] 更新失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"[Updater] {applied.message}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -21,6 +21,7 @@ from silver_palace.ui.scaling import (
     save_bootstrap_settings,
 )
 from silver_palace.ui.win_icon import configure_windows_app_user_model_id, load_app_qicon
+from silver_palace.updater import ReleaseAsset, UpdateCheckResult
 
 
 def _repo_root() -> Path:
@@ -242,6 +243,38 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
 
     backup_file = window.settings_page.backup_now_action()
     assert backup_file is not None and backup_file.is_file()
+
+    # 验证内置 GitHub 更新卡片：默认禁用立即更新，收到新 Release 信号后自动解锁升级按钮
+    assert window.settings_page.apply_update_btn.isEnabled() is False
+    window.settings_page.apply_update_check_result(
+        UpdateCheckResult(
+            current_version="0.1.0",
+            latest_version="v0.2.0",
+            has_update=True,
+            update_channel="release",
+            release_url="https://github.com/Heluowen/SilverPalace-Toolkit/releases/tag/v0.2.0",
+            release_notes="新版本说明",
+            published_at="2026-12-15T00:00:00Z",
+            installer_asset=ReleaseAsset(
+                name="SilverPalace-Toolkit-v0.2.0-win64-Setup.exe",
+                download_url="https://github.com/Heluowen/SilverPalace-Toolkit/releases/download/v0.2.0/Setup.exe",
+                size_bytes=1024,
+            ),
+            portable_asset=None,
+            checksums_asset=ReleaseAsset(
+                name="SHA256SUMS.txt",
+                download_url="https://github.com/Heluowen/SilverPalace-Toolkit/releases/download/v0.2.0/SHA256SUMS.txt",
+                size_bytes=128,
+            ),
+            local_commit=None,
+            remote_commit=None,
+            remote_commit_message=None,
+            is_git_checkout=False,
+            summary_text="发现新版本 v0.2.0",
+        )
+    )
+    assert window.settings_page.apply_update_btn.isEnabled() is True
+    assert "v0.2.0" in window.settings_page.apply_update_btn.text()
 
     window.close()
 
