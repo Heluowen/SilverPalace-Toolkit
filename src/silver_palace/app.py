@@ -6,7 +6,6 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from silver_palace import APP_NAME
@@ -18,6 +17,7 @@ from silver_palace.ui.main_window import MainWindow
 from silver_palace.ui.scaling import ThemeMode, apply_startup_scaling
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import apply_fluent_theme
+from silver_palace.ui.win_icon import configure_windows_app_user_model_id, load_app_qicon
 
 
 def create_main_window(
@@ -59,6 +59,9 @@ def launch_desktop_app(
         print(f"[{APP_NAME}] 安全启动拦截：{exc}", file=sys.stderr)
         return 2
 
+    # Windows 任务栏独立分组声明：必须在构造 QApplication 前注册 AppUserModelID
+    configure_windows_app_user_model_id()
+
     qt_args = list(argv) if argv is not None else list(sys.argv)
     smoke_test = "--smoke-test" in qt_args
     filtered_qt_args = [arg for arg in qt_args if arg != "--smoke-test"]
@@ -67,9 +70,9 @@ def launch_desktop_app(
     if not isinstance(app, QApplication):
         app = QApplication(filtered_qt_args)
     app.setApplicationName(APP_NAME)
-    icon_png = paths.bundled_icons_dir / "app_icon.png"
-    if icon_png.is_file():
-        app.setWindowIcon(QIcon(str(icon_png)))
+    app_icon = load_app_qicon(paths)
+    if not app_icon.isNull():
+        app.setWindowIcon(app_icon)
 
     try:
         window = create_main_window(

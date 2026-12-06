@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QCloseEvent, QColor, QIcon
+from PySide6.QtCore import QTimer
+from PySide6.QtGui import QCloseEvent, QColor, QShowEvent
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
 
@@ -16,6 +17,11 @@ from silver_palace.ui.pages.settings import SettingsInterface
 from silver_palace.ui.scaling import ThemeMode
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import DARK_PALETTE, LIGHT_PALETTE
+from silver_palace.ui.win_icon import (
+    apply_windows_taskbar_icon,
+    destroy_windows_icons,
+    load_app_qicon,
+)
 
 
 class MainWindow(FluentWindow):  # type: ignore[misc]
@@ -28,14 +34,12 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         self.setWindowTitle(f"{APP_NAME} v{__version__} — 白银之城侦探手账")
         self.resize(1160, 760)
         self.setMinimumSize(900, 620)
+        self._win32_icon_handles: tuple[int, int] = (0, 0)
 
-        # 加载《白银之城》专属液银火漆应用图标
-        icon_png = state.paths.bundled_icons_dir / "app_icon.png"
-        icon_ico = state.paths.bundled_assets_dir / "app_icon.ico"
-        if icon_png.is_file():
-            self.setWindowIcon(QIcon(str(icon_png)))
-        elif icon_ico.is_file():
-            self.setWindowIcon(QIcon(str(icon_ico)))
+        # 加载多尺寸《白银之城》液银火漆应用图标（.ico + .png 双重覆盖）
+        app_icon = load_app_qicon(state.paths)
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
 
         # 锁定《白银之城》液银雾都蓝 (#0B111C) 与白银晨雾白 (#F1F5FA) 底色，避免非 Mica 泛白
         self.setMicaEffectEnabled(False)
@@ -118,7 +122,21 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         if page is not None:
             self.switchTo(page)
 
+    def _sync_windows_taskbar_icon(self) -> None:
+        if self._win32_icon_handles != (0, 0):
+            destroy_windows_icons(self._win32_icon_handles)
+        self._win32_icon_handles = apply_windows_taskbar_icon(int(self.winId()), self.state.paths)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._win32_icon_handles == (0, 0):
+            self._sync_windows_taskbar_icon()
+            # 下一事件循环帧补稳一次，防止无边框窗口初始化覆盖任务栏 HICON
+            QTimer.singleShot(0, self._sync_windows_taskbar_icon)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self.collector_page.shutdown_workers()
+        destroy_windows_icons(self._win32_icon_handles)
+        self._win32_icon_handles = (0, 0)
         self.state.db.close()
         super().closeEvent(event)

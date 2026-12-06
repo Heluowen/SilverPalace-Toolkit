@@ -41,8 +41,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescripti
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\白银之城侦探手账"; Filename: "{app}\SilverPalace-Toolkit.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\白银之城侦探手账"; Filename: "{app}\SilverPalace-Toolkit.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\白银之城侦探手账"; Filename: "{app}\SilverPalace-Toolkit.exe"; WorkingDir: "{app}"; IconFilename: "{app}\SilverPalace-Toolkit.exe"
+Name: "{autodesktop}\白银之城侦探手账"; Filename: "{app}\SilverPalace-Toolkit.exe"; WorkingDir: "{app}"; IconFilename: "{app}\SilverPalace-Toolkit.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\SilverPalace-Toolkit.exe"; Description: "立即启动白银之城侦探手账"; Flags: nowait postinstall skipifsilent

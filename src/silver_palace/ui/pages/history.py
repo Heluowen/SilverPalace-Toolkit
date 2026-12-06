@@ -1,12 +1,14 @@
-"""破幕明细页（HistoryInterface）：多条件筛选、多选批量修正、一键重算期数与原子一步撤销。"""
+"""破幕明细页（HistoryInterface）：多条件筛选、勾选多选批量修改/删除、期数重算与原子撤销。"""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QMessageBox,
     QScrollArea,
     QTableWidgetItem,
     QVBoxLayout,
@@ -44,26 +47,64 @@ from silver_palace.ui.widgets.cards import PreviewNoticeBanner
 
 
 class _BatchEditDialog(QDialog):
-    """批量修改选中破幕记录属性弹窗（自动保护手工覆盖标记）。"""
+    """批量修改选中破幕记录弹窗（支持卡池/期数/物品/星级/UP 任意组合，自动标记手工保护）。"""
 
-    def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        state: AppState,
+        selected_count: int,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("批量修正选中记录（将标记手工覆盖保护）")
-        self.setMinimumWidth(380)
+        self.setWindowTitle(f"批量修改 {selected_count} 条破幕记录")
+        self.setMinimumWidth(440)
+        pal = state.palette
+        self.setStyleSheet(
+            f"QDialog {{ background-color: {pal.surface}; color: {pal.silver}; }}"
+            f"QLabel {{ color: {pal.silver}; font-size: 13px; }}"
+        )
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        hint = QLabel(
+            f"正在批量修改已选中的 {selected_count} 条记录（留空或保持原值的字段不会被改动；"
+            "提交后将自动标记手工覆盖保护，且支持一步撤销）。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
+        layout.addWidget(hint)
+
         form = QFormLayout()
+        form.setSpacing(10)
 
         self.pool_combo = ComboBox()
         self.pool_combo.addItem("（保持原卡池）", userData=None)
         for pt in ALL_POOL_TYPES:
             self.pool_combo.addItem(state.bundle.rules.pools[pt].display_name, userData=pt)
 
+        self.banner_combo = ComboBox()
+        self.banner_combo.addItem("（保持原卡池期数）", userData="KEEP")
+        for b in state.bundle.banners.banners:
+            self.banner_combo.addItem(f"{b.name} ({b.banner_id})", userData=b.banner_id)
+        self.banner_combo.addItem("清除期数标注 (null)", userData=None)
+
+        self.item_name_edit = LineEdit()
+        self.item_name_edit.setPlaceholderText("留空保持原名称（输入支持中英文图鉴自动补全）")
+        suggestions: list[str] = []
+        for item in state.bundle.items.items:
+            suggestions.append(item.name)
+            suggestions.extend(item.aliases)
+        completer = QCompleter(sorted(set(suggestions)), self.item_name_edit)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.item_name_edit.setCompleter(completer)
+
         self.rarity_combo = ComboBox()
         self.rarity_combo.addItem("（保持原星级）", userData=None)
-        self.rarity_combo.addItem("5★", userData=5)
-        self.rarity_combo.addItem("4★", userData=4)
-        self.rarity_combo.addItem("3★", userData=3)
+        self.rarity_combo.addItem("5★ 五星", userData=5)
+        self.rarity_combo.addItem("4★ 四星", userData=4)
+        self.rarity_combo.addItem("3★ 三星", userData=3)
 
         self.up_combo = ComboBox()
         self.up_combo.addItem("（保持原 UP 状态）", userData="KEEP")
@@ -71,10 +112,8 @@ class _BatchEditDialog(QDialog):
         self.up_combo.addItem("否（非 UP / 常驻）", userData=False)
         self.up_combo.addItem("清除（未标注）", userData=None)
 
-        self.item_name_edit = LineEdit()
-        self.item_name_edit.setPlaceholderText("留空保持原名称")
-
         form.addRow("卡池类型：", self.pool_combo)
+        form.addRow("卡池期数：", self.banner_combo)
         form.addRow("物品名称：", self.item_name_edit)
         form.addRow("稀有度：", self.rarity_combo)
         form.addRow("是否 UP：", self.up_combo)
@@ -83,6 +122,12 @@ class _BatchEditDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
+        if ok_btn is not None:
+            ok_btn.setText("应用批量修改")
+        if cancel_btn is not None:
+            cancel_btn.setText("取消")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -92,6 +137,9 @@ class _BatchEditDialog(QDialog):
         pool_val = self.pool_combo.currentData()
         if pool_val is not None:
             updates["pool_type"] = pool_val
+        banner_val = self.banner_combo.currentData()
+        if banner_val != "KEEP":
+            updates["banner_id"] = banner_val
         rarity_val = self.rarity_combo.currentData()
         if rarity_val is not None:
             updates["rarity"] = int(rarity_val)
@@ -112,13 +160,25 @@ class _BatchEditDialog(QDialog):
 
 
 class HistoryInterface(QScrollArea):
-    """v1.0 破幕明细页面：多维筛选、多选批量编辑/删除、期数幂等重算与原子一步撤销。"""
+    """v1.0 破幕明细页面：筛选搜索、复选框多选批量修改/删除、期数重算与原子一步撤销。"""
+
+    _COL_CHECK = 0
+    _COL_ID = 1
+    _COL_TIME = 2
+    _COL_POOL = 3
+    _COL_NAME = 4
+    _COL_ITEM_ID = 5
+    _COL_RARITY = 6
+    _COL_UP = 7
+    _COL_OVERRIDE = 8
+    _COL_SOURCE = 9
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("history_interface")
         self._state = state
         self._visible_records: list[GachaRecord] = []
+        self._populating_table = False
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -134,7 +194,7 @@ class HistoryInterface(QScrollArea):
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
 
-        # 筛选栏卡片
+        # 1. 多维筛选与关键词搜索栏卡片
         filter_card = QFrame()
         filter_card.setObjectName("VictoriaCard")
         filter_layout = QHBoxLayout(filter_card)
@@ -166,48 +226,94 @@ class HistoryInterface(QScrollArea):
             self.source_filter.addItem(src_label, userData=src_val)
         self.source_filter.currentIndexChanged.connect(self.refresh_table)
 
-        self.unknown_only_chk = CheckBox("仅看未映射 (unknown)")
+        self.search_edit = LineEdit()
+        self.search_edit.setPlaceholderText("搜索物品名 / 规范 ID / 期数…")
+        self.search_edit.setMinimumWidth(180)
+        self.search_edit.textChanged.connect(self.refresh_table)
+
+        self.unknown_only_chk = CheckBox("仅看未映射")
         self.unknown_only_chk.stateChanged.connect(self.refresh_table)
 
         filter_layout.addWidget(self.pool_filter)
         filter_layout.addWidget(self.rarity_filter)
         filter_layout.addWidget(self.source_filter)
+        filter_layout.addWidget(self.search_edit, 1)
         filter_layout.addWidget(self.unknown_only_chk)
-        filter_layout.addStretch(1)
         root.addWidget(filter_card)
 
-        # 批量操作与原子撤销工具栏
+        # 2. 多选勾选与批量修改/删除工具栏卡片
+        batch_card = QFrame()
+        batch_card.setObjectName("VictoriaCard")
+        batch_vbox = QVBoxLayout(batch_card)
+        batch_vbox.setContentsMargins(16, 10, 16, 10)
+        batch_vbox.setSpacing(8)
+
+        select_row = QHBoxLayout()
+        select_row.setSpacing(8)
+
+        self.select_all_btn = PushButton("全选当前筛选")
+        self.select_all_btn.clicked.connect(self.select_all_visible)
+
+        self.invert_select_btn = PushButton("反选")
+        self.invert_select_btn.clicked.connect(self.invert_visible_selection)
+
+        self.clear_select_btn = PushButton("清空勾选")
+        self.clear_select_btn.clicked.connect(self.clear_selection)
+
+        self.selected_badge_lbl = QLabel("已勾选 0 条")
+        self.selected_badge_lbl.setObjectName("SilverTagBadge")
+
+        self.count_lbl = QLabel("共 0 条记录")
+        self.count_lbl.setObjectName("MutedText")
+
+        select_row.addWidget(self.select_all_btn)
+        select_row.addWidget(self.invert_select_btn)
+        select_row.addWidget(self.clear_select_btn)
+        select_row.addWidget(self.selected_badge_lbl)
+        select_row.addStretch(1)
+        select_row.addWidget(self.count_lbl)
+
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
 
-        self.batch_edit_btn = PushButton("批量修正选中项")
+        self.batch_edit_btn = PrimaryPushButton("批量修改选中项")
         self.batch_edit_btn.clicked.connect(self._on_batch_edit)
 
-        self.batch_delete_btn = PushButton("删除选中项")
+        self.batch_delete_btn = PushButton("批量删除选中项")
         self.batch_delete_btn.clicked.connect(self._on_batch_delete)
 
-        self.recalc_btn = PrimaryPushButton("一键重算卡池期数")
+        self.recalc_btn = PushButton("一键重算卡池期数")
         self.recalc_btn.clicked.connect(self.recalculate_banners_action)
 
         self.undo_btn = PushButton("原子一步撤销")
         self.undo_btn.clicked.connect(self.undo_last_action)
-
-        self.count_lbl = QLabel("共 0 条记录")
-        self.count_lbl.setObjectName("MutedText")
 
         action_row.addWidget(self.batch_edit_btn)
         action_row.addWidget(self.batch_delete_btn)
         action_row.addWidget(self.recalc_btn)
         action_row.addWidget(self.undo_btn)
         action_row.addStretch(1)
-        action_row.addWidget(self.count_lbl)
-        root.addLayout(action_row)
 
-        # 明细数据表格
+        batch_vbox.addLayout(select_row)
+        batch_vbox.addLayout(action_row)
+        root.addWidget(batch_card)
+
+        # 3. 带独立勾选框列的多选明细表格
         self.table = TableWidget()
-        self.table.setColumnCount(9)
+        self.table.setColumnCount(10)
         self.table.setHorizontalHeaderLabels(
-            ["ID", "服务器时间", "卡池", "物品名称", "规范 ID", "星级", "UP", "手工保护", "来源"]
+            [
+                "选择",
+                "ID",
+                "服务器时间",
+                "卡池",
+                "物品名称",
+                "规范 ID",
+                "星级",
+                "UP",
+                "手工保护",
+                "来源",
+            ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -215,7 +321,12 @@ class HistoryInterface(QScrollArea):
         self.table.setMinimumHeight(420)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(self._COL_CHECK, QHeaderView.ResizeMode.Fixed)
+        self.table.setColumnWidth(self._COL_CHECK, 48)
+        header.setSectionResizeMode(self._COL_NAME, QHeaderView.ResizeMode.Stretch)
+
+        self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.itemSelectionChanged.connect(self._update_selection_indicators)
         root.addWidget(self.table, 1)
 
         self._state.data_refreshed.connect(self.refresh_table)
@@ -229,8 +340,74 @@ class HistoryInterface(QScrollArea):
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        self._update_selection_indicators()
+
+    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._populating_table:
+            return
+        if item.column() == self._COL_CHECK:
+            self._update_selection_indicators()
+
+    def set_row_checked(self, row: int, checked: bool) -> None:
+        """勾选或取消勾选指定表格行。"""
+        if not (0 <= row < self.table.rowCount()):
+            return
+        chk_item = self.table.item(row, self._COL_CHECK)
+        if chk_item is not None:
+            chk_item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+
+    def select_all_visible(self) -> int:
+        """一键勾选当前筛选出的全部记录，返回勾选数量。"""
+        self._populating_table = True
+        try:
+            for row in range(self.table.rowCount()):
+                self.set_row_checked(row, True)
+        finally:
+            self._populating_table = False
+        self._update_selection_indicators()
+        return len(self.checked_record_ids())
+
+    def invert_visible_selection(self) -> int:
+        """一键反选当前筛选出的全部记录，返回反选后勾选数量。"""
+        self._populating_table = True
+        try:
+            for row in range(self.table.rowCount()):
+                chk_item = self.table.item(row, self._COL_CHECK)
+                if chk_item is not None:
+                    is_checked = chk_item.checkState() == Qt.CheckState.Checked
+                    chk_item.setCheckState(
+                        Qt.CheckState.Unchecked if is_checked else Qt.CheckState.Checked
+                    )
+        finally:
+            self._populating_table = False
+        self._update_selection_indicators()
+        return len(self.checked_record_ids())
+
+    def clear_selection(self) -> None:
+        """清空所有复选框勾选与行高亮选中状态。"""
+        self._populating_table = True
+        try:
+            for row in range(self.table.rowCount()):
+                self.set_row_checked(row, False)
+            self.table.clearSelection()
+        finally:
+            self._populating_table = False
+        self._update_selection_indicators()
+
+    def checked_record_ids(self) -> list[int]:
+        """返回所有已勾选复选框对应的记录 ID 列表。"""
+        ids: list[int] = []
+        for row in range(min(self.table.rowCount(), len(self._visible_records))):
+            chk_item = self.table.item(row, self._COL_CHECK)
+            if chk_item is not None and chk_item.checkState() == Qt.CheckState.Checked:
+                ids.append(self._visible_records[row].id)
+        return ids
 
     def _selected_record_ids(self) -> list[int]:
+        """优先返回复选框勾选的记录 ID；若未勾选复选框则回退兼容 Ctrl/Shift 高亮多选行。"""
+        checked = self.checked_record_ids()
+        if checked:
+            return checked
         model = self.table.selectionModel()
         if model is None:
             return []
@@ -241,6 +418,33 @@ class HistoryInterface(QScrollArea):
                 ids.append(self._visible_records[row].id)
         return ids
 
+    def _update_selection_indicators(self) -> None:
+        checked_cnt = len(self.checked_record_ids())
+        effective_cnt = checked_cnt if checked_cnt > 0 else len(self._selected_record_ids())
+        if checked_cnt > 0:
+            self.selected_badge_lbl.setText(f"已勾选 {checked_cnt} 条")
+        elif effective_cnt > 0:
+            self.selected_badge_lbl.setText(f"已高亮 {effective_cnt} 条")
+        else:
+            self.selected_badge_lbl.setText("已勾选 0 条")
+
+        if effective_cnt > 0:
+            self.batch_edit_btn.setText(f"批量修改 ({effective_cnt})")
+            self.batch_delete_btn.setText(f"批量删除 ({effective_cnt})")
+        else:
+            self.batch_edit_btn.setText("批量修改选中项")
+            self.batch_delete_btn.setText("批量删除选中项")
+
+        pal = self._state.palette
+        if effective_cnt > 0:
+            self.batch_delete_btn.setStyleSheet(
+                f"PushButton {{ color: {pal.crimson}; background-color: {pal.surface_alt}; "
+                f"border: 1px solid {pal.crimson}; border-radius: 6px; "
+                "padding: 5px 14px; font-weight: 600; }"
+            )
+        else:
+            self.batch_delete_btn.setStyleSheet("")
+
     def refresh_table(self, *_: object) -> None:
         self._preview_banner.set_preview_visible(
             self._state.bundle.has_preview_data, self._state.palette
@@ -248,14 +452,20 @@ class HistoryInterface(QScrollArea):
         acct = self._state.current_account
         if acct is None or acct.id is None:
             self._visible_records = []
-            self.table.setRowCount(0)
+            self._populating_table = True
+            try:
+                self.table.setRowCount(0)
+            finally:
+                self._populating_table = False
             self.count_lbl.setText("暂无选中账号")
+            self._update_selection_indicators()
             return
 
         pool_val = cast(PoolType | None, self.pool_filter.currentData())
         rarity_val = cast(int | None, self.rarity_filter.currentData())
         source_val = cast(RecordSourceType | None, self.source_filter.currentData())
         only_unknown = self.unknown_only_chk.isChecked()
+        keyword = self.search_edit.text().strip().lower()
 
         records = self._state.db.list_records(
             acct.id,
@@ -264,30 +474,105 @@ class HistoryInterface(QScrollArea):
             source=source_val,
             only_unknown=only_unknown,
         )
+        if keyword:
+            records = [
+                r
+                for r in records
+                if keyword in r.item_name.lower()
+                or (r.item_id is not None and keyword in r.item_id.lower())
+                or (r.banner_id is not None and keyword in r.banner_id.lower())
+            ]
+
+        # 刷新时保留当前仍然可见的已勾选 ID，不打断用户连续多选筛选
+        previously_checked = set(self.checked_record_ids())
+
         # 页面最新记录排最前便于查阅
         self._visible_records = list(reversed(records))
-        self.table.setRowCount(len(self._visible_records))
-        self.count_lbl.setText(
-            f"共 {len(self._visible_records)} 条（时区：{acct.server_timezone}）"
-        )
+        self._populating_table = True
+        try:
+            self.table.setRowCount(len(self._visible_records))
+            self.count_lbl.setText(
+                f"共 {len(self._visible_records)} 条（时区：{acct.server_timezone}）"
+            )
 
-        for row_idx, rec in enumerate(self._visible_records):
-            pool_label = self._state.bundle.rules.pools[rec.pool_type].display_name
-            display_time = format_in_server_timezone(rec.pulled_at, acct.server_timezone)
-            up_str = "--" if rec.is_rate_up is None else ("UP" if rec.is_rate_up else "常驻")
-            values = [
-                str(rec.id),
-                display_time,
-                pool_label,
-                rec.item_name,
-                rec.item_id or "unknown",
-                f"{rec.rarity}★",
-                up_str,
-                "已锁定" if rec.is_manual_override else "-",
-                rec.source,
-            ]
-            for col_idx, txt in enumerate(values):
-                self.table.setItem(row_idx, col_idx, QTableWidgetItem(txt))
+            for row_idx, rec in enumerate(self._visible_records):
+                chk_item = QTableWidgetItem()
+                chk_item.setFlags(
+                    Qt.ItemFlag.ItemIsEnabled
+                    | Qt.ItemFlag.ItemIsUserCheckable
+                    | Qt.ItemFlag.ItemIsSelectable
+                )
+                chk_item.setCheckState(
+                    Qt.CheckState.Checked
+                    if rec.id in previously_checked
+                    else Qt.CheckState.Unchecked
+                )
+                self.table.setItem(row_idx, self._COL_CHECK, chk_item)
+
+                pool_label = self._state.bundle.rules.pools[rec.pool_type].display_name
+                display_time = format_in_server_timezone(rec.pulled_at, acct.server_timezone)
+                up_str = "--" if rec.is_rate_up is None else ("UP" if rec.is_rate_up else "常驻")
+                values = [
+                    str(rec.id),
+                    display_time,
+                    pool_label,
+                    rec.item_name,
+                    rec.item_id or "unknown",
+                    f"{rec.rarity}★",
+                    up_str,
+                    "已锁定" if rec.is_manual_override else "-",
+                    rec.source,
+                ]
+                for offset, txt in enumerate(values, start=1):
+                    self.table.setItem(row_idx, offset, QTableWidgetItem(txt))
+        finally:
+            self._populating_table = False
+
+        self._update_selection_indicators()
+
+    def apply_batch_edit(
+        self,
+        record_ids: Sequence[int],
+        updates: dict[str, Any],
+    ) -> int:
+        """事务化批量修改指定记录（自动标记手工覆盖保护与操作撤销快照）并全局刷新。"""
+        acct = self._state.current_account
+        if acct is None or acct.id is None or not record_ids or not updates:
+            return 0
+        try:
+            changed = self._state.db.batch_update_records(acct.id, record_ids, updates=updates)
+        except (DatabaseError, ValueError) as exc:
+            InfoBar.error(title="批量修改失败", content=str(exc), parent=self, duration=4500)
+            return 0
+        self.clear_selection()
+        self._state.refresh_current_data()
+        InfoBar.success(
+            title="批量修改成功",
+            content=f"已修改 {changed} 条记录（已自动开启手工覆盖保护，支持一步撤销）。",
+            parent=self,
+            duration=3000,
+        )
+        return changed
+
+    def apply_batch_delete(self, record_ids: Sequence[int]) -> int:
+        """事务化批量删除指定记录（自动保存撤销快照）并全局刷新。"""
+        acct = self._state.current_account
+        if acct is None or acct.id is None or not record_ids:
+            return 0
+        try:
+            deleted = self._state.db.batch_delete_records(acct.id, record_ids)
+        except DatabaseError as exc:
+            InfoBar.error(title="批量删除失败", content=str(exc), parent=self, duration=4500)
+            return 0
+        self.clear_selection()
+        self._state.refresh_current_data()
+        InfoBar.success(
+            title="已批量删除记录",
+            content=f"已删除 {deleted} 条记录，点击「原子一步撤销」可完整还原。",
+            parent=self,
+            duration=3500,
+        )
+        return deleted
 
     def _on_batch_edit(self) -> None:
         acct = self._state.current_account
@@ -295,26 +580,25 @@ class HistoryInterface(QScrollArea):
             return
         ids = self._selected_record_ids()
         if not ids:
-            InfoBar.warning(title="未选择记录", content="请在表格中选择至少一行记录。", parent=self)
+            InfoBar.warning(
+                title="请先勾选或选择记录",
+                content="请勾选表格左侧复选框（或按住 Ctrl/Shift 多选行）后再批量修改。",
+                parent=self,
+            )
             return
 
-        dlg = _BatchEditDialog(self._state, self)
+        dlg = _BatchEditDialog(self._state, len(ids), self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         updates = dlg.build_updates(self._state)
         if not updates:
+            InfoBar.info(
+                title="未变更任何字段",
+                content="所有属性均保持原值，未执行修改。",
+                parent=self,
+            )
             return
-        try:
-            changed = self._state.db.batch_update_records(acct.id, ids, updates=updates)
-        except DatabaseError as exc:
-            InfoBar.error(title="批量修正失败", content=str(exc), parent=self)
-            return
-        self._state.refresh_current_data()
-        InfoBar.success(
-            title="批量修正成功",
-            content=f"已修改 {changed} 条记录（自动标记手工覆盖保护，支持一步撤销）。",
-            parent=self,
-        )
+        self.apply_batch_edit(ids, updates)
 
     def _on_batch_delete(self) -> None:
         acct = self._state.current_account
@@ -322,15 +606,31 @@ class HistoryInterface(QScrollArea):
             return
         ids = self._selected_record_ids()
         if not ids:
-            InfoBar.warning(title="未选择记录", content="请在表格中选择要删除的记录。", parent=self)
+            InfoBar.warning(
+                title="请先勾选或选择记录",
+                content="请勾选表格左侧复选框（或按住 Ctrl/Shift 多选行）后再批量删除。",
+                parent=self,
+            )
             return
-        deleted = self._state.db.batch_delete_records(acct.id, ids)
-        self._state.refresh_current_data()
-        InfoBar.success(
-            title="已删除选中记录",
-            content=f"删除 {deleted} 条记录，点击「原子一步撤销」可完整还原。",
-            parent=self,
+
+        id_set = set(ids)
+        preview_names = [r.item_name for r in self._visible_records if r.id in id_set][:3]
+        preview_str = "、".join(preview_names)
+        if len(ids) > 3:
+            preview_str += f" 等 {len(ids)} 条"
+        reply = QMessageBox.question(
+            self,
+            "确认批量删除破幕记录",
+            (
+                f"确定要删除已选中的 {len(ids)} 条破幕记录吗？（{preview_str}）\n\n"
+                "提示：删除操作将写入撤销快照，如误删可立即点击「原子一步撤销」完整还原。"
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.apply_batch_delete(ids)
 
     def recalculate_banners_action(self) -> int:
         acct = self._state.current_account

@@ -19,6 +19,7 @@ from silver_palace.ui.scaling import (
     load_bootstrap_settings,
     save_bootstrap_settings,
 )
+from silver_palace.ui.win_icon import configure_windows_app_user_model_id, load_app_qicon
 
 
 def _repo_root() -> Path:
@@ -127,7 +128,7 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     radar_px = window.luck_page.radar_chart.grab()
     assert not radar_px.isNull() and radar_px.width() > 0
 
-    # 6. 手动补录 + 破幕明细页期数重算与原子一步撤销
+    # 6. 手动补录 + 破幕明细页勾选多选批量修改、批量删除、期数重算与原子一步撤销
     window.navigate_to("collector")
     window.collector_page.item_name_edit.setText("Cynthia II")
     assert window.collector_page.submit_manual_record() is True
@@ -136,6 +137,41 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     window.navigate_to("history")
     assert window.history_page.table.rowCount() == 11
     window.history_page.recalculate_banners_action()
+    assert window.history_page.undo_last_action() is True
+    assert window.state.current_summary.total_pulls == 10
+
+    # 验证多选勾选栏：全选 / 反选 / 关键词搜索 / 单行勾选计数联动
+    assert window.history_page.select_all_visible() == 10
+    assert "已勾选 10 条" in window.history_page.selected_badge_lbl.text()
+    assert window.history_page.invert_visible_selection() == 0
+    window.history_page.search_edit.setText("银币")
+    assert window.history_page.table.rowCount() == 2
+    window.history_page.search_edit.clear()
+    assert window.history_page.table.rowCount() == 10
+
+    # 勾选前 2 条记录执行批量修改 -> 校验自动手工保护 -> 原子撤销还原
+    window.history_page.set_row_checked(0, True)
+    window.history_page.set_row_checked(1, True)
+    target_ids = window.history_page.checked_record_ids()
+    assert len(target_ids) == 2
+    assert "批量修改 (2)" in window.history_page.batch_edit_btn.text()
+    assert "批量删除 (2)" in window.history_page.batch_delete_btn.text()
+
+    changed = window.history_page.apply_batch_edit(
+        target_ids, {"item_name": "灰姑娘", "item_id": "char_ashley", "rarity": 5}
+    )
+    assert changed == 2
+    assert window.state.current_account is not None and window.state.current_account.id is not None
+    edited_rows = window.state.db.get_records_by_ids(window.state.current_account.id, target_ids)
+    assert all(r.item_name == "灰姑娘" and r.is_manual_override for r in edited_rows)
+    assert window.history_page.undo_last_action() is True
+
+    # 再次勾选 2 条执行批量删除 -> 10 条变 8 条 -> 原子一步撤销恢复 10 条
+    window.history_page.set_row_checked(0, True)
+    window.history_page.set_row_checked(1, True)
+    del_ids = window.history_page.checked_record_ids()
+    assert window.history_page.apply_batch_delete(del_ids) == 2
+    assert window.state.current_summary.total_pulls == 8
     assert window.history_page.undo_last_action() is True
     assert window.state.current_summary.total_pulls == 10
 
@@ -179,6 +215,20 @@ def test_module_cli_smoke_test_mode_exits_cleanly(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_windows_taskbar_app_id_and_multi_size_icon_loader(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    """验证 Windows AppUserModelID 注册与多尺寸 .ico/.png 图标加载有效。"""
+    _ = qtbot
+    paths = AppPaths.create(project_root=_repo_root(), data_dir=tmp_path / "ico_data")
+    icon = load_app_qicon(paths)
+    assert not icon.isNull()
+    assert len(icon.availableSizes()) >= 1
+    if sys.platform == "win32":
+        assert configure_windows_app_user_model_id() is True
 
 
 @pytest.mark.parametrize("scale_str", ["1.0", "1.25", "1.5", "2.0"])
