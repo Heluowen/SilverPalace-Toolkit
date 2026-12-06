@@ -1,10 +1,38 @@
 {
   "schema_version": "1.0",
   "data_status": "preview",
-  "source": "2026-12-05 公测前瞻特别节目（待 2026-12-14 实机校准）",
+  "source": "《白银之城》公测前瞻 & Silver Palace Wiki 角色/动机卡图鉴（待 2026-12-14 实机校准）",
   "verified_at": null,
-  "content_hash": "sha256:5292f2d3bafee123730a276c5edcfd821c6b6b2031ad19b6133c4d9c3dd6b4eb",
+  "content_hash": "sha256:d704e2b6fc28f095592538f02b715bb93ae7b460900f59e9aa509b1dd14b8201",
   "items": [
+    {
+      "item_id": "char_ashley",
+      "name": "灰姑娘",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Ashley",
+        "Cinderella",
+        "Cinderella (Ashley)",
+        "艾什莉",
+        "灰姑娘·凶手"
+      ],
+      "icon_id": "char_ashley.webp",
+      "is_limited": true
+    },
+    {
+      "item_id": "char_red_rose",
+      "name": "红蔷薇",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Red Rose",
+        "红蔷薇·舞者",
+        "紅薔薇"
+      ],
+      "icon_id": "char_red_rose.webp",
+      "is_limited": true
+    },
     {
       "item_id": "char_cynthia_ii",
       "name": "馨西亚二世",
@@ -13,10 +41,572 @@
       "aliases": [
         "Cynthia II",
         "馨西亚",
-        "Cynthia"
+        "Cynthia",
+        "馨西亚二世·千金"
       ],
-      "icon_id": "char_cynthia_ii.png",
+      "icon_id": "char_cynthia_ii.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_detective",
+      "name": "侦探",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Detective",
+        "The Detective",
+        "Hugin",
+        "Munin",
+        "主角"
+      ],
+      "icon_id": "char_detective.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_gratia",
+      "name": "格拉提亚",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Gratia",
+        "格蕾莎"
+      ],
+      "icon_id": "char_gratia.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_rex",
+      "name": "雷克斯",
+      "item_type": "character",
+      "rarity": 5,
+      "aliases": [
+        "Rex"
+      ],
+      "icon_id": "char_rex.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_alf",
+      "name": "阿芙",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Alf",
+        "Aff",
+        "女仆49号"
+      ],
+      "icon_id": "char_alf.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_argos",
+      "name": "尔阁",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Argos",
+        "Erge",
+        "尔阁·酒保"
+      ],
+      "icon_id": "char_argos.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_lorin",
+      "name": "洛琳",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Lorin"
+      ],
+      "icon_id": "char_lorin.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_firtho",
+      "name": "菲斯",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Firtho",
+        "菲索",
+        "菲斯·招待"
+      ],
+      "icon_id": "char_firtho.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_bentham",
+      "name": "边沁",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Bentham"
+      ],
+      "icon_id": "char_bentham.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_grimm",
+      "name": "格林",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Grimm"
+      ],
+      "icon_id": "char_grimm.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "char_gucia",
+      "name": "古西亚",
+      "item_type": "character",
+      "rarity": 4,
+      "aliases": [
+        "Gucia"
+      ],
+      "icon_id": "char_gucia.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12052002",
+      "name": "焚尽灰姑娘之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Cinderella Mystery"
+      ],
+      "icon_id": "motive_12052002.webp",
       "is_limited": true
+    },
+    {
+      "item_id": "motive_12056001",
+      "name": "午间梦之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Daydream Mystery"
+      ],
+      "icon_id": "motive_12056001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12056002",
+      "name": "睡美人之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Sleeping Beauty Mystery"
+      ],
+      "icon_id": "motive_12056002.webp",
+      "is_limited": true
+    },
+    {
+      "item_id": "motive_12054001",
+      "name": "海的女儿之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Little Mermaid Mystery"
+      ],
+      "icon_id": "motive_12054001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12055001",
+      "name": "血浴之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Bloodbath Mystery"
+      ],
+      "icon_id": "motive_12055001.webp",
+      "is_limited": true
+    },
+    {
+      "item_id": "motive_12053001",
+      "name": "燃石之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Burning Stone Mystery"
+      ],
+      "icon_id": "motive_12053001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12052001",
+      "name": "骑士精神之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Chivalry Mystery"
+      ],
+      "icon_id": "motive_12052001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12051001",
+      "name": "二重身之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Doppelganger Mystery"
+      ],
+      "icon_id": "motive_12051001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12051002",
+      "name": "法令之谜",
+      "item_type": "motive",
+      "rarity": 5,
+      "aliases": [
+        "The Ordinance Mystery"
+      ],
+      "icon_id": "motive_12051002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041001",
+      "name": "求知欲之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Curiosity Mystery"
+      ],
+      "icon_id": "motive_12041001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041002",
+      "name": "清明之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Lucidity Mystery"
+      ],
+      "icon_id": "motive_12041002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041003",
+      "name": "清明之谜·异版",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Lucidity Mystery (Alt)"
+      ],
+      "icon_id": "motive_12041003.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041004",
+      "name": "苦茶之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Bitter Tea Mystery"
+      ],
+      "icon_id": "motive_12041004.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041005",
+      "name": "失窃白银之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Stolen Silver Mystery"
+      ],
+      "icon_id": "motive_12041005.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12041006",
+      "name": "苦茶之谜·异版",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Bitter Tea Mystery (Alt)"
+      ],
+      "icon_id": "motive_12041006.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12042001",
+      "name": "心率之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Heart Rate Mystery"
+      ],
+      "icon_id": "motive_12042001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12042002",
+      "name": "形式主义之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Formalism Mystery"
+      ],
+      "icon_id": "motive_12042002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12042003",
+      "name": "狂野三重奏之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Wild Trio Mystery"
+      ],
+      "icon_id": "motive_12042003.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12042004",
+      "name": "复苏之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Resurrection Mystery"
+      ],
+      "icon_id": "motive_12042004.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12043001",
+      "name": "事务所之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Office Mystery"
+      ],
+      "icon_id": "motive_12043001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12043002",
+      "name": "机械造物之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Mechanical Creations Mystery"
+      ],
+      "icon_id": "motive_12043002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12044001",
+      "name": "繁荣之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Prosperity Mystery"
+      ],
+      "icon_id": "motive_12044001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12045001",
+      "name": "象牙塔之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Ivory Tower Mystery"
+      ],
+      "icon_id": "motive_12045001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12045002",
+      "name": "伪成人之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Would-Be Adults Mystery"
+      ],
+      "icon_id": "motive_12045002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12045003",
+      "name": "细密针脚之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Fine Stitches Mystery"
+      ],
+      "icon_id": "motive_12045003.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12046001",
+      "name": "表里不一之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Duplicity Mystery"
+      ],
+      "icon_id": "motive_12046001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12046002",
+      "name": "闪光灯之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Flashbulb Mystery"
+      ],
+      "icon_id": "motive_12046002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12046003",
+      "name": "庆典饮品之谜",
+      "item_type": "motive",
+      "rarity": 4,
+      "aliases": [
+        "The Festival Drinks Mystery"
+      ],
+      "icon_id": "motive_12046003.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12031001",
+      "name": "银币之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Coin Mystery"
+      ],
+      "icon_id": "motive_12031001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12031002",
+      "name": "咆哮之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Bellowing Mystery"
+      ],
+      "icon_id": "motive_12031002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12032001",
+      "name": "富饶之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Richness Mystery"
+      ],
+      "icon_id": "motive_12032001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12032002",
+      "name": "钳夹之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Pincers Mystery"
+      ],
+      "icon_id": "motive_12032002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12033001",
+      "name": "畸变之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Aberrant Mystery"
+      ],
+      "icon_id": "motive_12033001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12033002",
+      "name": "狂飙之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Furious Speed Mystery"
+      ],
+      "icon_id": "motive_12033002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12034001",
+      "name": "庇护之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Protection Mystery"
+      ],
+      "icon_id": "motive_12034001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12034002",
+      "name": "柔歌之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Soft Songs Mystery"
+      ],
+      "icon_id": "motive_12034002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12035001",
+      "name": "子弹之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Bullet Mystery"
+      ],
+      "icon_id": "motive_12035001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12035002",
+      "name": "刃风之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Blade Wind Mystery"
+      ],
+      "icon_id": "motive_12035002.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12036001",
+      "name": "愚妄之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Fatuity Mystery"
+      ],
+      "icon_id": "motive_12036001.webp",
+      "is_limited": false
+    },
+    {
+      "item_id": "motive_12036002",
+      "name": "馥郁之谜",
+      "item_type": "motive",
+      "rarity": 3,
+      "aliases": [
+        "The Rich Fragrance Mystery"
+      ],
+      "icon_id": "motive_12036002.webp",
+      "is_limited": false
     },
     {
       "item_id": "char_arthur_silver",
@@ -27,7 +617,7 @@
         "Arthur Silver",
         "亚瑟"
       ],
-      "icon_id": "char_arthur_silver.png",
+      "icon_id": "char_detective.webp",
       "is_limited": true
     },
     {
@@ -39,31 +629,7 @@
         "Victoria Ash",
         "维多利亚"
       ],
-      "icon_id": "char_victoria_ash.png",
-      "is_limited": false
-    },
-    {
-      "item_id": "char_edgar_fog",
-      "name": "埃德加·雾钟",
-      "item_type": "character",
-      "rarity": 5,
-      "aliases": [
-        "Edgar Fog",
-        "埃德加"
-      ],
-      "icon_id": "char_edgar_fog.png",
-      "is_limited": false
-    },
-    {
-      "item_id": "char_clara_brass",
-      "name": "克拉拉·黄铜",
-      "item_type": "character",
-      "rarity": 5,
-      "aliases": [
-        "Clara Brass",
-        "克拉拉"
-      ],
-      "icon_id": "char_clara_brass.png",
+      "icon_id": "char_gratia.webp",
       "is_limited": false
     },
     {
@@ -75,7 +641,7 @@
         "Iris Lantern",
         "艾莉丝"
       ],
-      "icon_id": "char_iris_lantern.png",
+      "icon_id": "char_alf.webp",
       "is_limited": false
     },
     {
@@ -87,19 +653,7 @@
         "Oliver Quill",
         "奥利弗"
       ],
-      "icon_id": "char_oliver_quill.png",
-      "is_limited": false
-    },
-    {
-      "item_id": "char_nora_steam",
-      "name": "诺拉·蒸汽",
-      "item_type": "character",
-      "rarity": 4,
-      "aliases": [
-        "Nora Steam",
-        "诺拉"
-      ],
-      "icon_id": "char_nora_steam.png",
+      "icon_id": "char_argos.webp",
       "is_limited": false
     },
     {
@@ -110,30 +664,8 @@
       "aliases": [
         "Clockwork Oath"
       ],
-      "icon_id": "motive_clockwork_oath.png",
+      "icon_id": "motive_12052002.webp",
       "is_limited": true
-    },
-    {
-      "item_id": "motive_crimson_lens",
-      "name": "绯红镜片",
-      "item_type": "motive",
-      "rarity": 5,
-      "aliases": [
-        "Crimson Lens"
-      ],
-      "icon_id": "motive_crimson_lens.png",
-      "is_limited": false
-    },
-    {
-      "item_id": "motive_silver_folio",
-      "name": "银灰卷宗",
-      "item_type": "motive",
-      "rarity": 5,
-      "aliases": [
-        "Silver Folio"
-      ],
-      "icon_id": "motive_silver_folio.png",
-      "is_limited": false
     },
     {
       "item_id": "motive_brass_compass",
@@ -143,7 +675,7 @@
       "aliases": [
         "Brass Compass"
       ],
-      "icon_id": "motive_brass_compass.png",
+      "icon_id": "motive_12041001.webp",
       "is_limited": false
     },
     {
@@ -154,7 +686,7 @@
       "aliases": [
         "Amber Monocle"
       ],
-      "icon_id": "motive_amber_monocle.png",
+      "icon_id": "motive_12043001.webp",
       "is_limited": false
     },
     {
@@ -165,7 +697,7 @@
       "aliases": [
         "Gaslight Memo"
       ],
-      "icon_id": "motive_gaslight_memo.png",
+      "icon_id": "motive_12031001.webp",
       "is_limited": false
     },
     {
@@ -176,7 +708,7 @@
       "aliases": [
         "Iron Key"
       ],
-      "icon_id": "motive_iron_key.png",
+      "icon_id": "motive_12035001.webp",
       "is_limited": false
     },
     {
@@ -187,7 +719,7 @@
       "aliases": [
         "Velvet Glove"
       ],
-      "icon_id": "motive_velvet_glove.png",
+      "icon_id": "motive_12036002.webp",
       "is_limited": false
     }
   ]

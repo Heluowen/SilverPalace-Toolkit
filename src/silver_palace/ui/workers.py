@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, Signal
 
 from silver_palace.config_loader import ApiProfileConfig, ConfigBundle, ItemsConfig, RulesConfig
 from silver_palace.gacha.collectors.base import CollectorProgress
+from silver_palace.gacha.collectors.cache_extractor import extract_url_from_cache
 from silver_palace.gacha.collectors.http_collector import HttpGachaCollector
 from silver_palace.gacha.luck_engine import DEFAULT_SIMULATIONS, LuckReport, evaluate_luck
 from silver_palace.gacha.stats import AccountGachaSummary
@@ -152,6 +154,71 @@ class HttpCollectWorker(QThread):
                     str(exc), extra_keys=self._profile.url_extraction.redact_query_keys
                 )
             )
+            return
+        self.finished_records.emit(records)
+
+    def _on_progress(self, event: CollectorProgress) -> None:
+        self.progress.emit(event)
+
+
+class CacheSyncWorker(QThread):
+    """后台一步完成「只读拷贝本地缓存提取授权 URL -> 受限白名单分页拉取」，凭据零落盘。"""
+
+    progress = Signal(object)
+    source_matched = Signal(str, str)
+    finished_records = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        api_profile: ApiProfileConfig,
+        game_root: Path,
+        temp_root: Path,
+        items_config: ItemsConfig | None,
+        server_timezone: str = DEFAULT_SERVER_TIMEZONE,
+        uid: str = "",
+        region: str = "cn",
+        pool_types: Sequence[PoolType] = ALL_POOL_TYPES,
+        existing_remote_ids: Sequence[str] = (),
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._profile = api_profile
+        self._game_root = game_root
+        self._temp_root = temp_root
+        self._items_config = items_config
+        self._server_timezone = server_timezone
+        self._uid = uid
+        self._region = region
+        self._pool_types = tuple(pool_types)
+        self._existing_remotes = tuple(existing_remote_ids)
+
+    def run(self) -> None:
+        redact_keys = self._profile.url_extraction.redact_query_keys
+        try:
+            extracted = extract_url_from_cache(
+                self._profile,
+                game_root=self._game_root,
+                temp_root=self._temp_root,
+                include_heuristics=True,
+            )
+            self.source_matched.emit(extracted.source_label, extracted.redacted_url)
+
+            collector = HttpGachaCollector(
+                api_profile=self._profile,
+                auth_url=extracted.auth_url,
+                pool_types=self._pool_types,
+                items_config=self._items_config,
+                server_timezone=self._server_timezone,
+                uid=self._uid,
+                region=self._region,
+                source="http_cache",
+                existing_remote_ids=self._existing_remotes,
+            )
+            records: list[GachaRecordInput] = collector.collect(on_progress=self._on_progress)
+        except Exception as exc:
+            self.failed.emit(redact_sensitive_text(str(exc), extra_keys=redact_keys))
             return
         self.finished_records.emit(records)
 

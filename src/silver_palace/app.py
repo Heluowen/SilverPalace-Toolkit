@@ -6,6 +6,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from silver_palace import APP_NAME
@@ -66,6 +67,9 @@ def launch_desktop_app(
     if not isinstance(app, QApplication):
         app = QApplication(filtered_qt_args)
     app.setApplicationName(APP_NAME)
+    icon_png = paths.bundled_icons_dir / "app_icon.png"
+    if icon_png.is_file():
+        app.setWindowIcon(QIcon(str(icon_png)))
 
     try:
         window = create_main_window(

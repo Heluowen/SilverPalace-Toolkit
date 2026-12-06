@@ -86,13 +86,27 @@ def test_default_config_bundle_loads_and_flags_preview(tmp_path: Path) -> None:
     assert bundle.rules.pools["limited_drama"].hard_pity == 100
     assert bundle.rules.pools["debut_drama"].max_pulls == 50
     assert bundle.rules_hash.startswith("sha256:")
-    # 内置目录默认未打包美术资源时，缺图标应记录 warning 并降级占位图而不崩溃
-    assert len(bundle.warnings) > 0
+    # 内置全部 13 位真实角色 + 40 张动机卡图标已打包，校验零缺图告警
+    assert len(bundle.items.items) >= 53
+    assert bundle.warnings == ()
+
+    # 应用专属液银火漆图标就位
+    assert (paths.bundled_icons_dir / "app_icon.png").is_file()
+    assert (paths.bundled_assets_dir / "app_icon.ico").is_file()
 
     registry = IconRegistry(paths)
-    img, used_placeholder = registry.load_icon("char_cynthia_ii.png", label="馨西亚二世", rarity=5)
-    assert used_placeholder is True
-    assert img.size == (128, 128)
+    real_img, used_placeholder = registry.load_icon(
+        "char_cynthia_ii.webp", label="馨西亚二世", rarity=5
+    )
+    assert used_placeholder is False
+    assert real_img.size == (128, 128)
+
+    # 缺失图标时依然优雅降级为内置占位图而不崩溃
+    fallback_img, fallback_flag = registry.load_icon(
+        "nonexistent_missing_icon.png", label="未知角色", rarity=5
+    )
+    assert fallback_flag is True
+    assert fallback_img.size == (128, 128)
 
 
 def test_rules_schema_rejects_invalid_probabilities_and_pity(tmp_path: Path) -> None:

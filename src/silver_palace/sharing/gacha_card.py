@@ -27,17 +27,17 @@ MAX_OUTPUT_HEIGHT: Final[int] = 4800
 MAX_ROSTER_ITEMS: Final[int] = 24
 MAX_TIMELINE_EVENTS: Final[int] = 15
 
-# 维多利亚雾都银金配色（PLAN.md v2.1）
-BG_COLOR: Final[tuple[int, int, int]] = (13, 16, 23)  # #0D1017 雾都曜石
-CARD_BG: Final[tuple[int, int, int]] = (21, 27, 38)  # #151B26 表面
-CARD_BORDER: Final[tuple[int, int, int]] = (42, 52, 72)  # 卡片描边
-GOLD_COLOR: Final[tuple[int, int, int]] = (212, 175, 55)  # #D4AF37 黄铜金
-SILVER_TEXT: Final[tuple[int, int, int]] = (203, 213, 225)  # #CBD5E1 锻银主文字
-MUTED_TEXT: Final[tuple[int, int, int]] = (148, 163, 184)  # 次要文字
-CRIMSON_COLOR: Final[tuple[int, int, int]] = (225, 29, 72)  # #E11D48 绯红蔷薇
-EMERALD_COLOR: Final[tuple[int, int, int]] = (16, 185, 129)  # 翡翠绿（早出）
-PURPLE_COLOR: Final[tuple[int, int, int]] = (168, 128, 224)  # 雾紫（四星）
-TRACK_BG: Final[tuple[int, int, int]] = (30, 39, 56)
+# 《白银之城》液态白银 × 雾都午夜蓝 × 绯红火漆配色
+BG_COLOR: Final[tuple[int, int, int]] = (11, 17, 28)  # #0B111C 雾都午夜蓝
+CARD_BG: Final[tuple[int, int, int]] = (18, 28, 45)  # #121C2D 液银深蓝卡片
+CARD_BORDER: Final[tuple[int, int, int]] = (38, 59, 87)  # #263B57 霜银蓝描边
+GOLD_COLOR: Final[tuple[int, int, int]] = (116, 182, 232)  # #74B6E8 液态银蓝主高光
+SILVER_TEXT: Final[tuple[int, int, int]] = (234, 241, 248)  # #EAF1F8 月光银白主文字
+MUTED_TEXT: Final[tuple[int, int, int]] = (139, 162, 190)  # #8BA2BE 霜银次文字
+CRIMSON_COLOR: Final[tuple[int, int, int]] = (217, 83, 103)  # #D95367 绯红火漆印章
+EMERALD_COLOR: Final[tuple[int, int, int]] = (76, 201, 164)  # #4CC9A4 翡翠早金
+PURPLE_COLOR: Final[tuple[int, int, int]] = (169, 146, 235)  # #A992EB 雾紫四星
+TRACK_BG: Final[tuple[int, int, int]] = (27, 41, 64)
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 FontType = ImageFont.FreeTypeFont | ImageFont.ImageFont
@@ -204,7 +204,7 @@ def _draw_radar_chart(
 
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     ov_draw = ImageDraw.Draw(overlay, "RGBA")
-    ov_draw.polygon(data_pts, fill=(212, 175, 55, 76), outline=(*GOLD_COLOR, 255), width=3 * scale)
+    ov_draw.polygon(data_pts, fill=(*GOLD_COLOR, 72), outline=(*GOLD_COLOR, 255), width=3 * scale)
     canvas.alpha_composite(overlay)
 
     for px, py in data_pts:
@@ -359,7 +359,7 @@ def render_gacha_dossier(
         draw.rounded_rectangle(
             (bx1, by1, bx2, by2),
             radius=10 * s,
-            fill=(46, 41, 26, 255),
+            fill=(20, 35, 56, 255),
             outline=(*GOLD_COLOR, 255),
             width=2 * s,
         )

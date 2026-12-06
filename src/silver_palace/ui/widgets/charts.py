@@ -28,7 +28,8 @@ class RarityPieChart(QWidget):
         self._count_5 = 0
         self._count_4 = 0
         self._count_3 = 0
-        self.setMinimumSize(280, 200)
+        self.setMinimumWidth(280)
+        self.setFixedHeight(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_palette(self, palette: VictoriaPalette) -> None:
@@ -161,7 +162,8 @@ class PityHistogramChart(QWidget):
         self._palette = palette
         self._hard_pity = 100
         self._bins: list[tuple[str, int, str]] = []
-        self.setMinimumSize(300, 200)
+        self.setMinimumWidth(300)
+        self.setFixedHeight(220)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_palette(self, palette: VictoriaPalette) -> None:
@@ -250,7 +252,7 @@ class PityHistogramChart(QWidget):
 
         color_lookup = {
             "emerald": QColor(pal.emerald),
-            "gold": QColor(pal.gold),
+            "gold": QColor(pal.accent),
             "crimson": QColor(pal.crimson),
         }
         n_bins = len(self._bins)
@@ -300,7 +302,8 @@ class LuckRadarChart(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._report: LuckReport | None = None
-        self.setMinimumSize(320, 250)
+        self.setMinimumWidth(320)
+        self.setFixedHeight(260)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
     def set_palette(self, palette: VictoriaPalette) -> None:
@@ -361,16 +364,16 @@ class LuckRadarChart(QWidget):
                 r = radius * (val / 100.0)
                 pts.append(QPointF(cx + r * math.cos(a), cy + r * math.sin(a)))
 
-            fill_color = QColor(pal.gold)
-            fill_color.setAlpha(72)
+            fill_color = QColor(pal.accent)
+            fill_color.setAlpha(68)
             painter.setBrush(QBrush(fill_color))
-            painter.setPen(QPen(QColor(pal.gold), 2.2))
+            painter.setPen(QPen(QColor(pal.accent), 2.2))
             painter.drawPolygon(QPolygonF(pts))
 
             painter.setBrush(QColor(pal.gold))
-            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setPen(QPen(QColor(pal.accent), 1.2))
             for pt in pts:
-                painter.drawEllipse(pt, 3.8, 3.8)
+                painter.drawEllipse(pt, 4.0, 4.0)
 
         # 四向精准防重叠标签
         label_font = QFont(self.font())

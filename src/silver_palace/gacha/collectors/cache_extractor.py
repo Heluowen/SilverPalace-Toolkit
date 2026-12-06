@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import tempfile
 import uuid
@@ -12,9 +13,37 @@ from urllib.parse import urlparse
 
 from silver_palace.config_loader import ApiProfileConfig
 from silver_palace.models.schema import redact_sensitive_text
-from silver_palace.paths import PathSecurityError, ensure_within_root, reject_unsafe_path
+from silver_palace.paths import (
+    PathSecurityError,
+    ensure_within_root,
+    is_link_or_junction,
+    reject_unsafe_path,
+)
 
 logger = logging.getLogger(__name__)
+
+# 常见 UE5 / Chromium Embedded (CEF / WebView2) 抽卡页面缓存与日志文件名特征
+DEFAULT_CACHE_FILENAMES: tuple[str, ...] = ("data_2", "data_3", "data_1")
+DEFAULT_CACHE_SUBDIRS: tuple[str, ...] = (
+    "webCaches",
+    "WebCache",
+    "Cache_Data",
+    "Cache",
+    "Saved/Logs",
+    "Logs",
+)
+MAX_DISCOVERY_DEPTH: int = 6
+MAX_DISCOVERY_FILES: int = 32
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredCacheFile:
+    """本地离线探测到的候选缓存/日志文件元数据（不含任何内容或凭据）。"""
+
+    path: Path
+    relative_label: str
+    size_bytes: int
+    mtime: float
 
 
 class CollectorDisabledError(RuntimeError):
@@ -110,11 +139,122 @@ def _scan_latest_valid_url(
     return None
 
 
+def discover_candidate_cache_files(
+    game_root: Path,
+    api_profile: ApiProfileConfig,
+    *,
+    include_heuristics: bool = False,
+) -> list[DiscoveredCacheFile]:
+    """安全发现游戏目录（或单个缓存文件）下的候选 WebView 缓存 / 日志文件（按最新修改倒序）。
+
+    严格执行 UNC 拦截、符号链接/Junction 拦截与根目录约束；绝不读取文件内容或凭据。
+    """
+    try:
+        safe_target = reject_unsafe_path(game_root, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise CacheExtractionError(f"目标路径不安全：{exc}") from exc
+
+    if safe_target.is_file():
+        st = safe_target.stat()
+        return [
+            DiscoveredCacheFile(
+                path=safe_target,
+                relative_label=safe_target.name,
+                size_bytes=st.st_size,
+                mtime=st.st_mtime,
+            )
+        ]
+
+    if not safe_target.is_dir():
+        raise CacheExtractionError("指定的游戏根目录不存在或既不是目录也不是文件。")
+
+    redact_keys = api_profile.url_extraction.redact_query_keys
+    seen: set[Path] = set()
+    found: list[DiscoveredCacheFile] = []
+
+    def _add_file(file_path: Path, label: str) -> None:
+        resolved = file_path.resolve()
+        if resolved in seen or not resolved.is_file():
+            return
+        seen.add(resolved)
+        try:
+            st = resolved.stat()
+        except OSError:
+            return
+        if st.st_size <= 0:
+            return
+        found.append(
+            DiscoveredCacheFile(
+                path=resolved,
+                relative_label=label,
+                size_bytes=st.st_size,
+                mtime=st.st_mtime,
+            )
+        )
+
+    # 1. 优先采信 api_profile.json 中显式声明的缓存与日志相对路径
+    candidate_rels = [
+        *api_profile.cache_discovery.log_relative_paths,
+        *api_profile.cache_discovery.webview_cache_relative_paths,
+    ]
+    for rel_path in candidate_rels:
+        try:
+            src_file = ensure_within_root(safe_target, rel_path)
+        except PathSecurityError as exc:
+            logger.warning(
+                "跳过不安全缓存路径配置：%s", redact_sensitive_text(str(exc), redact_keys)
+            )
+            continue
+        if src_file.is_file():
+            _add_file(src_file, rel_path)
+
+    # 2. 可选受限启发式扫描常见 Chromium/WebView2 缓存 (data_2/data_3) 与 UE5 日志 (.log)
+    if include_heuristics:
+        base_depth = len(safe_target.parts)
+        for cur_root, dirnames, filenames in os.walk(safe_target, followlinks=False):
+            cur_path = Path(cur_root)
+            depth = len(cur_path.parts) - base_depth
+            if depth >= MAX_DISCOVERY_DEPTH:
+                dirnames[:] = []
+            else:
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if not d.startswith(".") and not is_link_or_junction(cur_path / d)
+                ]
+
+            for fname in filenames:
+                if len(found) >= MAX_DISCOVERY_FILES:
+                    break
+                lower = fname.lower()
+                is_cache_bin = lower in DEFAULT_CACHE_FILENAMES
+                is_log_file = lower.endswith(".log") and (
+                    "log" in cur_path.name.lower() or "saved" in str(cur_path).lower()
+                )
+                if not (is_cache_bin or is_log_file):
+                    continue
+                candidate = cur_path / fname
+                if is_link_or_junction(candidate):
+                    continue
+                try:
+                    safe_file = ensure_within_root(safe_target, candidate.relative_to(safe_target))
+                except (PathSecurityError, ValueError):
+                    continue
+                rel_label = safe_file.relative_to(safe_target).as_posix()
+                _add_file(safe_file, rel_label)
+            if len(found) >= MAX_DISCOVERY_FILES:
+                break
+
+    found.sort(key=lambda item: item.mtime, reverse=True)
+    return found
+
+
 def extract_url_from_cache(
     api_profile: ApiProfileConfig,
     *,
     game_root: Path,
     temp_root: Path | None = None,
+    include_heuristics: bool = False,
 ) -> CacheExtractionResult:
     """防文件锁只读拷贝本地日志/WebView 缓存并反向提取最新授权 URL，结束立即销毁临时副本。"""
     if not api_profile.enabled:
@@ -123,20 +263,16 @@ def extract_url_from_cache(
             "待 2026-12-14 公测实机核验合规后再通过配置启用。"
         )
 
-    try:
-        safe_game_root = reject_unsafe_path(game_root, allow_missing=False).resolve()
-    except PathSecurityError as exc:
-        raise CacheExtractionError(f"游戏根目录路径不安全：{exc}") from exc
-
-    if not safe_game_root.is_dir():
-        raise CacheExtractionError("指定的游戏根目录不存在或不是目录。")
-
     candidate_rels = [
         *api_profile.cache_discovery.log_relative_paths,
         *api_profile.cache_discovery.webview_cache_relative_paths,
     ]
-    if not candidate_rels:
+    if not candidate_rels and not include_heuristics and not game_root.is_file():
         raise CacheExtractionError("api_profile.json 中未配置任何缓存或日志相对路径。")
+
+    discovered = discover_candidate_cache_files(
+        game_root, api_profile, include_heuristics=include_heuristics
+    )
 
     if temp_root is not None:
         safe_temp_parent = reject_unsafe_path(temp_root, allow_missing=True).resolve()
@@ -147,21 +283,10 @@ def extract_url_from_cache(
     redact_keys = api_profile.url_extraction.redact_query_keys
     max_scan = api_profile.cache_discovery.max_scan_bytes
 
-    for rel_path in candidate_rels:
-        try:
-            src_file = ensure_within_root(safe_game_root, rel_path)
-        except PathSecurityError as exc:
-            logger.warning(
-                "跳过不安全缓存路径配置：%s", redact_sensitive_text(str(exc), redact_keys)
-            )
-            continue
-
-        if not src_file.is_file():
-            continue
-
+    for item in discovered:
         tmp_copy = safe_temp_parent / f".sp_cache_{uuid.uuid4().hex}.tmp"
         try:
-            _copy_readonly_bounded(src_file, tmp_copy, max_bytes=max_scan)
+            _copy_readonly_bounded(item.path, tmp_copy, max_bytes=max_scan)
             raw_data = tmp_copy.read_bytes()
         except OSError as exc:
             logger.warning(
@@ -178,7 +303,7 @@ def extract_url_from_cache(
             return CacheExtractionResult(
                 auth_url=found_url,
                 redacted_url=redact_sensitive_text(found_url, extra_keys=redact_keys),
-                source_label=rel_path,
+                source_label=item.relative_label,
             )
 
     raise CacheExtractionError("未在配置的本地日志或 WebView 缓存中找到有效的官方 HTTPS 授权链接。")

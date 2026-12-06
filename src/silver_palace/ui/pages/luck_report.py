@@ -161,7 +161,9 @@ class LuckReportInterface(QScrollArea):
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self.radar_chart.set_palette(pal)
-        self.grade_score_lbl.setStyleSheet(f"color: {pal.gold}; font-size: 32px; font-weight: 700;")
+        self.grade_score_lbl.setStyleSheet(
+            f"color: {pal.accent}; font-size: 32px; font-weight: 700;"
+        )
 
     def _reset_dossier_preview(self) -> None:
         """账号切换、数据更新或重算后清空旧战报图缓存，防止跨账号导出串台。"""

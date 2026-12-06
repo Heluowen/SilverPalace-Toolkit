@@ -133,7 +133,7 @@ class SettingsInterface(QScrollArea):
         ui_layout.setContentsMargins(18, 14, 18, 14)
         ui_layout.setSpacing(10)
 
-        ui_title = QLabel("维多利亚银金主题与全局 DPI 缩放")
+        ui_title = QLabel("《白银之城》液银主题与全局 DPI 缩放")
         ui_title.setObjectName("SectionTitle")
         ui_layout.addWidget(ui_title)
 
@@ -141,8 +141,8 @@ class SettingsInterface(QScrollArea):
         ui_row.setSpacing(12)
 
         self.theme_combo = ComboBox()
-        self.theme_combo.addItem("深色模式 · 雾都曜石银金（默认）", userData="dark")
-        self.theme_combo.addItem("浅色模式 · 羊皮纸古铜金", userData="light")
+        self.theme_combo.addItem("深色模式 · 液银雾都午夜蓝（默认）", userData="dark")
+        self.theme_combo.addItem("浅色模式 · 白银晨雾白", userData="light")
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
 
         self.scale_combo = ComboBox()
@@ -277,6 +277,7 @@ class SettingsInterface(QScrollArea):
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
+        self._sync_ui_controls()
 
     def _on_theme_changed(self, index: int) -> None:
         if self._syncing or index < 0:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -44,24 +45,53 @@ class DashboardInterface(QScrollArea):
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
 
-        # 标题与快速操作栏
+        # 《白银之城》液银侦探档案专属 Hero 横幅（上下两排防溢出，100%~200% DPI 均宽松优雅）
         header_card = QFrame()
-        header_card.setObjectName("VictoriaCard")
-        header_layout = QHBoxLayout(header_card)
-        header_layout.setContentsMargins(18, 14, 18, 14)
-        header_layout.setSpacing(12)
+        header_card.setObjectName("HeroBanner")
+        header_vbox = QVBoxLayout(header_card)
+        header_vbox.setContentsMargins(20, 16, 20, 14)
+        header_vbox.setSpacing(12)
+
+        top_brand_row = QHBoxLayout()
+        top_brand_row.setSpacing(14)
+
+        self._crest_lbl = QLabel()
+        self._crest_lbl.setFixedSize(52, 52)
+        self._crest_lbl.setStyleSheet("background: transparent; border: none;")
+        app_icon_path = self._state.paths.bundled_icons_dir / "app_icon.png"
+        if app_icon_path.is_file():
+            crest_px = QPixmap(str(app_icon_path)).scaled(
+                52,
+                52,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._crest_lbl.setPixmap(crest_px)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(2)
-        self._heading = QLabel("白银之城 · 侦探手账总览")
+        title_col.setSpacing(4)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(10)
+        self._heading = QLabel("白银之城 · 菲莉亚娜侦探手账")
         self._heading.setObjectName("GoldHeading")
-        self._subtitle = QLabel("纯本地离线运行 · 五大破幕卡池保底与血统概览")
+        self._wax_badge = QLabel("菲莉亚娜 3 年 · CASE FILE")
+        self._wax_badge.setObjectName("WaxSealBadge")
+        title_row.addWidget(self._heading)
+        title_row.addWidget(self._wax_badge)
+        title_row.addStretch(1)
+
+        self._subtitle = QLabel("液态白银与寓言交织的雾都破幕档案 · 纯本地离线 · 零内存扫描")
         self._subtitle.setObjectName("MutedText")
-        title_col.addWidget(self._heading)
+        title_col.addLayout(title_row)
         title_col.addWidget(self._subtitle)
 
+        top_brand_row.addWidget(self._crest_lbl)
+        top_brand_row.addLayout(title_col, 1)
+
+        action_bar = QHBoxLayout()
+        action_bar.setSpacing(10)
         self.account_combo = ComboBox()
-        self.account_combo.setMinimumWidth(200)
+        self.account_combo.setMinimumWidth(240)
         self.account_combo.currentIndexChanged.connect(self._on_account_combo_changed)
 
         self.demo_btn = PrimaryPushButton("一键导入演示数据")
@@ -70,16 +100,19 @@ class DashboardInterface(QScrollArea):
         self.goto_sync_btn = PushButton("前往记录同步")
         self.goto_sync_btn.clicked.connect(lambda: self._state.navigate_requested.emit("collector"))
 
-        header_layout.addLayout(title_col, 1)
-        header_layout.addWidget(self.account_combo)
-        header_layout.addWidget(self.demo_btn)
-        header_layout.addWidget(self.goto_sync_btn)
+        action_bar.addWidget(self.account_combo)
+        action_bar.addWidget(self.demo_btn)
+        action_bar.addWidget(self.goto_sync_btn)
+        action_bar.addStretch(1)
+
+        header_vbox.addLayout(top_brand_row)
+        header_vbox.addLayout(action_bar)
         root.addWidget(header_card)
 
         # 4 枚核心破幕 KPI 卡（2x2 网格兼顾 100%~200% DPI 缩放防截断）
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(12)
-        self._kpi_pulls = KpiCard("累计破幕总抽数", "0", "全五池合并统计", accent="silver")
+        self._kpi_pulls = KpiCard("累计破幕总抽数", "0", "全五池合并统计", accent="accent")
         self._kpi_five = KpiCard("五星总出货数", "0", "综合出金率 --", accent="gold")
         self._kpi_currency = KpiCard(
             "折合反应釜晶体", "0", "单抽 160 晶体（预览）", accent="purple"

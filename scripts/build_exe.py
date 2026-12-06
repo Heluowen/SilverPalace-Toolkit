@@ -112,8 +112,9 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
     if stale_dist_launcher.is_file():
         stale_dist_launcher.unlink()
 
-    # 2. 调用 PyInstaller 打包（P2-UI-04：显式 --noupx 关闭 UPX，排除 matplotlib 等无关依赖）
+    # 2. 调用 PyInstaller 打包（P2-UI-04：显式 --noupx 关闭 UPX，绑定应用图标，排除 matplotlib 等）
     entry_script = root / "src" / "silver_palace" / "__main__.py"
+    icon_ico = root / "assets" / "app_icon.ico"
     pyinstaller_cmd = [
         sys.executable,
         "-m",
@@ -139,8 +140,10 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
         "matplotlib",
         "--exclude-module",
         "tkinter",
-        str(entry_script),
     ]
+    if icon_ico.is_file():
+        pyinstaller_cmd.extend(["--icon", str(icon_ico)])
+    pyinstaller_cmd.append(str(entry_script))
     proc = subprocess.run(pyinstaller_cmd, check=False)  # noqa: S603
     if proc.returncode != 0:
         raise RuntimeError(f"PyInstaller 打包失败（退出码 {proc.returncode}）。")

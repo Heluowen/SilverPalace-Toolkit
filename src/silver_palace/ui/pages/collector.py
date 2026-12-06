@@ -20,6 +20,10 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import ComboBox, InfoBar, LineEdit, PrimaryPushButton, PushButton
 
 from silver_palace.gacha.collectors.base import CollectorProgress
+from silver_palace.gacha.collectors.cache_extractor import (
+    CacheExtractionError,
+    discover_candidate_cache_files,
+)
 from silver_palace.gacha.collectors.file_io import (
     FileIOError,
     export_csv,
@@ -41,17 +45,18 @@ from silver_palace.paths import PathSecurityError
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner
-from silver_palace.ui.workers import HttpCollectWorker
+from silver_palace.ui.workers import CacheSyncWorker, HttpCollectWorker
 
 
 class CollectorInterface(QScrollArea):
-    """v1.0 记录同步页面（默认启用离线文件/手动/演示；缓存与 HTTP 默认关闭；绝无内存读取）。"""
+    """v1.0 记录同步页面（离线文件/手动/演示 + 本地游戏缓存只读提取 + 粘贴 URL；绝无内存读取）。"""
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("collector_interface")
         self._state = state
         self._http_worker: HttpCollectWorker | None = None
+        self._cache_worker: CacheSyncWorker | None = None
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -158,23 +163,48 @@ class CollectorInterface(QScrollArea):
         manual_layout.addLayout(form)
         root.addWidget(manual_card)
 
-        # 3. 预留采集通道区（默认关闭，P0-02：无内存读取入口）
+        # 3. 本地游戏缓存只读提取与授权 URL 分页采集区（P0-02：默认关闭，绝无内存读取）
         reserved_card = QFrame()
         reserved_card.setObjectName("VictoriaCard")
         reserved_layout = QVBoxLayout(reserved_card)
         reserved_layout.setContentsMargins(18, 14, 18, 14)
         reserved_layout.setSpacing(10)
 
-        res_title = QLabel("预留自动采集通道（缓存提取 / 授权 URL 分页拉取）")
+        res_title = QLabel("本地游戏缓存获取抽卡历史 & 授权 URL 拉取（只读防锁 · 零内存扫描）")
         res_title.setObjectName("SectionTitle")
 
         self.reserved_status_lbl = QLabel("")
         self.reserved_status_lbl.setWordWrap(True)
 
+        # 3a. 本地游戏缓存路径选择、离线缓存文件探测与一键缓存提取
+        cache_row = QHBoxLayout()
+        cache_row.setSpacing(8)
+        self.cache_path_edit = LineEdit()
+        self.cache_path_edit.setPlaceholderText(
+            "选择《白银之城》游戏安装目录、webCaches 目录或单个缓存文件 (data_2 / .log)"
+        )
+        self.browse_cache_dir_btn = PushButton("选择游戏目录")
+        self.browse_cache_dir_btn.clicked.connect(self._on_browse_cache_dir)
+        self.browse_cache_file_btn = PushButton("选择缓存文件")
+        self.browse_cache_file_btn.clicked.connect(self._on_browse_cache_file)
+        self.probe_cache_btn = PushButton("探测缓存文件")
+        self.probe_cache_btn.clicked.connect(self.probe_cache_path_action)
+        self.sync_cache_btn = PrimaryPushButton("从缓存获取抽卡历史")
+        self.sync_cache_btn.clicked.connect(self._on_sync_from_cache)
+
+        cache_row.addWidget(self.cache_path_edit, 1)
+        cache_row.addWidget(self.browse_cache_dir_btn)
+        cache_row.addWidget(self.browse_cache_file_btn)
+        cache_row.addWidget(self.probe_cache_btn)
+        cache_row.addWidget(self.sync_cache_btn)
+
+        # 3b. 剪贴板粘贴官方 HTTPS 授权 URL 拉取
         url_row = QHBoxLayout()
         url_row.setSpacing(10)
         self.auth_url_edit = LineEdit()
-        self.auth_url_edit.setPlaceholderText("仅在官方 HTTPS 白名单激活后，由用户主动粘贴授权 URL")
+        self.auth_url_edit.setPlaceholderText(
+            "或直接粘贴官方 HTTPS 抽卡历史链接（纯内存使用不落盘）"
+        )
         self.auth_url_edit.setEchoMode(LineEdit.EchoMode.Password)
         self.fetch_url_btn = PushButton("使用粘贴 URL 拉取")
         self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
@@ -182,14 +212,15 @@ class CollectorInterface(QScrollArea):
         url_row.addWidget(self.fetch_url_btn)
 
         self.progress_lbl = QLabel(
-            "备选采集指引：公测后如支持本地临时只读抓包或剪贴板复制官方抽卡记录 URL，"
-            "可通过上方粘贴入口在纯内存中完成受限分页拉取（凭据绝不落盘、绝不经第三方转发）。"
+            "缓存提取说明：先以只读方式将 WebView 缓存（data_2）或日志复制至临时副本再扫描提取"
+            "最新 HTTPS 链接并立即销毁副本；凭据仅驻留内存，绝不落盘、绝不扫描游戏进程。"
         )
         self.progress_lbl.setObjectName("MutedText")
         self.progress_lbl.setWordWrap(True)
 
         reserved_layout.addWidget(res_title)
         reserved_layout.addWidget(self.reserved_status_lbl)
+        reserved_layout.addLayout(cache_row)
         reserved_layout.addLayout(url_row)
         reserved_layout.addWidget(self.progress_lbl)
         root.addWidget(reserved_card)
@@ -220,18 +251,20 @@ class CollectorInterface(QScrollArea):
         self._refresh_completer()
         api_cfg = self._state.bundle.api_profile
         enabled = api_cfg.enabled
+        self.sync_cache_btn.setEnabled(enabled)
         self.auth_url_edit.setEnabled(enabled)
         self.fetch_url_btn.setEnabled(enabled)
         pal = self._state.palette
         if enabled:
             self.reserved_status_lbl.setText(
-                f"✓ 已启用受限 HTTPS 采集（白名单域名：{', '.join(api_cfg.allowed_hosts)}）。"
+                f"✓ 已启用本地缓存提取与受限 HTTPS 采集"
+                f"（官方域名白名单：{', '.join(api_cfg.allowed_hosts)}）。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.emerald}; font-size: 12px;")
         else:
             self.reserved_status_lbl.setText(
-                "⏸ 当前默认关闭（configs/api_profile.json enabled=false）："
-                "待 2026-12-14 公测实机确认接口来源与合规性后通过配置激活；"
+                "⏸ 当前联网采集默认关闭（configs/api_profile.json enabled=false）："
+                "可先点击「探测缓存文件」纯离线检查本地目录，待 12/14 公测实机核验官方域名后启用；"
                 "v1.0 绝不包含任何游戏进程内存扫描或 OpenProcess 调用。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
@@ -393,14 +426,142 @@ class CollectorInterface(QScrollArea):
 
     def shutdown_workers(self) -> None:
         """窗口关闭前安全等待后台采集线程结束，防止 QThread 悬空崩溃。"""
-        worker = self._http_worker
-        if worker is not None and worker.isRunning():
-            worker.requestInterruption()
-            worker.wait(3000)
+        for worker in (self._http_worker, self._cache_worker):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(3000)
         self._http_worker = None
+        self._cache_worker = None
+
+    def _is_any_sync_running(self) -> bool:
+        return (self._http_worker is not None and self._http_worker.isRunning()) or (
+            self._cache_worker is not None and self._cache_worker.isRunning()
+        )
+
+    def _on_browse_cache_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(
+            self, "选择《白银之城》游戏安装或缓存目录", str(self._state.paths.project_root)
+        )
+        if chosen:
+            self.cache_path_edit.setText(chosen)
+
+    def _on_browse_cache_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 WebView 缓存文件 (data_2) 或游戏日志 (.log)",
+            str(self._state.paths.project_root),
+            "缓存与日志文件 (data_* *.log);;所有文件 (*.*)",
+        )
+        if chosen:
+            self.cache_path_edit.setText(chosen)
+
+    def probe_cache_path_action(self) -> int:
+        """纯离线探测所选目录/文件下的候选缓存与日志文件（零网络外联、零读取凭据）。"""
+        raw = self.cache_path_edit.text().strip()
+        if not raw:
+            InfoBar.warning(
+                title="请先选择目录或文件",
+                content="请先选择《白银之城》游戏安装目录或 WebView 缓存文件。",
+                parent=self,
+            )
+            return 0
+        try:
+            found = discover_candidate_cache_files(
+                Path(raw), self._state.bundle.api_profile, include_heuristics=True
+            )
+        except (CacheExtractionError, PathSecurityError, OSError) as exc:
+            self.progress_lbl.setText(f"缓存探测失败：{exc}")
+            InfoBar.error(title="缓存探测失败", content=str(exc), parent=self, duration=4500)
+            return 0
+
+        if not found:
+            self.progress_lbl.setText("未在所选路径发现 data_2 / data_3 或游戏日志，请确认目录。")
+            InfoBar.warning(
+                title="未找到候选缓存文件",
+                content="建议在游戏内先打开一次「破幕历史记录」页面后再探测。",
+                parent=self,
+                duration=4000,
+            )
+            return 0
+
+        top_names = "、".join(item.relative_label for item in found[:3])
+        self.progress_lbl.setText(
+            f"纯离线探测完成：发现 {len(found)} 个候选缓存/日志文件（最新：{top_names}）。"
+        )
+        InfoBar.success(
+            title="缓存文件探测就绪",
+            content=f"已定位 {len(found)} 个候选缓存文件（最新：{found[0].relative_label}）。",
+            parent=self,
+            duration=3500,
+        )
+        return len(found)
+
+    def _on_sync_from_cache(self) -> None:
+        if self._is_any_sync_running():
+            InfoBar.warning(
+                title="同步进行中",
+                content="已有在线拉取任务在运行，请等待当前任务完成。",
+                parent=self,
+            )
+            return
+        if not self._state.bundle.api_profile.enabled:
+            InfoBar.warning(
+                title="缓存同步默认关闭",
+                content=(
+                    "当前 api_profile.json enabled=false，待 12/14 公测实机核验官方域名后启用。"
+                ),
+                parent=self,
+            )
+            return
+
+        raw_path = self.cache_path_edit.text().strip()
+        if not raw_path:
+            InfoBar.warning(
+                title="请先选择游戏或缓存目录",
+                content="请先指定《白银之城》安装目录或 WebView 缓存文件。",
+                parent=self,
+            )
+            return
+
+        acct = self._state.current_account
+        if acct is None or acct.id is None:
+            acct = self._state.db.create_or_get_account("100000000", nickname="缓存同步侦探")
+            self._state.refresh_accounts_and_data(preferred_account_id=acct.id)
+        if acct.id is None:
+            return
+
+        existing_remotes = [
+            r.remote_id for r in self._state.db.list_records(acct.id) if r.remote_id is not None
+        ]
+        self.sync_cache_btn.setEnabled(False)
+        self.fetch_url_btn.setEnabled(False)
+        self.progress_lbl.setText("正在只读拷贝本地缓存并提取授权链接（零内存扫描）…")
+
+        worker = CacheSyncWorker(
+            api_profile=self._state.bundle.api_profile,
+            game_root=Path(raw_path),
+            temp_root=self._state.paths.temp_dir,
+            items_config=self._state.bundle.items,
+            server_timezone=acct.server_timezone,
+            uid=acct.uid,
+            region=acct.region,
+            existing_remote_ids=existing_remotes,
+            parent=self,
+        )
+        worker.source_matched.connect(self._on_cache_source_matched)
+        worker.progress.connect(self._on_http_progress)
+        worker.finished_records.connect(lambda recs, aid=acct.id: self._on_http_finished(aid, recs))
+        worker.failed.connect(self._on_http_failed)
+        self._cache_worker = worker
+        worker.start()
+
+    def _on_cache_source_matched(self, source_label: str, redacted_url: str) -> None:
+        self.progress_lbl.setText(
+            f"已从本地缓存 [{source_label}] 提取授权链接（已脱敏：{redacted_url[:64]}…），开始拉取…"
+        )
 
     def _on_fetch_manual_url(self) -> None:
-        if self._http_worker is not None and self._http_worker.isRunning():
+        if self._is_any_sync_running():
             InfoBar.warning(
                 title="拉取进行中",
                 content="已有在线拉取任务在运行，请等待当前任务完成。",
@@ -430,6 +591,7 @@ class CollectorInterface(QScrollArea):
         existing_remotes = [
             r.remote_id for r in self._state.db.list_records(acct.id) if r.remote_id is not None
         ]
+        self.sync_cache_btn.setEnabled(False)
         self.fetch_url_btn.setEnabled(False)
         self.progress_lbl.setText("正在受限 HTTPS 白名单通道内拉取，请稍候…")
         # 立即清空输入框，防止明文凭据长时间滞留控件内存
@@ -457,7 +619,10 @@ class CollectorInterface(QScrollArea):
 
     def _on_http_finished(self, account_id: int, records_obj: object) -> None:
         self._http_worker = None
-        self.fetch_url_btn.setEnabled(self._state.bundle.api_profile.enabled)
+        self._cache_worker = None
+        enabled = self._state.bundle.api_profile.enabled
+        self.sync_cache_btn.setEnabled(enabled)
+        self.fetch_url_btn.setEnabled(enabled)
         records = cast(list[GachaRecordInput], records_obj)
         try:
             res = self._state.db.insert_records(account_id, records)
@@ -471,13 +636,16 @@ class CollectorInterface(QScrollArea):
             f"同步完成：新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。"
         )
         InfoBar.success(
-            title="HTTP 同步完成",
+            title="抽卡记录同步完成",
             content=f"新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。",
             parent=self,
         )
 
     def _on_http_failed(self, reason: str) -> None:
         self._http_worker = None
-        self.fetch_url_btn.setEnabled(self._state.bundle.api_profile.enabled)
+        self._cache_worker = None
+        enabled = self._state.bundle.api_profile.enabled
+        self.sync_cache_btn.setEnabled(enabled)
+        self.fetch_url_btn.setEnabled(enabled)
         self.progress_lbl.setText(f"拉取失败（已脱敏）：{reason}")
         InfoBar.error(title="拉取失败", content=reason, parent=self, duration=4500)

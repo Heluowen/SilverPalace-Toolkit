@@ -49,7 +49,7 @@ class PreviewNoticeBanner(QFrame):
 
     def set_preview_visible(self, has_preview: bool, palette: VictoriaPalette) -> None:
         self.setVisible(has_preview)
-        self._label.setStyleSheet(f"color: {palette.gold}; font-size: 12px; font-weight: 600;")
+        self._label.setStyleSheet(f"color: {palette.accent}; font-size: 12px; font-weight: 600;")
 
 
 class KpiCard(QFrame):
@@ -91,13 +91,19 @@ class KpiCard(QFrame):
 
     def apply_palette(self, palette: VictoriaPalette) -> None:
         accent_map = {
+            "accent": palette.accent,
             "gold": palette.gold,
             "silver": palette.silver,
             "emerald": palette.emerald,
             "crimson": palette.crimson,
             "purple": palette.purple,
         }
-        color = accent_map.get(self._accent, palette.gold)
+        color = accent_map.get(self._accent, palette.accent)
+        self.setStyleSheet(
+            f"QFrame#VictoriaCard {{ background-color: {palette.surface}; "
+            f"border: 1px solid {palette.border}; border-top: 2px solid {color}; "
+            f"border-radius: 12px; }}"
+        )
         self._value_lbl.setStyleSheet(f"color: {color}; font-size: 22px; font-weight: 700;")
 
 
@@ -179,7 +185,7 @@ class PoolProgressCard(QFrame):
 
     def update_stats(self, stats: PoolStats, palette: VictoriaPalette) -> None:
         self._name_lbl.setText(stats.display_name)
-        self._name_lbl.setStyleSheet(f"color: {palette.gold}; font-size: 14px; font-weight: 700;")
+        self._name_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 14px; font-weight: 700;")
 
         avg_str = (
             f"均抽 {stats.avg_pulls_per_5star:.1f}" if stats.avg_pulls_per_5star else "暂无五星"
@@ -190,10 +196,10 @@ class PoolProgressCard(QFrame):
         )
 
         ratio = stats.pity_5star_current / max(1, stats.hard_pity)
-        bar_color = palette.crimson if ratio >= 0.85 else palette.gold
+        bar_color = palette.crimson if ratio >= 0.85 else palette.accent
         self._bar.set_progress(ratio, bar_color, palette)
         self._pity_lbl.setText(f"{stats.pity_5star_current}/{stats.hard_pity}")
-        self._pity_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 12px; font-weight: 600;")
+        self._pity_lbl.setStyleSheet(f"color: {palette.accent}; font-size: 12px; font-weight: 700;")
 
         if stats.max_pulls is not None:
             rem = stats.remaining_max_pulls or 0
@@ -275,7 +281,7 @@ class PullSequenceBar(QFrame):
             elif ev.pulls_used >= int(0.85 * hard_pity):
                 color_hex = palette.crimson
             else:
-                color_hex = palette.gold
+                color_hex = palette.accent
 
             bar = _SmoothProgressBar(palette=palette)
             bar.set_progress(ratio, color_hex, palette)
@@ -309,6 +315,7 @@ class RosterWallWidget(QFrame):
         self._grid = QGridLayout(self._grid_host)
         self._grid.setContentsMargins(0, 4, 0, 4)
         self._grid.setSpacing(12)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._root.addWidget(self._grid_host)
 
     def _clear_grid(self) -> None:
@@ -354,16 +361,23 @@ class RosterWallWidget(QFrame):
         cols = 6
 
         for idx, (key, count) in enumerate(ranked[:24]):
-            tile = QWidget()
+            tile = QFrame()
+            tile.setFixedSize(104, 108)
+            tile.setStyleSheet(
+                f"background-color: {palette.surface_alt}; border: 1px solid {palette.border}; "
+                "border-radius: 10px;"
+            )
             tile_layout = QVBoxLayout(tile)
-            tile_layout.setContentsMargins(4, 4, 4, 4)
-            tile_layout.setSpacing(4)
+            tile_layout.setContentsMargins(8, 8, 8, 6)
+            tile_layout.setSpacing(5)
             tile_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             pil_img, _ = registry.load_icon(
-                icon_ids[key], label=display_names[key], rarity=5, size=64
+                icon_ids[key], label=display_names[key], rarity=5, size=68
             )
             pic_lbl = QLabel()
+            pic_lbl.setFixedSize(68, 68)
+            pic_lbl.setStyleSheet("background: transparent; border: none;")
             pic_lbl.setPixmap(pil_to_qpixmap(pil_img))
             pic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -373,7 +387,10 @@ class RosterWallWidget(QFrame):
             caption = f"{short_name} ×{count}" if count > 1 else short_name
             txt_lbl = QLabel(caption)
             txt_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            txt_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 11px;")
+            txt_lbl.setStyleSheet(
+                f"color: {palette.silver}; background: transparent; border: none; "
+                "font-size: 11px; font-weight: 600;"
+            )
 
             tile_layout.addWidget(pic_lbl)
             tile_layout.addWidget(txt_lbl)

@@ -57,7 +57,8 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     window.show()
     qtbot.wait(30)
 
-    # 1. 验证严格仅挂载 v1.0 6 大基础页面（零 v1.1/v1.2 页面依赖）
+    # 1. 验证严格仅挂载 v1.0 6 大基础页面（零 v1.1/v1.2 页面依赖）且已加载应用图标
+    assert not window.windowIcon().isNull()
     assert window.page_keys == (
         "dashboard",
         "analytics",
@@ -67,15 +68,33 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
         "settings",
     )
 
+    # 验证设置上方的一键黑白主题切换快捷键可即时切换主题并同步设置页下拉框
+    assert str(window.state.theme_mode) == "dark"
+    window.toggle_theme()
+    qtbot.wait(15)
+    assert str(window.state.theme_mode) == "light"
+    assert window.settings_page.theme_combo.currentData() == "light"
+    window.toggle_theme()
+    qtbot.wait(15)
+    assert str(window.state.theme_mode) == "dark"
+    assert window.settings_page.theme_combo.currentData() == "dark"
+
     # 2. 逐一切换 6 大页面并验证无异常、零内存读取入口
     for route in window.page_keys:
         window.navigate_to(route)
         qtbot.wait(10)
 
-    # 验证采集页默认关闭态（api_profile.enabled=False）且不存在任何内存读取按钮
+    # 验证采集页默认关闭态（api_profile.enabled=False）、零内存读取入口，且纯离线缓存文件探测可用
     window.navigate_to("collector")
     assert window.collector_page.fetch_url_btn.isEnabled() is False
+    assert window.collector_page.sync_cache_btn.isEnabled() is False
     assert "内存读取" not in window.collector_page.reserved_status_lbl.text()
+
+    mock_cache = tmp_path / "mock_game" / "webCaches" / "Cache" / "Cache_Data" / "data_2"
+    mock_cache.parent.mkdir(parents=True)
+    mock_cache.write_bytes(b"mock_webview_cache_data")
+    window.collector_page.cache_path_edit.setText(str(tmp_path / "mock_game"))
+    assert window.collector_page.probe_cache_path_action() == 1
 
     # 3. 总览页一键导入演示数据 -> 跨页信号联动刷新
     window.navigate_to("dashboard")

@@ -49,6 +49,7 @@ def build_launcher(output_path: Path | None = None) -> Path:
     target_exe.parent.mkdir(parents=True, exist_ok=True)
 
     csc = find_csc_compiler()
+    icon_ico = paths.bundled_assets_dir / "app_icon.ico"
     cmd = [
         str(csc),
         "/nologo",
@@ -57,9 +58,15 @@ def build_launcher(output_path: Path | None = None) -> Path:
         "/platform:x64",
         "/codepage:65001",
         "/utf8output",
-        f"/out:{target_exe}",
-        str(source_cs),
     ]
+    if icon_ico.is_file():
+        cmd.append(f"/win32icon:{icon_ico}")
+    cmd.extend(
+        [
+            f"/out:{target_exe}",
+            str(source_cs),
+        ]
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode != 0:
         raise RuntimeError(f"编译 {LAUNCHER_FILENAME} 失败：\n{proc.stdout}\n{proc.stderr}")

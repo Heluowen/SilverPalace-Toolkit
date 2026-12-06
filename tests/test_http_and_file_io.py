@@ -16,6 +16,7 @@ from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import (
     CacheExtractionError,
     CollectorDisabledError,
+    discover_candidate_cache_files,
     extract_url_from_cache,
 )
 from silver_palace.gacha.collectors.file_io import (
@@ -712,3 +713,50 @@ def test_http_collector_security_hard_boundaries_redirects_oversize_loops_and_au
     with pytest.raises(HttpCollectorError, match="超时或传输失败") as t_exc:
         c_timeout.collect()
     assert "DO_NOT_LEAK_SECRET" not in str(t_exc.value)
+
+
+def test_cache_heuristic_discovery_and_single_file_extraction(tmp_path: Path) -> None:
+    """验证 UE5/CEF WebView 缓存目录启发式探测与单文件 data_2 直接提取授权 URL 且销毁临时副本。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    game_dir = tmp_path / "SilverPalaceGame"
+    cache_bin = game_dir / "webCaches" / "2.28.0.0" / "Cache" / "Cache_Data" / "data_2"
+    cache_bin.parent.mkdir(parents=True)
+    cache_bin.write_bytes(
+        b"\x00\x01binary_header\x00"
+        b"https://gacha.silverpalace.test/gacha/records?authkey=CACHE_SECRET_999&lang=zh-cn"
+        b"\x00trailing"
+    )
+    log_file = game_dir / "Saved" / "Logs" / "SilverPalace.log"
+    log_file.parent.mkdir(parents=True)
+    log_file.write_text("boot log without url\n", encoding="utf-8")
+
+    # 1. 即使 api_profile.enabled=False，纯离线目录探测仅统计候选文件元数据、不读凭据
+    discovered = discover_candidate_cache_files(
+        game_dir, bundle.api_profile, include_heuristics=True
+    )
+    labels = [d.relative_label for d in discovered]
+    assert any(lbl.endswith("data_2") for lbl in labels)
+    assert any(lbl.endswith("SilverPalace.log") for lbl in labels)
+
+    # 2. 启用后支持按目录启发式或直接传单文件 data_2 提取最新授权 URL，且销毁临时副本
+    enabled_profile = _enabled_api_profile(bundle.api_profile)
+    temp_dir = tmp_path / "cache_tmp"
+    res_dir = extract_url_from_cache(
+        enabled_profile,
+        game_root=game_dir,
+        temp_root=temp_dir,
+        include_heuristics=True,
+    )
+    assert "CACHE_SECRET_999" in res_dir.auth_url
+    assert "CACHE_SECRET_999" not in res_dir.redacted_url
+    assert list(temp_dir.glob("*")) == []
+
+    res_file = extract_url_from_cache(
+        enabled_profile,
+        game_root=cache_bin,
+        temp_root=temp_dir,
+    )
+    assert res_file.auth_url == res_dir.auth_url
+    assert list(temp_dir.glob("*")) == []

@@ -20,6 +20,7 @@ DefaultDirName={autopf}\SilverPalace-Toolkit
 DefaultGroupName=白银之城侦探手账
 DisableProgramGroupPage=yes
 LicenseFile=..\LICENSE
+SetupIconFile=..\assets\app_icon.ico
 OutputDir={#MyOutputDir}
 OutputBaseFilename=SilverPalace-Toolkit-v{#MyAppVersion}-win64-Setup
 Compression=lzma2/max

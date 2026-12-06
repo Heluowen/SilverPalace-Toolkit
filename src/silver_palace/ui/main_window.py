@@ -1,8 +1,8 @@
-"""v1.0 FluentWindow 主窗口：承载维多利亚银金双主题与六大独立基础页面（零 v1.1/v1.2 依赖）。"""
+"""v1.0 FluentWindow 主窗口：承载《白银之城》液银双主题、快捷主题切换与六大基础页面。"""
 
 from __future__ import annotations
 
-from PySide6.QtGui import QCloseEvent, QColor
+from PySide6.QtGui import QCloseEvent, QColor, QIcon
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
 
@@ -13,6 +13,7 @@ from silver_palace.ui.pages.dashboard import DashboardInterface
 from silver_palace.ui.pages.history import HistoryInterface
 from silver_palace.ui.pages.luck_report import LuckReportInterface
 from silver_palace.ui.pages.settings import SettingsInterface
+from silver_palace.ui.scaling import ThemeMode
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import DARK_PALETTE, LIGHT_PALETTE
 
@@ -27,7 +28,16 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         self.setWindowTitle(f"{APP_NAME} v{__version__} — 白银之城侦探手账")
         self.resize(1160, 760)
         self.setMinimumSize(900, 620)
-        # 锁定维多利亚雾都曜石深色 (#0D1017) 与羊皮纸浅色 (#F6F4EF) 底色，避免非 Mica 环境发白
+
+        # 加载《白银之城》专属液银火漆应用图标
+        icon_png = state.paths.bundled_icons_dir / "app_icon.png"
+        icon_ico = state.paths.bundled_assets_dir / "app_icon.ico"
+        if icon_png.is_file():
+            self.setWindowIcon(QIcon(str(icon_png)))
+        elif icon_ico.is_file():
+            self.setWindowIcon(QIcon(str(icon_ico)))
+
+        # 锁定《白银之城》液银雾都蓝 (#0B111C) 与白银晨雾白 (#F1F5FA) 底色，避免非 Mica 泛白
         self.setMicaEffectEnabled(False)
         self.setCustomBackgroundColor(QColor(LIGHT_PALETTE.bg), QColor(DARK_PALETTE.bg))
 
@@ -53,6 +63,16 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         self.addSubInterface(self.luck_page, FluentIcon.CERTIFICATE, "欧非档案")
         self.addSubInterface(self.collector_page, FluentIcon.SYNC, "记录同步")
         self.addSubInterface(self.history_page, FluentIcon.HISTORY, "破幕明细")
+
+        # 底部区域：在「设置与数据」正上方新增一键黑白主题切换快捷按钮
+        self.theme_toggle_item = self.navigationInterface.addItem(
+            routeKey="theme_toggle_shortcut",
+            icon=FluentIcon.BRIGHTNESS,
+            text="切换浅色模式",
+            onClick=self.toggle_theme,
+            selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
         self.addSubInterface(
             self.settings_page,
             FluentIcon.SETTING,
@@ -60,13 +80,31 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
             position=NavigationItemPosition.BOTTOM,
         )
 
-        self.navigationInterface.setExpandWidth(200)
+        self.navigationInterface.setExpandWidth(205)
         self.state.navigate_requested.connect(self.navigate_to)
         self.state.theme_changed.connect(self._on_theme_changed)
         self._on_theme_changed()
 
+    def toggle_theme(self) -> None:
+        """一键在雾都深色模式与白银浅色模式间切换。"""
+        next_mode: ThemeMode = "light" if self.state.theme_mode == "dark" else "dark"
+        self.state.set_theme(next_mode)
+
     def _on_theme_changed(self, *_: object) -> None:
         self.setCustomBackgroundColor(QColor(LIGHT_PALETTE.bg), QColor(DARK_PALETTE.bg))
+        if hasattr(self, "backgroundColorAni"):
+            self.backgroundColorAni.stop()
+        target_bg = QColor(
+            LIGHT_PALETTE.bg if self.state.theme_mode == "light" else DARK_PALETTE.bg
+        )
+        if hasattr(self, "setBackgroundColor"):
+            self.setBackgroundColor(target_bg)
+        if self.state.theme_mode == "dark":
+            self.theme_toggle_item.setIcon(FluentIcon.BRIGHTNESS)
+            self.theme_toggle_item.setText("切换浅色模式")
+        else:
+            self.theme_toggle_item.setIcon(FluentIcon.CONSTRACT)
+            self.theme_toggle_item.setText("切换深色模式")
         self.update()
 
     @property
