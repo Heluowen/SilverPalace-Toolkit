@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -54,6 +55,11 @@ def _restrict_private_key_permissions(key_path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="SilverPalace Release Ed25519 离线签名工具")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

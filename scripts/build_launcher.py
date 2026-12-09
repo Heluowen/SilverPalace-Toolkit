@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import subprocess
 import sys
@@ -67,7 +68,14 @@ def build_launcher(output_path: Path | None = None) -> Path:
             str(source_cs),
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+    proc = subprocess.run(  # noqa: S603
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"编译 {LAUNCHER_FILENAME} 失败：\n{proc.stdout}\n{proc.stderr}")
 
@@ -75,6 +83,11 @@ def build_launcher(output_path: Path | None = None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=f"编译原生 C# 安全启动器 {LAUNCHER_FILENAME}")
     parser.add_argument("--output", type=Path, default=None, help=f"输出 {LAUNCHER_FILENAME} 路径")
     args = parser.parse_args(argv)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import shutil
@@ -93,7 +94,20 @@ def _pack_directory_to_zip(source_dir: Path, zip_path: Path) -> Path:
     return zip_path
 
 
-def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
+def _configure_utf8_stdio() -> None:
+    """在英文区域 Windows（默认 cp1252）管道中强制 UTF-8 输出，避免中文日志异常。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with contextlib.suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
+
+
+def build_release_artifacts(
+    *,
+    skip_installer: bool = False,
+    require_installer: bool = False,
+) -> list[Path]:
     """执行完整 v1.0 Windows 构建流水线（显式关闭 UPX，输出便携 ZIP、安装包与 SHA256SUMS）。"""
     paths = AppPaths.create()
     root = paths.project_root
@@ -187,6 +201,11 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
         if setup_exe.is_file():
             release_files.append(setup_exe)
     else:
+        if require_installer:
+            raise RuntimeError(
+                "已启用 --require-installer，但未检测到 Inno Setup 6 (ISCC.exe) "
+                "或 scripts/installer.iss。"
+            )
         print("未检测到 Inno Setup 6 (ISCC.exe) 或已跳过安装包构建，已产出便携版 ZIP。")
 
     # 6. 生成并复算 SHA256SUMS.txt
@@ -200,6 +219,7 @@ def build_release_artifacts(*, skip_installer: bool = False) -> list[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description="构建 SilverPalace-Toolkit Windows 发布产物")
     parser.add_argument(
         "--skip-installer",
@@ -209,8 +229,16 @@ def main(argv: list[str] | None = None) -> int:
             "（仅构建 SilverPalace-Toolkit.exe、便携 ZIP 与 SHA256SUMS.txt）。"
         ),
     )
+    parser.add_argument(
+        "--require-installer",
+        action="store_true",
+        help="强制要求检测到 Inno Setup 6 并生成 Setup.exe（CI 发布门禁使用）。",
+    )
     args = parser.parse_args(argv)
-    build_release_artifacts(skip_installer=args.skip_installer)
+    build_release_artifacts(
+        skip_installer=args.skip_installer,
+        require_installer=args.require_installer,
+    )
     return 0
 
 
