@@ -3,7 +3,7 @@
   "data_status": "preview",
   "source": "已依据 2026-12-11 官方预下载客户端校准 CEF3 (Chromium 128) 缓存与进程特征；采集通道仍默认关闭，待 12-14 开服实测 API 后启用",
   "verified_at": null,
-  "content_hash": "sha256:1f4c02d89ce078d8827627bb529e0e3c6003399ae6cb54412bf28e3630766c7b",
+  "content_hash": "sha256:dfc0b265c52e4046ff531c1f5899a4c084ff4c8f9715c9caeab2ff17672b4a33",
   "enabled": false,
   "require_https": true,
   "allowed_hosts": [
@@ -14,8 +14,9 @@
       "SilverPalace/Saved/Logs/cef3.log"
     ],
     "webview_cache_relative_paths": [
-      "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_2",
+      "SilverPalace/Saved/webcache_*/Default/History",
       "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_1",
+      "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_2",
       "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_3"
     ],
     "max_scan_bytes": 16777216,

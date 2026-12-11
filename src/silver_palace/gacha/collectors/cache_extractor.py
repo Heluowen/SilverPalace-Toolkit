@@ -6,6 +6,7 @@ import ctypes
 import logging
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import uuid
@@ -25,7 +26,8 @@ from silver_palace.paths import (
 logger = logging.getLogger(__name__)
 
 # 常见 UE5 / Chromium Embedded (CEF / WebView2) 抽卡页面缓存与日志文件名特征
-DEFAULT_CACHE_FILENAMES: tuple[str, ...] = ("data_2", "data_3", "data_1")
+DEFAULT_CACHE_FILENAMES: tuple[str, ...] = ("data_1", "data_2", "data_3")
+DEFAULT_HISTORY_FILENAME: str = "history"
 DEFAULT_CACHE_SUBDIRS: tuple[str, ...] = (
     "webCaches",
     "WebCache",
@@ -298,6 +300,37 @@ def extract_authorized_url_from_text(
     return None
 
 
+def _scan_latest_valid_url_from_chromium_history(
+    db_copy_path: Path,
+    api_profile: ApiProfileConfig,
+) -> str | None:
+    """解析只读临时副本 Chromium Default/History（按访问时间倒序，完整保留 #/ SPA 参数）。"""
+    pattern = re.compile(api_profile.url_extraction.url_pattern)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_copy_path.as_posix()}?mode=ro", uri=True)
+        rows = conn.execute(
+            "SELECT url FROM urls ORDER BY last_visit_time DESC LIMIT 500"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+    for (raw_url,) in rows:
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        cleaned = raw_url.strip()
+        if not pattern.search(cleaned):
+            continue
+        try:
+            return validate_authorized_url(cleaned, api_profile)
+        except UrlSecurityError:
+            continue
+    return None
+
+
 def _scan_latest_valid_url(
     raw_bytes: bytes,
     api_profile: ApiProfileConfig,
@@ -436,10 +469,11 @@ def discover_candidate_cache_files(
                     break
                 lower = fname.lower()
                 is_cache_bin = lower in DEFAULT_CACHE_FILENAMES
+                is_chromium_history = lower == DEFAULT_HISTORY_FILENAME and in_webcache
                 is_log_file = (
                     lower.endswith(".log") and not in_webcache and "log" in cur_path.name.lower()
                 )
-                if not (is_cache_bin or is_log_file):
+                if not (is_cache_bin or is_chromium_history or is_log_file):
                     continue
                 candidate = cur_path / fname
                 if is_link_or_junction(candidate):
@@ -455,7 +489,7 @@ def discover_candidate_cache_files(
 
     found.sort(
         key=lambda item: (
-            item.path.name.lower() == "data_2",
+            item.path.name.lower() == DEFAULT_HISTORY_FILENAME,
             item.path.name.lower() in DEFAULT_CACHE_FILENAMES,
             item.mtime,
         ),
@@ -500,9 +534,14 @@ def extract_url_from_cache(
 
     for item in discovered:
         tmp_copy = safe_temp_parent / f".sp_cache_{uuid.uuid4().hex}.tmp"
+        found_url: str | None = None
         try:
             _copy_readonly_bounded(item.path, tmp_copy, max_bytes=max_scan)
-            raw_data = tmp_copy.read_bytes()
+            if item.path.name.lower() == DEFAULT_HISTORY_FILENAME:
+                found_url = _scan_latest_valid_url_from_chromium_history(tmp_copy, api_profile)
+            if found_url is None:
+                raw_data = tmp_copy.read_bytes()
+                found_url = _scan_latest_valid_url(raw_data, api_profile)
         except OSError as exc:
             logger.warning(
                 "读取本地缓存失败（已跳过）：%s",
@@ -513,7 +552,6 @@ def extract_url_from_cache(
             # 无论成败，读取结束立即彻底删除临时副本
             tmp_copy.unlink(missing_ok=True)
 
-        found_url = _scan_latest_valid_url(raw_data, api_profile)
         if found_url is not None:
             return CacheExtractionResult(
                 auth_url=found_url,

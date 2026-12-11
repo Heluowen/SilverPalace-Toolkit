@@ -1093,3 +1093,39 @@ def test_launcher_binding_cef128_webcache_and_shared_readonly_copy(
         assert extracted.source_label.endswith("webcache_6613_1/Default/Cache/Cache_Data/data_2")
     else:
         assert callable(ce_mod._copy_readonly_shared_win32)
+
+    # 4. 验证 Chromium Default/History SQLite 优先提取带 #/ 哈希路由的最新 SPA 链接
+    import sqlite3
+
+    history_db = game_root / "SilverPalace" / "Saved" / "webcache_6613_1" / "Default" / "History"
+    con = sqlite3.connect(str(history_db))
+    con.execute(
+        "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, last_visit_time INTEGER)"
+    )
+    con.execute(
+        "INSERT INTO urls (url, title, last_visit_time) VALUES (?, ?, ?)",
+        ("https://gacha.silverpalace.test/index.html#/gacha?authkey=OLD_SPA_1", "旧记录", 100),
+    )
+    con.execute(
+        "INSERT INTO urls (url, title, last_visit_time) VALUES (?, ?, ?)",
+        ("https://gacha.silverpalace.test/index.html#/gacha?authkey=NEW_SPA_2026", "新记录", 200),
+    )
+    con.commit()
+    con.close()
+
+    spa_profile = enabled_profile.model_copy(
+        update={
+            "url_extraction": enabled_profile.url_extraction.model_copy(
+                update={"url_pattern": r"https://[a-zA-Z0-9.-]+/index\.html#/gacha\?[^\s\"'<>]+"}
+            )
+        }
+    )
+    extracted_spa = extract_url_from_cache(
+        spa_profile,
+        game_root=located.cache_target_path,
+        temp_root=tmp_path / "tmp_cache",
+        include_heuristics=False,
+    )
+    assert extracted_spa.auth_url.endswith("#/gacha?authkey=NEW_SPA_2026")
+    assert "NEW_SPA_2026" not in extracted_spa.redacted_url
+    assert extracted_spa.source_label.endswith("webcache_6613_1/Default/History")

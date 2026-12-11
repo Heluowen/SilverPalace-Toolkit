@@ -525,7 +525,7 @@ def _scan_cache_files_in_dirs(
 
     all_files.sort(
         key=lambda item: (
-            item.path.name.lower() == "data_2",
+            item.path.name.lower() == "history",
             item.path.name.lower() in {"data_1", "data_2", "data_3"},
             item.mtime,
         ),
