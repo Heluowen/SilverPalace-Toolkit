@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import sys
@@ -55,6 +56,8 @@ _EXCLUDED_HOST_EXECUTABLES: Final[frozenset[str]] = frozenset(
         "telegram.exe",
         "slack.exe",
         "silverpalace-toolkit.exe",
+        "silverpalacelaunchercn.exe",
+        "silverpalacemonitorcn.exe",
     }
 )
 
@@ -139,12 +142,16 @@ def _query_process_paths_via_wmi_win32() -> dict[int, Path]:
         query = (
             "SELECT ProcessId, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL"
         )
-        for proc in wmi.ExecQuery(query):
+        rows = wmi.ExecQuery(query)
+        for proc in rows:
             raw_pid = getattr(proc, "ProcessId", None)
             raw_path = getattr(proc, "ExecutablePath", None)
             if raw_pid is None or not raw_path:
                 continue
             pid_to_path[int(raw_pid)] = Path(str(raw_path))
+        proc = None
+        rows = None
+        wmi = None
     except Exception as exc:
         logger.debug("WMI 进程路径查询不可用（已优雅降级）：%s", exc)
     finally:
@@ -354,50 +361,147 @@ def _infer_game_root_and_search_dirs(
     return game_root, search_dirs
 
 
-def locate_game_cache_from_window(
+def _query_running_game_process_via_wmi(
+    process_keywords: Sequence[str],
+) -> tuple[int, str, Path | None] | None:
+    """只读 WMI 检测运行中的游戏进程（兼容管理员提权导致 ExecutablePath 为空的场景）。"""
+    if sys.platform != "win32":
+        return None
+
+    com_initialized = False
+    try:
+        import pythoncom
+        import win32com.client
+
+        try:
+            pythoncom.CoInitialize()
+            com_initialized = True
+        except Exception:
+            com_initialized = False
+
+        wmi = win32com.client.GetObject("winmgmts:")
+        query = "SELECT ProcessId, Name, ExecutablePath FROM Win32_Process"
+        best: tuple[int, int, str, Path | None] | None = None
+        rows = wmi.ExecQuery(query)
+        for proc in rows:
+            raw_pid = getattr(proc, "ProcessId", None)
+            raw_name = getattr(proc, "Name", None)
+            if raw_pid is None or not raw_name:
+                continue
+            name_str = str(raw_name)
+            name_lower = name_str.casefold()
+            if name_lower in _EXCLUDED_HOST_EXECUTABLES:
+                continue
+            stem_lower = Path(name_str).stem.casefold()
+            if not any(kw.casefold() in stem_lower for kw in process_keywords if kw.strip()):
+                continue
+            raw_path = getattr(proc, "ExecutablePath", None)
+            exe_path = Path(str(raw_path)) if raw_path else None
+            # 优先匹配 UE5 主体进程（*-Win64-Shipping.exe）
+            rank = 2 if "shipping" in stem_lower else 1
+            if best is None or rank > best[0]:
+                best = (rank, int(raw_pid), name_str, exe_path)
+        proc = None
+        rows = None
+        wmi = None
+        if best is not None:
+            return (best[1], best[2], best[3])
+    except Exception as exc:
+        logger.debug("WMI 游戏进程探测不可用（已跳过）：%s", exc)
+    finally:
+        if com_initialized:
+            try:
+                import pythoncom as _pythoncom
+
+                _pythoncom.CoUninitialize()
+            except Exception as exc:
+                logger.debug("COM 反初始化跳过：%s", exc)
+    return None
+
+
+def _parse_launcher_binding_file(binding_file: Path) -> list[Path]:
+    """只读解析官方启动器 game_install_binding.conf.dat 首行 JSON 中的安装目录。"""
+    try:
+        safe_file = reject_unsafe_path(binding_file, allow_missing=False).resolve()
+        if not safe_file.is_file() or safe_file.stat().st_size > 65_536:
+            return []
+        first_line = safe_file.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        if not first_line:
+            return []
+        parsed = json.loads(first_line)
+    except (OSError, IndexError, ValueError, PathSecurityError):
+        return []
+
+    entries = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    # 官方 CN 启动器实测字段名为 SilverPalacerPath，同时兼容标准拼写与通用字段名
+    path_keys = ("SilverPalacerPath", "SilverPalacePath", "gamePath", "installPath")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in path_keys:
+            raw_val = entry.get(key)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                continue
+            cand = Path(raw_val.strip())
+            if not _is_safe_game_dir(cand):
+                continue
+            resolved = cand.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(resolved)
+    return roots
+
+
+def _discover_install_roots_from_launcher_binding(
+    *,
+    roaming_appdata_roots: Sequence[Path] | None = None,
+) -> list[Path]:
+    """从官方启动器只读配置（%APPDATA%/SilverPalaceLauncher*/game_install_binding.conf.dat）定位游戏目录。"""
+    if roaming_appdata_roots is not None:
+        bases = list(roaming_appdata_roots)
+    else:
+        appdata = os.environ.get("APPDATA")
+        bases = [Path(appdata)] if appdata else []
+
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for base in bases:
+        if not base.is_dir() or is_link_or_junction(base):
+            continue
+        for launcher_dir in sorted(base.glob("SilverPalaceLauncher*")):
+            if not launcher_dir.is_dir() or is_link_or_junction(launcher_dir):
+                continue
+            binding = launcher_dir / "game_install_binding.conf.dat"
+            if not binding.is_file() or is_link_or_junction(binding):
+                continue
+            for root in _parse_launcher_binding_file(binding):
+                if root not in seen:
+                    seen.add(root)
+                    roots.append(root)
+    return roots
+
+
+def _resolve_game_executable_in_root(game_root: Path) -> Path:
+    """在已知游戏根目录中查找官方 UE5 主体程序或启动入口（仅路径存在性判断）。"""
+    preferred = (
+        game_root / "SilverPalace" / "Binaries" / "Win64" / "SilverPalaceClient-Win64-Shipping.exe",
+        game_root / "SilverPalaceClient.exe",
+    )
+    for cand in preferred:
+        if cand.is_file() and not is_link_or_junction(cand):
+            return cand.resolve()
+    return game_root.resolve()
+
+
+def _scan_cache_files_in_dirs(
+    search_dirs: Sequence[Path],
     api_profile: ApiProfileConfig,
     *,
-    window_provider: WindowProvider | None = None,
-    local_appdata_roots: Sequence[Path] | None = None,
-    current_project_root: Path | None = None,
-) -> GameWindowLocateResult | None:
-    """检测运行中的《白银之城》游戏窗口并自动定位游戏目录与 WebView/日志缓存文件。
-
-    全程仅调用系统顶层窗口枚举与只读 WMI 查询，绝不打开游戏进程句柄、绝不读取进程内存。
-    """
-    provider = window_provider or enumerate_visible_windows
-    windows = list(provider())
-
-    ignored_pids = frozenset(pid for pid in (os.getpid(), os.getppid()) if pid > 0)
-    title_keywords = api_profile.cache_discovery.window_title_keywords
-    process_keywords = api_profile.cache_discovery.process_name_keywords
-
-    scored: list[tuple[int, VisibleWindowInfo]] = []
-    for win in windows:
-        score = _score_game_window(
-            win,
-            title_keywords=title_keywords,
-            process_keywords=process_keywords,
-            ignored_pids=ignored_pids,
-            current_project_root=current_project_root,
-        )
-        if score > 0:
-            scored.append((score, win))
-
-    if not scored:
-        return None
-
-    scored.sort(key=lambda item: item[0], reverse=True)
-    best_win = scored[0][1]
-    if best_win.executable_path is None:
-        return None
-
-    game_root, search_dirs = _infer_game_root_and_search_dirs(
-        best_win.executable_path,
-        process_keywords=process_keywords,
-        local_appdata_roots=local_appdata_roots,
-    )
-
+    fallback_root: Path,
+) -> tuple[Path, list[DiscoveredCacheFile]]:
+    """对候选目录集合执行统一去重缓存扫描并返回最佳目标目录与按优先级排序的缓存清单。"""
     all_files: list[DiscoveredCacheFile] = []
     seen_paths: set[Path] = set()
     file_owner_dir: dict[Path, Path] = {}
@@ -419,20 +523,139 @@ def locate_game_cache_from_window(
             all_files.append(item)
             file_owner_dir[resolved] = directory
 
-    all_files.sort(key=lambda item: item.mtime, reverse=True)
-
+    all_files.sort(
+        key=lambda item: (
+            item.path.name.lower() == "data_2",
+            item.path.name.lower() in {"data_1", "data_2", "data_3"},
+            item.mtime,
+        ),
+        reverse=True,
+    )
     if all_files:
-        newest_owner = file_owner_dir.get(all_files[0].path.resolve(), game_root)
-        cache_target = newest_owner
+        cache_target = file_owner_dir.get(all_files[0].path.resolve(), fallback_root)
     else:
-        cache_target = game_root
+        cache_target = fallback_root
+    return cache_target, all_files
 
+
+def locate_game_cache_from_window(
+    api_profile: ApiProfileConfig,
+    *,
+    window_provider: WindowProvider | None = None,
+    local_appdata_roots: Sequence[Path] | None = None,
+    launcher_binding_roots: Sequence[Path] | None = None,
+    current_project_root: Path | None = None,
+) -> GameWindowLocateResult | None:
+    """检测《白银之城》运行窗口或官方启动器绑定目录，并自动定位 WebView/日志缓存文件。
+
+    全程仅调用系统顶层窗口枚举、只读 WMI 查询与用户目录只读配置解析，
+    绝不打开游戏进程句柄、绝不读取进程内存；兼容游戏以管理员权限运行的场景。
+    """
+    provider = window_provider or enumerate_visible_windows
+    windows = list(provider())
+
+    ignored_pids = frozenset(pid for pid in (os.getpid(), os.getppid()) if pid > 0)
+    title_keywords = api_profile.cache_discovery.window_title_keywords
+    process_keywords = api_profile.cache_discovery.process_name_keywords
+
+    scored: list[tuple[int, VisibleWindowInfo]] = []
+    for win in windows:
+        score = _score_game_window(
+            win,
+            title_keywords=title_keywords,
+            process_keywords=process_keywords,
+            ignored_pids=ignored_pids,
+            current_project_root=current_project_root,
+        )
+        if score > 0:
+            scored.append((score, win))
+
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        best_win = scored[0][1]
+        if best_win.executable_path is not None:
+            game_root, search_dirs = _infer_game_root_and_search_dirs(
+                best_win.executable_path,
+                process_keywords=process_keywords,
+                local_appdata_roots=local_appdata_roots,
+            )
+            cache_target, all_files = _scan_cache_files_in_dirs(
+                search_dirs,
+                api_profile,
+                fallback_root=game_root,
+            )
+            return GameWindowLocateResult(
+                window_title=best_win.title,
+                pid=best_win.pid,
+                executable_path=best_win.executable_path,
+                game_root=game_root,
+                cache_target_path=cache_target,
+                cache_files=tuple(all_files),
+                searched_dirs=tuple(search_dirs),
+            )
+
+    # 兜底链路（兼容游戏以管理员提权运行时 WMI ExecutablePath 为空，或刚关闭游戏后导入的场景）：
+    # 仅真实桌面探测（window_provider is None）或显式注入 launcher_binding_roots 时启用。
+    if window_provider is not None and launcher_binding_roots is None:
+        return None
+
+    running_proc = (
+        _query_running_game_process_via_wmi(process_keywords) if window_provider is None else None
+    )
+    install_roots = _discover_install_roots_from_launcher_binding(
+        roaming_appdata_roots=launcher_binding_roots
+    )
+    if running_proc is not None and running_proc[2] is not None:
+        proc_root, _ = _infer_game_root_and_search_dirs(
+            running_proc[2],
+            process_keywords=process_keywords,
+            local_appdata_roots=local_appdata_roots,
+        )
+        if proc_root not in install_roots:
+            install_roots.insert(0, proc_root)
+
+    if not install_roots:
+        return None
+
+    game_root = install_roots[0]
+    exe_path = (
+        running_proc[2]
+        if (running_proc is not None and running_proc[2] is not None)
+        else _resolve_game_executable_in_root(game_root)
+    )
+    _, inferred_dirs = _infer_game_root_and_search_dirs(
+        exe_path,
+        process_keywords=process_keywords,
+        local_appdata_roots=local_appdata_roots,
+    )
+    fallback_search_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for cand in (game_root, game_root / "SilverPalace", *inferred_dirs):
+        try:
+            safe_d = reject_unsafe_path(cand, allow_missing=False).resolve()
+        except PathSecurityError:
+            continue
+        if safe_d.is_dir() and safe_d not in seen_dirs:
+            seen_dirs.add(safe_d)
+            fallback_search_dirs.append(safe_d)
+
+    cache_target, all_files = _scan_cache_files_in_dirs(
+        fallback_search_dirs,
+        api_profile,
+        fallback_root=game_root,
+    )
+    pid = running_proc[0] if running_proc is not None else 0
+    window_title = (
+        f"白银之城 ({running_proc[1]} · 启动器目录定位)"
+        if running_proc is not None
+        else "白银之城（官方启动器绑定目录）"
+    )
     return GameWindowLocateResult(
-        window_title=best_win.title,
-        pid=best_win.pid,
-        executable_path=best_win.executable_path,
+        window_title=window_title,
+        pid=pid,
+        executable_path=exe_path,
         game_root=game_root,
         cache_target_path=cache_target,
         cache_files=tuple(all_files),
-        searched_dirs=tuple(search_dirs),
+        searched_dirs=tuple(fallback_search_dirs),
     )

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import re
+import sys
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -32,8 +34,46 @@ DEFAULT_CACHE_SUBDIRS: tuple[str, ...] = (
     "Saved/Logs",
     "Logs",
 )
-MAX_DISCOVERY_DEPTH: int = 6
+MAX_DISCOVERY_DEPTH: int = 7
 MAX_DISCOVERY_FILES: int = 32
+
+# 启发式扫描跳过与抽卡缓存无关的 UE5 资产目录及 Chromium LevelDB 噪音目录
+_SKIP_HEURISTIC_DIRS: frozenset[str] = frozenset(
+    {
+        "engine",
+        "content",
+        "paks",
+        "installer",
+        "shaders",
+        "wwisesoundengine",
+        "hesdk",
+        "hesdkcrashdir",
+        "psoconfig",
+        "fastcheckcache",
+        "persistentdownloaddir",
+        "startupdownloaddir",
+        "siterecorder",
+        "basepakstate",
+        "sdk_temp",
+        "leveldb",
+        "extension rules",
+        "extension scripts",
+        "extension state",
+        "shared_proto_db",
+        "sync data",
+        "site characteristics database",
+        "local storage",
+        "session storage",
+        "indexeddb",
+        "code cache",
+        "browsermetrics",
+        "gpucache",
+        "dawnwebgpucache",
+        "dawngraphitecache",
+        "blob_storage",
+        "service worker",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,21 +141,117 @@ def validate_authorized_url(url: str, api_profile: ApiProfileConfig) -> str:
     return cleaned
 
 
-def _copy_readonly_bounded(src: Path, dst: Path, *, max_bytes: int) -> int:
-    """分块只读拷贝受游戏可能占用的日志文件，读取上限为 max_bytes（若超出则截取尾部）。"""
-    file_size = src.stat().st_size
-    start_offset = max(0, file_size - max_bytes)
-    copied = 0
-    with src.open("rb") as src_fp, dst.open("wb") as dst_fp:
+def _copy_readonly_shared_win32(src: Path, dst: Path, *, max_bytes: int) -> int:
+    """使用 Windows 标准只读共享模式（FILE_SHARE_ALL）拷贝运行中 CEF3 占用的缓存文件。"""
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    generic_read = 0x80000000
+    file_share_all = 0x00000001 | 0x00000002 | 0x00000004
+    open_existing = 3
+    file_begin = 0
+    invalid_handle = wintypes.HANDLE(-1).value
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileSizeEx.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int64)]
+    kernel32.GetFileSizeEx.restype = wintypes.BOOL
+    kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    kernel32.SetFilePointerEx.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(
+        str(src),
+        generic_read,
+        file_share_all,
+        None,
+        open_existing,
+        0,
+        None,
+    )
+    if handle == invalid_handle or int(handle) == -1:
+        err = ctypes.get_last_error()
+        raise PermissionError(f"Win32 共享只读打开失败（winerr={err}）：{src.name}")
+
+    try:
+        file_size_c = ctypes.c_int64(0)
+        if not kernel32.GetFileSizeEx(handle, ctypes.byref(file_size_c)):
+            err = ctypes.get_last_error()
+            raise OSError(f"获取文件大小失败（winerr={err}）：{src.name}")
+
+        start_offset = max(0, int(file_size_c.value) - max_bytes)
         if start_offset > 0:
-            src_fp.seek(start_offset)
-        while copied < max_bytes:
-            chunk = src_fp.read(min(65_536, max_bytes - copied))
-            if not chunk:
-                break
-            dst_fp.write(chunk)
-            copied += len(chunk)
-    return copied
+            new_pos = ctypes.c_int64(0)
+            if not kernel32.SetFilePointerEx(
+                handle,
+                ctypes.c_int64(start_offset),
+                ctypes.byref(new_pos),
+                file_begin,
+            ):
+                err = ctypes.get_last_error()
+                raise OSError(f"定位缓存偏移失败（winerr={err}）：{src.name}")
+
+        copied = 0
+        buf = ctypes.create_string_buffer(65_536)
+        read_cnt = wintypes.DWORD(0)
+        with dst.open("wb") as dst_fp:
+            while copied < max_bytes:
+                to_read = min(65_536, max_bytes - copied)
+                ok = kernel32.ReadFile(handle, buf, to_read, ctypes.byref(read_cnt), None)
+                if not ok:
+                    err = ctypes.get_last_error()
+                    raise OSError(f"读取共享缓存失败（winerr={err}）：{src.name}")
+                if read_cnt.value == 0:
+                    break
+                dst_fp.write(buf.raw[: read_cnt.value])
+                copied += int(read_cnt.value)
+        return copied
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _copy_readonly_bounded(src: Path, dst: Path, *, max_bytes: int) -> int:
+    """分块只读拷贝受游戏可能占用的缓存/日志文件，上限为 max_bytes（超出时截取尾部）。"""
+    try:
+        file_size = src.stat().st_size
+        start_offset = max(0, file_size - max_bytes)
+        copied = 0
+        with src.open("rb") as src_fp, dst.open("wb") as dst_fp:
+            if start_offset > 0:
+                src_fp.seek(start_offset)
+            while copied < max_bytes:
+                chunk = src_fp.read(min(65_536, max_bytes - copied))
+                if not chunk:
+                    break
+                dst_fp.write(chunk)
+                copied += len(chunk)
+        return copied
+    except PermissionError:
+        if sys.platform == "win32":
+            return _copy_readonly_shared_win32(src, dst, max_bytes=max_bytes)
+        raise
 
 
 _ASCII_PRINTABLE_TRANS_TABLE: bytes = bytes(b if 32 <= b <= 126 else 32 for b in range(256))
@@ -233,21 +369,49 @@ def discover_candidate_cache_files(
             )
         )
 
-    # 1. 优先采信 api_profile.json 中显式声明的缓存与日志相对路径
+    # 1. 优先采信 api_profile.json 中显式声明的缓存与日志相对路径（支持受控通配符如 webcache_*）
     candidate_rels = [
         *api_profile.cache_discovery.log_relative_paths,
         *api_profile.cache_discovery.webview_cache_relative_paths,
     ]
     for rel_path in candidate_rels:
+        normalized_rel = rel_path.replace("\\", "/").strip()
+        if (
+            not normalized_rel
+            or normalized_rel.startswith("/")
+            or ".." in normalized_rel.split("/")
+        ):
+            logger.warning(
+                "跳过不安全缓存路径配置：%s", redact_sensitive_text(rel_path, redact_keys)
+            )
+            continue
+        if any(ch in normalized_rel for ch in ("*", "?", "[")):
+            if "**" in normalized_rel:
+                logger.warning(
+                    "跳过含递归通配符的缓存路径配置：%s",
+                    redact_sensitive_text(rel_path, redact_keys),
+                )
+                continue
+            for matched in sorted(safe_target.glob(normalized_rel)):
+                if is_link_or_junction(matched) or not matched.is_file():
+                    continue
+                try:
+                    rel_part = matched.relative_to(safe_target)
+                    safe_file = ensure_within_root(safe_target, rel_part)
+                except (PathSecurityError, ValueError):
+                    continue
+                _add_file(safe_file, rel_part.as_posix())
+            continue
+
         try:
-            src_file = ensure_within_root(safe_target, rel_path)
+            src_file = ensure_within_root(safe_target, normalized_rel)
         except PathSecurityError as exc:
             logger.warning(
                 "跳过不安全缓存路径配置：%s", redact_sensitive_text(str(exc), redact_keys)
             )
             continue
         if src_file.is_file():
-            _add_file(src_file, rel_path)
+            _add_file(src_file, normalized_rel)
 
     # 2. 可选受限启发式扫描常见 Chromium/WebView2 缓存 (data_2/data_3) 与 UE5 日志 (.log)
     if include_heuristics:
@@ -261,16 +425,19 @@ def discover_candidate_cache_files(
                 dirnames[:] = [
                     d
                     for d in dirnames
-                    if not d.startswith(".") and not is_link_or_junction(cur_path / d)
+                    if not d.startswith(".")
+                    and d.casefold() not in _SKIP_HEURISTIC_DIRS
+                    and not is_link_or_junction(cur_path / d)
                 ]
 
+            in_webcache = any("webcache" in part.casefold() for part in cur_path.parts[base_depth:])
             for fname in filenames:
                 if len(found) >= MAX_DISCOVERY_FILES:
                     break
                 lower = fname.lower()
                 is_cache_bin = lower in DEFAULT_CACHE_FILENAMES
-                is_log_file = lower.endswith(".log") and (
-                    "log" in cur_path.name.lower() or "saved" in str(cur_path).lower()
+                is_log_file = (
+                    lower.endswith(".log") and not in_webcache and "log" in cur_path.name.lower()
                 )
                 if not (is_cache_bin or is_log_file):
                     continue
@@ -286,7 +453,14 @@ def discover_candidate_cache_files(
             if len(found) >= MAX_DISCOVERY_FILES:
                 break
 
-    found.sort(key=lambda item: item.mtime, reverse=True)
+    found.sort(
+        key=lambda item: (
+            item.path.name.lower() == "data_2",
+            item.path.name.lower() in DEFAULT_CACHE_FILENAMES,
+            item.mtime,
+        ),
+        reverse=True,
+    )
     return found
 
 

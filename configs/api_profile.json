@@ -1,18 +1,31 @@
 {
   "schema_version": "1.0",
   "data_status": "preview",
-  "source": "预留采集配置骨架（默认关闭，待 2026-12-14 实机合规核验）",
+  "source": "已依据 2026-12-11 官方预下载客户端校准 CEF3 (Chromium 128) 缓存与进程特征；采集通道仍默认关闭，待 12-14 开服实测 API 后启用",
   "verified_at": null,
-  "content_hash": "sha256:cf1c3660058f8fc55c84c44430312787c830c6a3524c9991ba831b6bdda6b46f",
+  "content_hash": "sha256:1f4c02d89ce078d8827627bb529e0e3c6003399ae6cb54412bf28e3630766c7b",
   "enabled": false,
   "require_https": true,
   "allowed_hosts": [
     "api.silverpalace.example.invalid"
   ],
   "cache_discovery": {
-    "log_relative_paths": [],
-    "webview_cache_relative_paths": [],
-    "max_scan_bytes": 16777216
+    "log_relative_paths": [
+      "SilverPalace/Saved/Logs/cef3.log"
+    ],
+    "webview_cache_relative_paths": [
+      "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_2",
+      "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_1",
+      "SilverPalace/Saved/webcache_*/Default/Cache/Cache_Data/data_3"
+    ],
+    "max_scan_bytes": 16777216,
+    "process_name_keywords": [
+      "silverpalaceclient-win64-shipping",
+      "silverpalaceclient",
+      "silverpalace",
+      "silver_palace",
+      "silver-palace"
+    ]
   },
   "url_extraction": {
     "url_pattern": "https://[a-zA-Z0-9.-]+/gacha/records\\?[^\\s\"'<>\\x00-\\x1f\\x7f]+",

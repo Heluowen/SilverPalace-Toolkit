@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -989,3 +990,106 @@ def test_http_collector_post_json_spa_hash_and_clipboard_extraction(tmp_path: Pa
 
     with pytest.raises(ValueError, match="Host"):
         HttpRequestConfig(headers={"Host": "spoof.example"})
+
+
+def test_launcher_binding_cef128_webcache_and_shared_readonly_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实测官方预下载架构：启动器绑定解析、CEF3 Chromium 128 缓存通配符与共享只读兜底。"""
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    # 1. 构造与官方预下载一致的目录结构（含 LevelDB 噪音与 webcache_6613_1/Default）
+    game_root = tmp_path / "Silver Palace"
+    exe_file = (
+        game_root / "SilverPalace" / "Binaries" / "Win64" / "SilverPalaceClient-Win64-Shipping.exe"
+    )
+    exe_file.parent.mkdir(parents=True)
+    exe_file.write_bytes(b"MZ")
+
+    # 噪音文件（应被启发式扫描跳过，不占满候选名额）
+    noise_log = (
+        game_root
+        / "SilverPalace"
+        / "Saved"
+        / "webcache_6613_1"
+        / "Default"
+        / "Extension Rules"
+        / "000003.log"
+    )
+    noise_log.parent.mkdir(parents=True)
+    noise_log.write_text("leveldb noise", encoding="utf-8")
+
+    # 真实 CEF3 128 缓存路径
+    cache_data2 = (
+        game_root
+        / "SilverPalace"
+        / "Saved"
+        / "webcache_6613_1"
+        / "Default"
+        / "Cache"
+        / "Cache_Data"
+        / "data_2"
+    )
+    cache_data2.parent.mkdir(parents=True)
+    cache_data2.write_bytes(
+        b"\x00\x01https://gacha.silverpalace.test/gacha/records?authkey=LIVE_TOKEN_999&lang=zh-cn\x00"
+    )
+
+    # 构造官方 CN 启动器绑定文件（含官方键名 SilverPalacerPath）
+    roaming = tmp_path / "Roaming"
+    binding_file = roaming / "SilverPalaceLauncherCN" / "game_install_binding.conf.dat"
+    binding_file.parent.mkdir(parents=True)
+    binding_file.write_text(
+        json.dumps([{"SilverPalacerPath": str(game_root), "version": 1}], ensure_ascii=False)
+        + "\ndeadbeef\n",
+        encoding="utf-8",
+    )
+
+    # 2. 模拟管理员提权运行（窗口列表为空），验证经启动器绑定秒级定位游戏目录与缓存
+    located = locate_game_cache_from_window(
+        bundle.api_profile,
+        window_provider=lambda: [],
+        local_appdata_roots=[tmp_path / "LocalAppData"],
+        launcher_binding_roots=[roaming],
+    )
+    assert located is not None
+    assert located.game_root == game_root.resolve()
+    assert located.executable_path == exe_file.resolve()
+    assert located.cache_files
+    assert located.cache_files[0].path == cache_data2.resolve()
+    assert all("Extension Rules" not in item.relative_label for item in located.cache_files)
+
+    # 3. 模拟标准 open() 触发 PermissionError（运行中 CEF3 占用），验证 Win32 共享只读兜底可提取 URL
+    from silver_palace.gacha.collectors import cache_extractor as ce_mod
+
+    enabled_profile = _enabled_api_profile(
+        bundle.api_profile,
+        log_paths=["SilverPalace/Saved/Logs/cef3.log"],
+    ).model_copy(
+        update={
+            "cache_discovery": bundle.api_profile.cache_discovery,
+        }
+    )
+
+    orig_open = Path.open
+
+    def _deny_src_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if self.resolve() == cache_data2.resolve() and "r" in mode:
+            raise PermissionError("simulated CEF3 share lock")
+        return orig_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", _deny_src_open)
+    if sys.platform == "win32":
+        extracted = extract_url_from_cache(
+            enabled_profile,
+            game_root=located.cache_target_path,
+            temp_root=tmp_path / "tmp_cache",
+            include_heuristics=False,
+        )
+        assert "LIVE_TOKEN_999" in extracted.auth_url
+        assert "LIVE_TOKEN_999" not in extracted.redacted_url
+        assert extracted.source_label.endswith("webcache_6613_1/Default/Cache/Cache_Data/data_2")
+    else:
+        assert callable(ce_mod._copy_readonly_shared_win32)
