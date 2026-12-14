@@ -11,8 +11,8 @@ using System.Text;
 [assembly: AssemblyDescription("白银之城侦探手账安全隔离启动器 (SilverPalace-Toolkit Launcher)")]
 [assembly: AssemblyProduct("SilverPalace-Toolkit")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 SilverPalace-Toolkit Contributors")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 namespace SilverPalaceLauncher
 {

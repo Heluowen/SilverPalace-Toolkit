@@ -1,13 +1,13 @@
 {
   "schema_version": "1.0",
-  "data_status": "preview",
-  "source": "已依据 2026-12-11 官方预下载客户端校准 CEF3 (Chromium 128) 缓存与进程特征；采集通道仍默认关闭，待 12-14 开服实测 API 后启用",
-  "verified_at": null,
-  "content_hash": "sha256:dfc0b265c52e4046ff531c1f5899a4c084ff4c8f9715c9caeab2ff17672b4a33",
-  "enabled": false,
+  "data_status": "verified",
+  "source": "2026-12-14 官方公测实机核验（国服 pd-release-cn-gacha.happyelement.com.cn 定向代理 + Bearer 分页）",
+  "verified_at": "2026-12-14T03:02:00Z",
+  "content_hash": "sha256:e34a370e494a7597d27f551c018432a096bf0b5cbc30b1670d382157b995e67c",
+  "enabled": true,
   "require_https": true,
   "allowed_hosts": [
-    "api.silverpalace.example.invalid"
+    "pd-release-cn-gacha.happyelement.com.cn"
   ],
   "cache_discovery": {
     "log_relative_paths": [
@@ -29,12 +29,15 @@
     ]
   },
   "url_extraction": {
-    "url_pattern": "https://[a-zA-Z0-9.-]+/gacha/records\\?[^\\s\"'<>\\x00-\\x1f\\x7f]+",
+    "url_pattern": "https://pd-release-cn-gacha\\.happyelement\\.com\\.cn/gacha/redirect\\?[^\\s\\\"'<>\\x00-\\x1f\\x7f]+",
     "redact_query_keys": [
-      "authkey",
-      "token",
       "ticket",
       "sign",
+      "role_id",
+      "user_id",
+      "udid",
+      "authkey",
+      "token",
       "session"
     ]
   },
@@ -51,14 +54,14 @@
     "max_retries": 3
   },
   "response_mapping": {
-    "list_path": "data.list",
+    "list_path": "data.log_data",
     "remote_id": "id",
-    "pool_type": "pool_type",
+    "pool_type": "pool_type_name",
     "raw_item_id": "item_id",
-    "item_name": "name",
-    "item_type": "item_type",
-    "rarity": "rarity",
-    "pulled_at": "time",
+    "item_name": "item_name",
+    "item_type": "item_type_name",
+    "rarity": "level",
+    "pulled_at": "date",
     "source_order": "order"
   }
 }

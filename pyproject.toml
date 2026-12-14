@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "silver-palace-toolkit"
-version = "0.1.0"
+version = "1.0.0"
 description = "《白银之城》桌面破幕分析与侦探手账工具（纯本地离线优先）"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -18,6 +18,7 @@ dependencies = [
     "pywin32>=306; sys_platform == 'win32'",
     "PySide6>=6.7,<6.10",
     "PySide6-Fluent-Widgets>=1.6,<2.0",
+    "cryptography>=50.0",
 ]
 
 [project.urls]

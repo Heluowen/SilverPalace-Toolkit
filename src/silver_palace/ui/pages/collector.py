@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
@@ -34,6 +34,14 @@ from silver_palace.gacha.collectors.file_io import (
     import_csv,
     import_spgf_json,
 )
+from silver_palace.gacha.collectors.proxy_collector import (
+    CapturedPoolBatch,
+    ProxyCAManager,
+    ProxyCaptureSnapshot,
+    ProxyCollectorError,
+    SilverPalaceProxySession,
+    mask_role_id,
+)
 from silver_palace.gacha.collectors.window_locator import (
     GameWindowLocateResult,
     WindowProvider,
@@ -51,7 +59,7 @@ from silver_palace.models.schema import (
 )
 from silver_palace.paths import PathSecurityError
 from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
-from silver_palace.ui.safe_text import enforce_plain_text_labels
+from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import PreviewNoticeBanner
@@ -59,7 +67,9 @@ from silver_palace.ui.workers import CacheSyncWorker, HttpCollectWorker
 
 
 class CollectorInterface(QScrollArea):
-    """v1.0 记录同步页面（离线文件/手动/演示 + 本地游戏缓存只读提取 + 粘贴 URL；绝无内存读取）。"""
+    """v1.0 记录同步页面（本机定向代理捕获 + 链接/缓存 + 手动补录 + JSON/CSV；绝无内存读取）。"""
+
+    _proxy_snapshot_signal = Signal(object)
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -67,6 +77,7 @@ class CollectorInterface(QScrollArea):
         self._state = state
         self._http_worker: HttpCollectWorker | None = None
         self._cache_worker: CacheSyncWorker | None = None
+        self._proxy_session: SilverPalaceProxySession | None = None
         self._last_clipboard_digest: str | None = None
         self._window_filter_installed = False
 
@@ -92,7 +103,7 @@ class CollectorInterface(QScrollArea):
         reserved_layout.setSpacing(10)
 
         res_header = QHBoxLayout()
-        res_title = QLabel("通过链接或游戏缓存同步")
+        res_title = QLabel("一键代理自动捕获 & 链接/缓存同步")
         res_title.setObjectName("SectionTitle")
         self.auto_clipboard_checkbox = CheckBox("切回窗口自动识别剪贴板链接")
         # R6：默认关闭自动剪贴板读取，需用户显式勾选开启（仍可随时手动点击「读取剪贴板」）
@@ -102,9 +113,33 @@ class CollectorInterface(QScrollArea):
         res_header.addWidget(self.auto_clipboard_checkbox)
 
         self.reserved_status_lbl = QLabel("")
+        self.reserved_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.reserved_status_lbl.setWordWrap(True)
 
-        # 1a. 粘贴或从剪贴板识别官方 HTTPS 授权 URL 拉取（排在最前）
+        # 1-proxy. 公测推荐：本机定向代理一键捕获（攻克一次性 ticket，自动拉取所点卡池全部分页）
+        proxy_row = QHBoxLayout()
+        proxy_row.setSpacing(8)
+        self.proxy_start_btn = PrimaryPushButton("开启代理自动捕获（推荐）")
+        self.proxy_start_btn.clicked.connect(self._on_start_proxy_capture)
+        self.proxy_stop_import_btn = PushButton("停止并导入数据库")
+        self.proxy_stop_import_btn.setEnabled(False)
+        self.proxy_stop_import_btn.clicked.connect(self._on_stop_proxy_and_import)
+        self.proxy_uninstall_ca_btn = PushButton("卸载本机代理证书")
+        self.proxy_uninstall_ca_btn.clicked.connect(self._on_uninstall_proxy_ca)
+        proxy_row.addWidget(self.proxy_start_btn)
+        proxy_row.addWidget(self.proxy_stop_import_btn)
+        proxy_row.addWidget(self.proxy_uninstall_ca_btn)
+        proxy_row.addStretch(1)
+
+        self.proxy_status_lbl = QLabel(
+            "使用方法：点「开启代理自动捕获」→ 进游戏逐个点开想同步的「破幕历史」"
+            "→ 点「停止并导入数据库」（仅旁路官方抽卡域名，退出自动还原网络）。"
+        )
+        self.proxy_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        self.proxy_status_lbl.setObjectName("MutedText")
+        self.proxy_status_lbl.setWordWrap(True)
+
+        # 1a. 粘贴或从剪贴板识别官方 HTTPS 授权 URL 拉取
         url_row = QHBoxLayout()
         url_row.setSpacing(8)
         self.auth_url_edit = LineEdit()
@@ -114,7 +149,7 @@ class CollectorInterface(QScrollArea):
         self.read_clipboard_btn.clicked.connect(
             lambda: self.detect_clipboard_url_action(silent=False)
         )
-        self.fetch_url_btn = PrimaryPushButton("通过链接同步")
+        self.fetch_url_btn = PushButton("通过链接同步")
         self.fetch_url_btn.clicked.connect(self._on_fetch_manual_url)
         url_row.addWidget(self.auth_url_edit, 1)
         url_row.addWidget(self.read_clipboard_btn)
@@ -156,6 +191,8 @@ class CollectorInterface(QScrollArea):
 
         reserved_layout.addLayout(res_header)
         reserved_layout.addWidget(self.reserved_status_lbl)
+        reserved_layout.addLayout(proxy_row)
+        reserved_layout.addWidget(self.proxy_status_lbl)
         reserved_layout.addLayout(url_row)
         reserved_layout.addLayout(cache_input_row)
         reserved_layout.addLayout(cache_btn_row)
@@ -249,6 +286,7 @@ class CollectorInterface(QScrollArea):
 
         self._state.config_reloaded.connect(self._refresh_config_state)
         self._state.theme_changed.connect(self._apply_theme)
+        self._proxy_snapshot_signal.connect(self._on_proxy_snapshot)
 
         self._apply_theme()
         enforce_plain_text_labels(self)
@@ -335,13 +373,17 @@ class CollectorInterface(QScrollArea):
         self._refresh_completer()
         api_cfg = self._state.bundle.api_profile
         enabled = api_cfg.enabled
-        self.sync_cache_btn.setEnabled(enabled)
-        self.auth_url_edit.setEnabled(enabled)
-        self.fetch_url_btn.setEnabled(enabled)
+        proxy_running = self._proxy_session is not None
+        self.proxy_start_btn.setEnabled(enabled and not proxy_running)
+        self.proxy_stop_import_btn.setEnabled(proxy_running)
+        self.sync_cache_btn.setEnabled(enabled and not proxy_running)
+        self.auth_url_edit.setEnabled(enabled and not proxy_running)
+        self.fetch_url_btn.setEnabled(enabled and not proxy_running)
         pal = self._state.palette
         if enabled:
             self.reserved_status_lbl.setText(
-                "已开启在线同步，可直接粘贴链接或选择游戏目录自动提取。"
+                "已适配 2026-12-14 公测实机协议"
+                "（推荐使用下方「开启代理自动捕获」，支持全分页自动拉取）。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.emerald}; font-size: 12px;")
         else:
@@ -506,7 +548,12 @@ class CollectorInterface(QScrollArea):
         return True
 
     def shutdown_workers(self) -> None:
-        """窗口关闭前安全等待后台采集线程结束，防止 QThread 悬空崩溃。"""
+        """窗口关闭前安全停止代理（强制还原系统网络代理）并等待后台线程结束。"""
+        if self._proxy_session is not None:
+            try:
+                self._proxy_session.stop()
+            finally:
+                self._proxy_session = None
         for worker in (self._http_worker, self._cache_worker):
             if worker is not None and worker.isRunning():
                 worker.requestInterruption()
@@ -515,9 +562,181 @@ class CollectorInterface(QScrollArea):
         self._cache_worker = None
 
     def _is_any_sync_running(self) -> bool:
-        return (self._http_worker is not None and self._http_worker.isRunning()) or (
-            self._cache_worker is not None and self._cache_worker.isRunning()
+        return (
+            self._proxy_session is not None
+            or (self._http_worker is not None and self._http_worker.isRunning())
+            or (self._cache_worker is not None and self._cache_worker.isRunning())
         )
+
+    def _on_start_proxy_capture(self) -> None:
+        if self._is_any_sync_running():
+            InfoBar.warning(
+                title="同步进行中",
+                content="已有代理捕获或在线拉取任务在运行。",
+                parent=self,
+            )
+            return
+        api_cfg = self._state.bundle.api_profile
+        if not api_cfg.enabled:
+            InfoBar.warning(
+                title="在线同步未开启",
+                content="当前配置未启用在线同步。",
+                parent=self,
+            )
+            return
+
+        ca_mgr = ProxyCAManager(self._state.paths.data_dir)
+        if not ca_mgr.is_ca_trusted_current_user():
+            confirmed = ask_plain_question(
+                self,
+                "开启本机定向代理捕获",
+                "首次开启需向当前用户受信任根证书库安装一张本机随机生成的临时本地证书"
+                "（无需管理员权限，稍后 Windows 会弹出确认窗口，请点「是」）。\n\n"
+                "安全承诺：\n"
+                "• 仅旁路《白银之城》官方抽卡记录域名，其他所有流量原样透传；\n"
+                "• 绝不修改游戏文件、绝不读取游戏内存；\n"
+                "• 停止或关闭软件时立即自动还原系统代理，随时可点「卸载本机代理证书」清除。\n\n"
+                "是否立即开启？",
+            )
+            if not confirmed:
+                return
+
+        session = SilverPalaceProxySession(
+            data_dir=self._state.paths.data_dir,
+            api_profile=api_cfg,
+            items_config=self._state.bundle.items,
+            on_snapshot=self._proxy_snapshot_signal.emit,
+            configure_system_proxy=True,
+        )
+        try:
+            port = session.start()
+        except (ProxyCollectorError, OSError) as exc:
+            session.stop()
+            reason = redact_sensitive_text(str(exc))
+            self.proxy_status_lbl.setText(f"启动代理失败：{reason}")
+            InfoBar.error(title="启动代理失败", content=reason, parent=self, duration=4500)
+            return
+
+        self._proxy_session = session
+        self._refresh_config_state()
+        InfoBar.success(
+            title="本机定向代理已就绪",
+            content=(
+                f"已监听 127.0.0.1:{port}。现在请切回游戏逐个点开想同步的「破幕历史」，"
+                "全部点完后回来点击「停止并导入数据库」即可！"
+            ),
+            parent=self,
+            duration=5000,
+        )
+
+    def _on_proxy_snapshot(self, snap_obj: object) -> None:
+        if not isinstance(snap_obj, ProxyCaptureSnapshot):
+            return
+        if snap_obj.captured_pools:
+            summary_parts = [f"{name} {cnt} 条" for name, cnt in snap_obj.captured_pools.items()]
+            uid_part = f"UID {snap_obj.role_id_masked} · " if snap_obj.role_id_masked else ""
+            self.proxy_status_lbl.setText(
+                f"监听中（127.0.0.1:{snap_obj.listening_port}）| {uid_part}"
+                f"已捕获 {' · '.join(summary_parts)}（共 {snap_obj.total_records} 条）—— "
+                "点完所有卡池后请点击「停止并导入数据库」"
+            )
+        else:
+            self.proxy_status_lbl.setText(snap_obj.status_message)
+
+    def import_proxy_batches(self, batches: list[CapturedPoolBatch]) -> tuple[int, int]:
+        """将代理捕获到的全部卡池批次写入本地 SQLite 并自动创建/切换对应账号。"""
+        total_inserted = 0
+        total_skipped = 0
+        last_acct_id: int | None = None
+        for batch in batches:
+            acct = self._state.db.create_or_get_account(
+                batch.role_id,
+                region=batch.region,
+                server_timezone=batch.server_timezone,
+                nickname=f"白银侦探·{mask_role_id(batch.role_id)}",
+            )
+            if acct.id is None:
+                continue
+            last_acct_id = acct.id
+            if batch.records:
+                res = self._state.db.insert_records(acct.id, list(batch.records))
+                total_inserted += res.inserted_count
+                total_skipped += res.skipped_count
+        if last_acct_id is not None:
+            self._state.refresh_accounts_and_data(preferred_account_id=last_acct_id)
+        return total_inserted, total_skipped
+
+    def _on_stop_proxy_and_import(self) -> None:
+        session = self._proxy_session
+        if session is None:
+            return
+        self.proxy_stop_import_btn.setEnabled(False)
+        self.proxy_status_lbl.setText("正在还原系统代理并等待分页拉取完成…")
+        try:
+            batches = session.stop()
+        finally:
+            self._proxy_session = None
+            self._refresh_config_state()
+
+        if not batches:
+            self.proxy_status_lbl.setText(
+                "代理已关闭并还原网络设置，本次未捕获到新的破幕历史记录。"
+            )
+            InfoBar.warning(
+                title="未捕获到记录",
+                content="已还原系统代理。请确认在代理开启期间于游戏内点开过「破幕历史」页面。",
+                parent=self,
+                duration=4000,
+            )
+            return
+
+        try:
+            inserted, skipped = self.import_proxy_batches(batches)
+        except (DatabaseError, ValueError) as exc:
+            reason = redact_sensitive_text(str(exc))
+            self.proxy_status_lbl.setText(f"已还原系统代理，但入库失败：{reason}")
+            InfoBar.error(title="入库失败", content=reason, parent=self, duration=4500)
+            return
+
+        pool_desc = "、".join(f"{b.pool_display_name}({len(b.records)}条)" for b in batches)
+        self.proxy_status_lbl.setText(
+            f"代理已关闭并还原网络！导入完成：新增 {inserted} 条，"
+            f"跳过重复 {skipped} 条（{pool_desc}）。"
+        )
+        InfoBar.success(
+            title="代理同步导入完成",
+            content=f"已还原系统代理。新增 {inserted} 条，跳过重复 {skipped} 条。",
+            parent=self,
+            duration=4500,
+        )
+
+    def _on_uninstall_proxy_ca(self) -> None:
+        if self._proxy_session is not None:
+            InfoBar.warning(
+                title="请先停止代理捕获",
+                content="请先点击「停止并导入数据库」关闭代理，再卸载本机代理证书。",
+                parent=self,
+            )
+            return
+        ca_mgr = ProxyCAManager(self._state.paths.data_dir)
+        removed = ca_mgr.uninstall_ca_current_user(remove_files=True)
+        if removed:
+            self.proxy_status_lbl.setText(
+                "已从当前用户证书库彻底卸载本机代理 CA 并清理本地证书文件。"
+            )
+            InfoBar.success(
+                title="已卸载代理证书",
+                content="本机代理证书已从当前用户根证书库移除。",
+                parent=self,
+                duration=3500,
+            )
+        else:
+            InfoBar.warning(
+                title="未检测到已安装证书",
+                content="当前用户证书库中未找到本工具的代理证书（本地缓存文件已顺手清理）。",
+                parent=self,
+                duration=3500,
+            )
 
     def _on_browse_cache_dir(self) -> None:
         chosen = QFileDialog.getExistingDirectory(

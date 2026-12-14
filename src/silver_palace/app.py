@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from silver_palace import APP_NAME
 from silver_palace.config_loader import ConfigValidationError, load_config_bundle
+from silver_palace.gacha.collectors.proxy_collector import restore_stale_proxy_if_needed
 from silver_palace.models.database import Database
 from silver_palace.models.migrations import DatabaseMigrationError, FutureSchemaVersionError
 from silver_palace.paths import AppPaths, PathSecurityError, ensure_user_dirs
@@ -29,6 +30,7 @@ def create_main_window(
 ) -> MainWindow:
     """构建完整就绪的 MainWindow 实例（供正式启动与 pytest-qt 无头冒烟共用）。"""
     ensure_user_dirs(paths, apply_dacl=True)
+    restore_stale_proxy_if_needed(paths.data_dir)
     bundle = load_config_bundle(paths, verify_content_hash=True)
     db = Database(paths.db_path, backups_dir=paths.backups_dir)
 

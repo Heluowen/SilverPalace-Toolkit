@@ -4,21 +4,21 @@
 > An offline-first, security-hardened desktop gacha analyzer & detective dossier toolkit for *Silver Palace*.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-74B6E8.svg)](LICENSE)
-[![Version: v0.1.0](https://img.shields.io/badge/Version-v0.1.0%20(v1.0%20MVP%20Pre--Release)-2A5D96.svg)](pyproject.toml)
+[![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0%20(%E5%85%AC%E6%B5%8B%E9%A6%96%E5%8F%91%E6%AD%A3%E5%BC%8F%E7%89%88)-2A5D96.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#安装与运行--installation--usage)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Heluowen%2FSilverPalace--Toolkit-181717.svg)](https://github.com/Heluowen/SilverPalace-Toolkit)
 
 ---
 
-## 核心特性 / Key Features (`v0.1.0` · v1.0 首发 MVP 预发布版)
+## 核心特性 / Key Features (`v1.0.0` · 2026-12-14 公测首发正式版)
 
 - **《白银之城》液银雾都 Fluent 桌面端**：基于 `PySide6` + `PySide6-Fluent-Widgets` 与**全原生 `QPainter` 抗锯齿矢量图表**（环形饼图、出金分布柱状图、四维欧气雷达图）及**液银呼吸雾光 × 维多利亚双齿轮动态背景**，零 OCR、零 `matplotlib`；支持雾都深色（`#0B111C`）与白银浅色（`#F1F5FA`）一键切换，启动前通过 `QT_SCALE_FACTOR` 统一适配 75%～200% DPI 缩放。
 - **六大独立核心页面**：
   1. **总览手账**：破幕 KPI（按实机规则 360 晶体/抽折算）、五大卡池保底进度条、快速账号切换与一键演示数据体验。
-  2. **破幕分析**：限时剧目 / 限时独白 / 基础剧目 / 固定独白 / 首演剧目五池切换、五星持有墙、彩色出金间隔序列条、原生 `QPainter` 双图表与离线反应釜晶体抽数规划器（精确 DP 计算出货概率）。
+  2. **破幕分析**：限时剧目 / 限时独白 / 固定剧目 / 固定独白 / 首演剧目五池切换、五星持有墙、彩色出金间隔序列条、原生 `QPainter` 双图表与离线反应釜晶体抽数规划器（精确 DP 计算出货概率）。
   3. **欧非档案**：确定性固定种子向量化蒙特卡洛（50,000 次约 0.03s）、完整纳入尾段已垫抽数消除幸存者偏差、不歪/常驻池 30% 权重自动重分配、维多利亚侦探六档评级与 **2x 超采样极夜杂志封面战报长图**（**默认隐藏 UID 且清除全部 PNG 元数据**）。
-  4. **记录同步**：按使用频率自上而下排布——`HTTP/HTTPS` 链接同步（支持 `GET` 与 `POST + JSON Body`、只读游戏窗口定位缓存、显式开启的剪贴板白名单链接识别）、词典补全手动补录、以及 `SPGF v1` JSON / 防公式注入 UTF-8-BOM CSV 导入导出。
+  4. **记录同步**：**公测实机一键定向代理自动同步**（仅旁路官方抽卡域名 `pd-release-cn-gacha.happyelement.com.cn`，自动获取一次性实时 Bearer Token 并全分页拉取所点卡池全部历史，退出自动还原系统代理，支持一键卸载本机 CA 证书），同时支持链接/缓存同步、词典补全手动补录与 `SPGF v1` JSON / 防公式注入 CSV 导入导出。
   5. **破幕明细**：多条件筛选与搜索、每行展示对应角色/武器圆角缩略图标与星级描边、服务器时区隔离展示、复选框多选批量修改/删除、一键重算卡池期数与**事务化原子一步撤销**。
   6. **设置与数据**：内置 GitHub 版本检测与安全同步更新器、多账号与服务器时区管理、深浅主题与缩放配置、已校准卡池规则只读表（360 晶体/抽，基础 0.8%/6%/93.2%）、社区 `.zip` 静态数据包六层安全白名单导入、SQLite 在线热备份与安全恢复。
 
@@ -85,7 +85,7 @@ uv run python -m scripts.build_exe
 
 > 仓库内保留 [PLAN.md](PLAN.md) 与 [fix_list.md](fix_list.md) 作为公开的架构设计与门禁审计记录（不含任何密钥或本机路径）。
 
-- **v0.1.0（当前 · v1.0 首发 MVP 预发布版）**：破幕抽卡核心闭环、实机校准五池规则（360 晶体/抽，0.8%/6%/93.2%）、固定种子欧非档案、2x 极夜杂志战报图、只读窗口定位与内置 GitHub 安全更新器。
+- **v1.0.0（当前 · 2026-12-14 公测首发正式版）**：攻克公测一次性 `ticket` 限制的本机定向安全代理全分页自动同步、实机校准五池规则（360 晶体/抽，0.8%/6%/93.2%）、固定种子欧非档案、2x 极夜杂志战报图、全角色/武器头像明细库与 Ed25519 强制验签在线更新器。
 - **v1.1（公测后 1～2 周 · Gate 4）**：图鉴百科（规范化 `item_id` 持有联动与活动赠送补录）、多目标两步法 3:1 材料合成与混合副本体力估算、服务器时区体力倒计时与周本清单。
 - **v1.2（公测后 2～4 周 · Gate 5）**：遗物当前分与潜力分双评分、双件替换对比、整套配装仓与可选托盘提醒。
 

@@ -388,21 +388,35 @@ def _enabled_api_profile(
     payload["pagination"]["total_timeout_s"] = total_timeout_s
     payload["pagination"]["request_interval_ms"] = 50
     payload["cache_discovery"]["log_relative_paths"] = log_paths or ["logs/game_webview.log"]
+    payload["url_extraction"]["url_pattern"] = (
+        r"https://[a-zA-Z0-9.-]+/gacha/records\?[^\s\"'<>\x00-\x1f\x7f]+"
+    )
+    payload["response_mapping"] = {
+        "list_path": "data.list",
+        "remote_id": "id",
+        "pool_type": "pool_type",
+        "raw_item_id": "item_id",
+        "item_name": "name",
+        "item_type": "item_type",
+        "rarity": "rarity",
+        "pulled_at": "time",
+        "source_order": "order",
+    }
     return ApiProfileConfig.model_validate(payload)
 
 
 def test_default_disabled_feature_flag_blocks_cache_and_http_collectors(tmp_path: Path) -> None:
-    """P0-02：默认 configs/api_profile.json enabled=False，缓存提取与 HTTP 采集均安全拒绝。"""
+    """P0-02：当 api_profile.enabled=False 时，缓存提取与 HTTP 采集均安全拒绝。"""
     paths, _ = _load_bundle(tmp_path)
     bundle = load_config_bundle(paths)
-    assert bundle.api_profile.enabled is False
+    disabled_profile = bundle.api_profile.model_copy(update={"enabled": False})
 
     with pytest.raises(CollectorDisabledError, match="默认处于关闭状态"):
-        extract_url_from_cache(bundle.api_profile, game_root=tmp_path)
+        extract_url_from_cache(disabled_profile, game_root=tmp_path)
 
     collector = HttpGachaCollector(
-        api_profile=bundle.api_profile,
-        auth_url="https://api.silverpalace.example.invalid/gacha/records?authkey=secret",
+        api_profile=disabled_profile,
+        auth_url="https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect?ticket=secret",
     )
     with pytest.raises(CollectorDisabledError, match="默认处于关闭状态"):
         collector.collect()
@@ -891,7 +905,14 @@ def test_http_collector_post_json_spa_hash_and_clipboard_extraction(tmp_path: Pa
                 headers={"X-Client-Channel": "desktop"},
             ),
             "response_mapping": bundle.api_profile.response_mapping.model_copy(
-                update={"list_path": "data"}
+                update={
+                    "list_path": "data",
+                    "pool_type": "pool_type",
+                    "item_name": "name",
+                    "item_type": "item_type",
+                    "rarity": "rarity",
+                    "pulled_at": "time",
+                }
             ),
         }
     )
@@ -1129,3 +1150,143 @@ def test_launcher_binding_cef128_webcache_and_shared_readonly_copy(
     assert extracted_spa.auth_url.endswith("#/gacha?authkey=NEW_SPA_2026")
     assert "NEW_SPA_2026" not in extracted_spa.redacted_url
     assert extracted_spa.source_label.endswith("webcache_6613_1/Default/History")
+
+
+def test_proxy_collector_ca_parser_multipage_and_security_boundaries(tmp_path: Path) -> None:
+    """2026-12-14 公测定向代理采集器测试：本机 CA、level 映射、Bearer 游标分页与白名单拦截。"""
+    from silver_palace.gacha.collectors.proxy_collector import (
+        ProxyCAManager,
+        ProxyCollectorError,
+        fetch_all_pages_with_bearer_token,
+        mask_role_id,
+        parse_silver_palace_gacha_rows,
+        resolve_pool_type,
+        timeoffset_seconds_to_iana_tz,
+    )
+
+    paths, _ = _load_bundle(tmp_path)
+    bundle = load_config_bundle(paths)
+
+    # 1. 每机独立 CA 与单域名 SAN 叶子证书生成
+    ca_mgr = ProxyCAManager(tmp_path / "proxy_data")
+    cert, _key, thumb = ca_mgr.ensure_ca()
+    assert len(thumb) == 40
+    assert cert.subject == cert.issuer
+    leaf_pem, leaf_key = ca_mgr.build_leaf_cert_files("pd-release-cn-gacha.happyelement.com.cn")
+    assert leaf_pem.is_file() and leaf_key.is_file()
+
+    # 2. 真实公测 get_list 记录解析（含 level 0..4、同秒十连防重与词典 item_id 映射）
+    assert timeoffset_seconds_to_iana_tz(28800) == "Etc/GMT-8"
+    assert mask_role_id("100086420") == "10***20"
+    assert resolve_pool_type("固定剧目", "1001") == "standard_drama"
+    assert resolve_pool_type("限时剧目", "2001") == "limited_drama"
+    assert resolve_pool_type("限时独白", "3001") == "limited_monologue"
+    assert resolve_pool_type("首演剧目", "4001") == "debut_drama"
+
+    raw_newest_first = [
+        {
+            "pool_type_name": "固定剧目",
+            "item_name": "灰姑娘",
+            "item_type_name": "角色",
+            "date": "2026-12-14 10:51:31",
+            "level": 4,
+        },
+        {
+            "pool_type_name": "固定剧目",
+            "item_name": "阿芙",
+            "item_type_name": "角色",
+            "date": "2026-12-14 10:51:31",
+            "level": 1,
+        },
+        {
+            "pool_type_name": "固定剧目",
+            "item_name": "银币之谜",
+            "item_type_name": "动机",
+            "date": "2026-12-14 10:51:31",
+            "level": 0,
+        },
+    ]
+    pt, display, records = parse_silver_palace_gacha_rows(
+        raw_newest_first,
+        pool_id="1001",
+        server_timezone="Etc/GMT-8",
+        items_config=bundle.items,
+        source_batch_id="proxy_test",
+    )
+    assert pt == "standard_drama"
+    assert display == "固定剧目"
+    assert len(records) == 3
+    # 翻转后按真实抽卡顺序从旧到新，seq_in_batch 严格递增 0, 1, 2
+    assert [r.item_name for r in records] == ["银币之谜", "阿芙", "灰姑娘"]
+    assert [r.seq_in_batch for r in records] == [0, 1, 2]
+    assert [r.rarity for r in records] == [3, 4, 5]
+    assert [r.is_rate_up for r in records] == [None, False, True]
+    assert records[1].item_id == "char_alf"
+    assert records[2].item_id == "char_ashley"
+
+    # 3. 验证写入本地 SQLite 后再次重复导入 100% 精准去重
+    db = Database(tmp_path / "proxy_dedup.db")
+    try:
+        acct = db.create_or_get_account("100086420")
+        assert acct.id is not None
+        r1 = db.insert_records(acct.id, records)
+        r2 = db.insert_records(acct.id, records)
+        assert r1.inserted_count == 3 and r1.skipped_count == 0
+        assert r2.inserted_count == 0 and r2.skipped_count == 3
+    finally:
+        db.close()
+
+    # 4. Bearer Token 多页游标自动翻页 + 非白名单主机严格拦截
+    seen_auth: list[str] = []
+
+    def _mock_get_list(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("Authorization", ""))
+        page = request.url.params.get("page", "1")
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "desc": "ok",
+                    "data": {
+                        "total_page": 2,
+                        "next_cursor": "CUR_PAGE_2",
+                        "log_data": raw_newest_first[:2],
+                    },
+                },
+            )
+        assert request.url.params.get("cursor") == "CUR_PAGE_2"
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "desc": "ok",
+                "data": {
+                    "total_page": 2,
+                    "next_cursor": "",
+                    "log_data": raw_newest_first[2:],
+                },
+            },
+        )
+
+    fetched_rows, total_pages = fetch_all_pages_with_bearer_token(
+        host="pd-release-cn-gacha.happyelement.com.cn",
+        list_path="/server/index.php/gacha/get_list",
+        access_token="SECRET_BEARER_43",
+        api_profile=bundle.api_profile,
+        transport=httpx.MockTransport(_mock_get_list),
+        sleep_fn=lambda _s: None,
+    )
+    assert total_pages == 2
+    assert len(fetched_rows) == 3
+    assert seen_auth == ["Bearer SECRET_BEARER_43", "Bearer SECRET_BEARER_43"]
+
+    with pytest.raises(ProxyCollectorError, match="白名单"):
+        fetch_all_pages_with_bearer_token(
+            host="evil.attacker.invalid",
+            list_path="/server/index.php/gacha/get_list",
+            access_token="SECRET_BEARER_43",
+            api_profile=bundle.api_profile,
+            transport=httpx.MockTransport(_mock_get_list),
+            sleep_fn=lambda _s: None,
+        )

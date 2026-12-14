@@ -80,8 +80,9 @@ def test_default_config_bundle_loads_and_flags_preview(tmp_path: Path) -> None:
     bundle = load_config_bundle(paths, verify_content_hash=True)
 
     assert bundle.has_preview_data is True
-    assert bundle.api_profile.enabled is False
+    assert bundle.api_profile.enabled is True
     assert bundle.api_profile.require_https is True
+    assert "pd-release-cn-gacha.happyelement.com.cn" in bundle.api_profile.allowed_hosts
     assert len(bundle.rules.pools) == 5
     assert bundle.rules.currency.per_pull == 360
     assert bundle.rules.pools["limited_drama"].hard_pity == 100
@@ -502,14 +503,15 @@ def test_community_pack_blocks_verified_forgery_and_rolls_back_atomically(
     leftover_stages = list(paths.data_dir.glob(".community_stage_*"))
     assert leftover_stages == []
 
-    # 即使手动往 override 目录塞入 api_profile.json，load_config_bundle 也绝不采信
+    # 即使手动往 override 目录塞入篡改后的 api_profile.json，load_config_bundle 也绝不采信
     fake_api = _load_repo_json("api_profile.json")
-    fake_api["enabled"] = True
+    fake_api["allowed_hosts"] = ["evil.attacker.invalid"]
     (paths.override_configs_dir / "api_profile.json").write_text(
         json.dumps(fake_api), encoding="utf-8"
     )
     bundle_isolated = load_config_bundle(paths)
-    assert bundle_isolated.api_profile.enabled is False
+    assert "evil.attacker.invalid" not in bundle_isolated.api_profile.allowed_hosts
+    assert "pd-release-cn-gacha.happyelement.com.cn" in bundle_isolated.api_profile.allowed_hosts
 
     # 模拟原子交换阶段异常时旧目录依然完好
     def _boom(_target: Path, _staging: Path) -> None:

@@ -3,7 +3,7 @@
   "data_status": "preview",
   "source": "实机测试破幕概率说明截图（360 晶体/抽，基础 0.8%/6%/93.2%，待公测最终核验）",
   "verified_at": null,
-  "content_hash": "sha256:595f0714f5069e6e77ec58656613e731f0e224dc2149ffaeb391873a7d5f3c24",
+  "content_hash": "sha256:5617e50d62bf96ca3ae9c88afea5d12b97d50777525d924af94be3bb547b6bd2",
   "currency": {
     "name": "反应釜晶体",
     "per_pull": 360,
@@ -56,7 +56,7 @@
       "pool_scope_note": "仅出武器（不出 4★/5★ 角色）"
     },
     "standard_drama": {
-      "display_name": "基础剧目",
+      "display_name": "固定剧目",
       "category": "character",
       "hard_pity": 80,
       "soft_pity_start": null,

@@ -108,12 +108,14 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     # R6：剪贴板自动识别默认关闭，需用户主动勾选
     assert window.collector_page.auto_clipboard_checkbox.isChecked() is False
 
-    # 验证采集页默认关闭态（api_profile.enabled=False）、零内存读取入口，
-    # 且严格保持顺序：HTTP/URL 链接同步（第一）-> 手动补录（中间）-> 导入/导出 JSON（最后）
+    # 验证采集页公测已开启态（api_profile.enabled=True）、定向代理按钮就绪、零内存读取入口，
+    # 且严格保持顺序：代理与链接同步（第一）-> 手动补录（中间）-> 导入/导出 JSON（最后）
     window.navigate_to("collector")
     qtbot.wait(20)
-    assert window.collector_page.fetch_url_btn.isEnabled() is False
-    assert window.collector_page.sync_cache_btn.isEnabled() is False
+    assert window.collector_page.proxy_start_btn.isEnabled() is True
+    assert window.collector_page.proxy_stop_import_btn.isEnabled() is False
+    assert window.collector_page.fetch_url_btn.isEnabled() is True
+    assert window.collector_page.sync_cache_btn.isEnabled() is True
     assert "内存读取" not in window.collector_page.reserved_status_lbl.text()
     assert (
         window.collector_page.http_sync_card.y()
@@ -139,7 +141,10 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     assert window.collector_page.probe_cache_path_action() == 1
 
     # 验证剪贴板白名单链接识别、脱敏展示与静默防重机制
-    clip_url = "https://api.silverpalace.example.invalid/gacha/records?authkey=CLIP_SECRET_777"
+    clip_url = (
+        "https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect"
+        "?pool_id=1001&ticket=CLIP_SECRET_777&sign=TEST_SIGN"
+    )
     assert (
         window.collector_page.detect_clipboard_url_action(silent=False, clipboard_text=clip_url)
         is True
