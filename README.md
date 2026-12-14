@@ -4,14 +4,14 @@
 > An offline-first, security-hardened desktop gacha analyzer & detective dossier toolkit for *Silver Palace*.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-74B6E8.svg)](LICENSE)
-[![Version: v1.0.0](https://img.shields.io/badge/Version-v1.0.0%20(%E5%85%AC%E6%B5%8B%E9%A6%96%E5%8F%91%E6%AD%A3%E5%BC%8F%E7%89%88)-2A5D96.svg)](pyproject.toml)
+[![Version: v1.0.1](https://img.shields.io/badge/Version-v1.0.1%20(%E5%85%AC%E6%B5%8B%E9%A6%96%E5%8F%91%E6%AD%A3%E5%BC%8F%E7%89%88)-2A5D96.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#安装与运行--installation--usage)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Heluowen%2FSilverPalace--Toolkit-181717.svg)](https://github.com/Heluowen/SilverPalace-Toolkit)
 
 ---
 
-## 核心特性 / Key Features (`v1.0.0` · 2026-12-14 公测首发正式版)
+## 核心特性 / Key Features (`v1.0.1` · 2026-12-14 公测首发正式版)
 
 - **《白银之城》液银雾都 Fluent 桌面端**：基于 `PySide6` + `PySide6-Fluent-Widgets` 与**全原生 `QPainter` 抗锯齿矢量图表**（环形饼图、出金分布柱状图、四维欧气雷达图）及**液银呼吸雾光 × 维多利亚双齿轮动态背景**，零 OCR、零 `matplotlib`；支持雾都深色（`#0B111C`）与白银浅色（`#F1F5FA`）一键切换，启动前通过 `QT_SCALE_FACTOR` 统一适配 75%～200% DPI 缩放。
 - **六大独立核心页面**：
@@ -85,7 +85,7 @@ uv run python -m scripts.build_exe
 
 > 仓库内保留 [PLAN.md](PLAN.md) 与 [fix_list.md](fix_list.md) 作为公开的架构设计与门禁审计记录（不含任何密钥或本机路径）。
 
-- **v1.0.0（当前 · 2026-12-14 公测首发正式版）**：攻克公测一次性 `ticket` 限制的本机定向安全代理全分页自动同步、实机校准五池规则（360 晶体/抽，0.8%/6%/93.2%）、固定种子欧非档案、2x 极夜杂志战报图、全角色/武器头像明细库与 Ed25519 强制验签在线更新器。
+- **v1.0.1（当前 · 2026-12-14 公测首发正式版）**：核验补齐全部 5 池官方 `pool_id`（`1001` 固定剧目 / `1002` 固定独白 / `2001` 限时剧目 / `3001` 限时独白 / `4001` 首演剧目）及空卡池防误覆盖保护，上线本机定向安全代理全分页自动同步、实机校准五池规则（360 晶体/抽，0.8%/6%/93.2%）、固定种子欧非档案、2x 极夜杂志战报图、全角色/武器头像明细库与 Ed25519 强制验签在线更新器。
 - **v1.1（公测后 1～2 周 · Gate 4）**：图鉴百科（规范化 `item_id` 持有联动与活动赠送补录）、多目标两步法 3:1 材料合成与混合副本体力估算、服务器时区体力倒计时与周本清单。
 - **v1.2（公测后 2～4 周 · Gate 5）**：遗物当前分与潜力分双评分、双件替换对比、整套配装仓与可选托盘提醒。
 

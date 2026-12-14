@@ -72,13 +72,20 @@ _LEVEL_MAP: Final[dict[int, tuple[RarityType, bool | None]]] = {
     4: (5, True),
 }
 
-# pool_id 兜底映射（优先以每条记录自带的 pool_type_name 为准）
+# 2026-12-14 公测实机五个卡池官方 pool_id 核验表（优先以每条记录自带的 pool_type_name 为准）
 _POOL_ID_FALLBACK: Final[dict[str, PoolType]] = {
-    "1001": "standard_drama",
-    "2001": "limited_drama",
-    "3001": "limited_monologue",
-    "4001": "debut_drama",
-    "5001": "standard_monologue",
+    "1001": "standard_drama",  # 固定剧目
+    "1002": "standard_monologue",  # 固定独白
+    "2001": "limited_drama",  # 限时剧目
+    "3001": "limited_monologue",  # 限时独白
+    "4001": "debut_drama",  # 首演剧目
+}
+_POOL_DISPLAY_NAME: Final[dict[PoolType, str]] = {
+    "limited_drama": "限时剧目",
+    "limited_monologue": "限时独白",
+    "debut_drama": "首演剧目",
+    "standard_drama": "固定剧目",
+    "standard_monologue": "固定独白",
 }
 
 
@@ -187,7 +194,7 @@ def parse_silver_palace_gacha_rows(
     """将 /server/index.php/gacha/get_list 返回的倒序记录列表规范化为 GachaRecordInput 列表。"""
     if not raw_rows_newest_first:
         fallback_pt = resolve_pool_type(None, pool_id)
-        return fallback_pt, fallback_pt, []
+        return fallback_pt, _POOL_DISPLAY_NAME[fallback_pt], []
 
     # 翻转为按真实抽卡时间从旧到新排列，确保同一秒十连内的 seq_in_batch 严格稳定递增
     chronological = list(reversed(raw_rows_newest_first))
@@ -262,7 +269,7 @@ def parse_silver_palace_gacha_rows(
             )
         )
 
-    display = first_pool_name or batch_pool_type
+    display = first_pool_name or _POOL_DISPLAY_NAME[batch_pool_type]
     return batch_pool_type, display, parsed
 
 
@@ -739,7 +746,7 @@ class SilverPalaceProxySession:
         self._client_ssl_ctx = ssl.create_default_context()
 
         self._listening_port: int = 0
-        self._batches: dict[tuple[str, PoolType], CapturedPoolBatch] = {}
+        self._batches: dict[tuple[str, str], CapturedPoolBatch] = {}
         self._fetch_threads: list[threading.Thread] = []
         self._last_role_id: str = ""
         self._status_message: str = "代理未启动"
@@ -815,7 +822,11 @@ class SilverPalaceProxySession:
     def _emit_snapshot(self, message: str) -> None:
         with self._lock:
             self._status_message = message
-            pools_summary = {b.pool_display_name: len(b.records) for b in self._batches.values()}
+            pools_summary: dict[str, int] = {}
+            for b in self._batches.values():
+                pools_summary[b.pool_display_name] = pools_summary.get(
+                    b.pool_display_name, 0
+                ) + len(b.records)
             total = sum(len(b.records) for b in self._batches.values())
             masked = mask_role_id(self._last_role_id)
             snap = ProxyCaptureSnapshot(
@@ -1045,8 +1056,11 @@ class SilverPalaceProxySession:
                 records=tuple(parsed_records),
                 total_pages=total_pages,
             )
+            batch_key = (batch.role_id, batch.pool_id or batch.pool_type)
             with self._lock:
-                self._batches[(batch.role_id, batch.pool_type)] = batch
+                existing = self._batches.get(batch_key)
+                if existing is None or batch.records or not existing.records:
+                    self._batches[batch_key] = batch
             self._emit_snapshot(
                 f"已自动拉取「{display_name}」{len(parsed_records)} 条记录（共 {total_pages} 页）"
             )

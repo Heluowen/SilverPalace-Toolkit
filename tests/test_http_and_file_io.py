@@ -1179,9 +1179,21 @@ def test_proxy_collector_ca_parser_multipage_and_security_boundaries(tmp_path: P
     assert timeoffset_seconds_to_iana_tz(28800) == "Etc/GMT-8"
     assert mask_role_id("100086420") == "10***20"
     assert resolve_pool_type("固定剧目", "1001") == "standard_drama"
+    assert resolve_pool_type("固定独白", "1002") == "standard_monologue"
     assert resolve_pool_type("限时剧目", "2001") == "limited_drama"
     assert resolve_pool_type("限时独白", "3001") == "limited_monologue"
     assert resolve_pool_type("首演剧目", "4001") == "debut_drama"
+    # 空卡池（无抽卡数据）仅凭 pool_id 也必须精确归类并显示中文正式名称，绝不误覆盖固定剧目
+    empty_pt, empty_display, empty_recs = parse_silver_palace_gacha_rows(
+        [],
+        pool_id="1002",
+        server_timezone="Etc/GMT-8",
+        items_config=bundle.items,
+        source_batch_id="proxy_empty_1002",
+    )
+    assert empty_pt == "standard_monologue"
+    assert empty_display == "固定独白"
+    assert empty_recs == []
 
     raw_newest_first = [
         {
