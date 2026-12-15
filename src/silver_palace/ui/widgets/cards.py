@@ -51,6 +51,34 @@ class PreviewNoticeBanner(QFrame):
         self._label.setStyleSheet(f"color: {palette.accent}; font-size: 12px; font-weight: 600;")
 
 
+class DebutPoolNoticeBanner(QFrame):
+    """新手池（首演剧目）临界留档预警横幅：1..49 抽时提示抽满 50 抽后官方将隐藏入口。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("DebutNoticeBanner")
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 9, 14, 9)
+        self._label = make_plain_label("")
+        self._label.setWordWrap(True)
+        layout.addWidget(self._label)
+        self.setVisible(False)
+
+    def update_notice(self, message: str | None, palette: VictoriaPalette) -> None:
+        if not message:
+            self.setVisible(False)
+            return
+        self._label.setText(message)
+        self.setStyleSheet(
+            f"QFrame#DebutNoticeBanner {{"
+            f" background-color: {palette.surface};"
+            f" border: 1px solid {palette.gold};"
+            f" border-radius: 10px; }}"
+        )
+        self._label.setStyleSheet(f"color: {palette.gold}; font-size: 12px; font-weight: 600;")
+        self.setVisible(True)
+
+
 class KpiCard(QFrame):
     """维多利亚银金单指标 KPI 卡片。"""
 

@@ -194,10 +194,40 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     radar_px = window.luck_page.radar_chart.grab()
     assert not radar_px.isNull() and radar_px.width() > 0
 
-    # 6. 手动补录 + 破幕明细页勾选多选批量修改、批量删除、期数重算与原子一步撤销
+    # 6. 手动补录 + 新手池快速补录预警与一步撤销 + 破幕明细页勾选多选批量修改与删除
     window.navigate_to("collector")
     window.collector_page.item_name_edit.setText("Cynthia II")
     assert window.collector_page.submit_manual_record() is True
+    assert window.state.current_summary.total_pulls == 11
+
+    # 新手池快速补录：演示已有 5 抽，先补 35 抽触发预警，再补 10 抽满 50 抽隐藏，最后撤销还原
+    assert (
+        window.collector_page.submit_debut_backfill(
+            total_pulls=35,
+            five_star_name=None,
+            four_star_count=3,
+            pulled_at="2026-12-15T12:00:00Z",
+        )
+        == 35
+    )
+    assert window.dashboard_page._debut_notice_banner.isHidden() is False
+    assert window.collector_page._debut_notice_banner.isHidden() is False
+    assert (
+        window.collector_page.submit_debut_backfill(
+            total_pulls=10,
+            five_star_name="馨西亚二世",
+            five_star_pull_index=10,
+            four_star_count=1,
+            pulled_at="2026-12-16T00:10:00Z",
+            is_estimated_pity=True,
+        )
+        == 10
+    )
+    assert window.state.current_summary.pools["debut_drama"].total_pulls == 50
+    assert window.dashboard_page._debut_notice_banner.isHidden() is True
+    assert window.collector_page._debut_notice_banner.isHidden() is True
+    assert window.history_page.undo_last_action() is True
+    assert window.history_page.undo_last_action() is True
     assert window.state.current_summary.total_pulls == 11
 
     window.navigate_to("history")

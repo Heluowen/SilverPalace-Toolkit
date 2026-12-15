@@ -10,12 +10,14 @@ from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
+    QDialog,
     QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -47,6 +49,12 @@ from silver_palace.gacha.collectors.window_locator import (
     WindowProvider,
     locate_game_cache_from_window,
 )
+from silver_palace.gacha.debut_backfill import (
+    DEBUT_POOL_MAX_PULLS,
+    build_debut_pool_backfill_records,
+    build_debut_pool_notice,
+    list_debut_five_star_candidates,
+)
 from silver_palace.models.database import DatabaseError
 from silver_palace.models.schema import (
     ALL_POOL_TYPES,
@@ -62,8 +70,145 @@ from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
 from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import PreviewNoticeBanner
+from silver_palace.ui.widgets.cards import DebutPoolNoticeBanner, PreviewNoticeBanner
 from silver_palace.ui.workers import CacheSyncWorker, HttpCollectWorker
+
+
+class DebutBackfillDialog(QDialog):
+    """首演剧目（新手池）抽满隐藏后的快速批量补录对话框。"""
+
+    def __init__(
+        self,
+        *,
+        state: AppState,
+        existing_pulls: int,
+        existing_five_star: int,
+        max_pulls: int = DEBUT_POOL_MAX_PULLS,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._state = state
+        self._max_pulls = max_pulls
+        self.setWindowTitle("新手池（首演剧目）快速补录")
+        self.setMinimumWidth(480)
+        self.setStyleSheet(build_page_qss(state.palette))
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        remaining = max(0, max_pulls - existing_pulls)
+        if existing_pulls > 0 and remaining > 0:
+            intro = (
+                f"当前账号首演剧目已记录 {existing_pulls}/{max_pulls} 抽，"
+                f"默认填入剩余 {remaining} 抽，补录后可在「破幕明细」一步撤销。"
+            )
+        elif existing_pulls >= max_pulls:
+            intro = (
+                f"当前账号首演剧目已记录 {existing_pulls} 抽（达到 {max_pulls} 抽上限），"
+                "若仍需补充记录请确认抽数，录入后可在「破幕明细」一步撤销。"
+            )
+        else:
+            intro = (
+                f"公测首演剧目抽满 {max_pulls} 抽后游戏内将隐藏查询入口。"
+                "填写总抽数与出货 5★ 角色即可一键补齐统计，支持在「破幕明细」一步撤销。"
+            )
+        intro_lbl = QLabel(intro)
+        intro_lbl.setObjectName("MutedText")
+        intro_lbl.setWordWrap(True)
+        root.addWidget(intro_lbl)
+
+        grid = QGridLayout()
+        grid.setSpacing(10)
+
+        default_pulls = remaining if 0 < remaining <= max_pulls else max_pulls
+        self.pulls_spin = QSpinBox()
+        self.pulls_spin.setRange(1, max_pulls)
+        self.pulls_spin.setValue(default_pulls)
+
+        self.has_five_check = CheckBox("本次补录包含 5★ 角色出货")
+        self.has_five_check.setChecked(existing_five_star == 0)
+
+        self.five_combo = ComboBox()
+        for name in list_debut_five_star_candidates(state.bundle.items):
+            self.five_combo.addItem(name)
+        self.five_custom_edit = LineEdit()
+        self.five_custom_edit.setPlaceholderText("或手填未收录的新 5★ 角色名（留空用左侧选项）")
+
+        self.five_index_spin = QSpinBox()
+        self.five_index_spin.setRange(1, default_pulls)
+        self.five_index_spin.setValue(default_pulls)
+
+        self.estimated_check = CheckBox("记不清第几抽出金（按本次补录末尾估算）")
+        self.estimated_check.setChecked(True)
+
+        default_four = max(0, min(default_pulls - 1, default_pulls // 10))
+        self.four_spin = QSpinBox()
+        self.four_spin.setRange(0, max(0, default_pulls - 1))
+        self.four_spin.setValue(default_four)
+
+        self.time_edit = LineEdit()
+        self.time_edit.setText(utc_now_iso8601())
+        self.time_edit.setPlaceholderText("参考时间（如 2026-12-14 12:00:00）")
+
+        grid.addWidget(QLabel("补录总抽数："), 0, 0)
+        grid.addWidget(self.pulls_spin, 0, 1)
+        grid.addWidget(self.has_five_check, 1, 0, 1, 2)
+        grid.addWidget(QLabel("出货 5★ 角色："), 2, 0)
+        grid.addWidget(self.five_combo, 2, 1)
+        grid.addWidget(QLabel("自定义角色名："), 3, 0)
+        grid.addWidget(self.five_custom_edit, 3, 1)
+        grid.addWidget(QLabel("第几抽出金："), 4, 0)
+        grid.addWidget(self.five_index_spin, 4, 1)
+        grid.addWidget(self.estimated_check, 5, 0, 1, 2)
+        grid.addWidget(QLabel("附带 4★ 数量："), 6, 0)
+        grid.addWidget(self.four_spin, 6, 1)
+        grid.addWidget(QLabel("补录时间："), 7, 0)
+        grid.addWidget(self.time_edit, 7, 1)
+        root.addLayout(grid)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        cancel_btn = PushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = PrimaryPushButton("一键补录至当前账号")
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(ok_btn)
+        root.addLayout(btn_row)
+
+        self.pulls_spin.valueChanged.connect(self._sync_bounds)
+        self.has_five_check.stateChanged.connect(self._sync_bounds)
+        self.estimated_check.stateChanged.connect(self._sync_bounds)
+        self._sync_bounds()
+        enforce_plain_text_labels(self)
+
+    def _sync_bounds(self) -> None:
+        total = self.pulls_spin.value()
+        has_five = self.has_five_check.isChecked()
+        est = self.estimated_check.isChecked()
+
+        self.five_combo.setEnabled(has_five)
+        self.five_custom_edit.setEnabled(has_five)
+        self.estimated_check.setEnabled(has_five)
+        self.five_index_spin.setRange(1, total)
+        if est:
+            self.five_index_spin.setValue(total)
+        self.five_index_spin.setEnabled(has_five and not est)
+
+        max_four = max(0, total - (1 if has_five else 0))
+        self.four_spin.setRange(0, max_four)
+        if self.four_spin.value() > max_four:
+            self.four_spin.setValue(max_four)
+
+    def selected_five_star_name(self) -> str | None:
+        if not self.has_five_check.isChecked():
+            return None
+        custom = str(self.five_custom_edit.text()).strip()
+        if custom:
+            return custom
+        picked = str(self.five_combo.currentText()).strip()
+        return picked or None
 
 
 class CollectorInterface(QScrollArea):
@@ -94,6 +239,8 @@ class CollectorInterface(QScrollArea):
 
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
+        self._debut_notice_banner = DebutPoolNoticeBanner()
+        root.addWidget(self._debut_notice_banner)
 
         # 1. 第一种获取方式：HTTP/URL 链接同步与本地游戏缓存提取（P0-02：默认关闭，绝无内存读取）
         self.http_sync_card = QFrame()
@@ -133,7 +280,8 @@ class CollectorInterface(QScrollArea):
 
         self.proxy_status_lbl = QLabel(
             "使用方法：点「开启代理自动捕获」→ 进游戏逐个点开想同步的「破幕历史」"
-            "→ 点「停止并导入数据库」（仅旁路官方抽卡域名，退出自动还原网络）。"
+            "→ 点「停止并导入数据库」（仅旁路官方抽卡域名，退出自动还原网络；"
+            "新手池抽满 50 抽后会隐藏入口，建议抽完前先同步或用下方快速补录）。"
         )
         self.proxy_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.proxy_status_lbl.setObjectName("MutedText")
@@ -206,9 +354,15 @@ class CollectorInterface(QScrollArea):
         manual_layout.setContentsMargins(18, 14, 18, 14)
         manual_layout.setSpacing(10)
 
+        manual_header = QHBoxLayout()
         manual_title = QLabel("手动补录破幕记录")
         manual_title.setObjectName("SectionTitle")
-        manual_layout.addWidget(manual_title)
+        self.debut_backfill_btn = PushButton("新手池（首演剧目）快速补录")
+        self.debut_backfill_btn.clicked.connect(self._on_open_debut_backfill)
+        manual_header.addWidget(manual_title)
+        manual_header.addStretch(1)
+        manual_header.addWidget(self.debut_backfill_btn)
+        manual_layout.addLayout(manual_header)
 
         form = QGridLayout()
         form.setSpacing(10)
@@ -285,12 +439,14 @@ class CollectorInterface(QScrollArea):
         root.addStretch(1)
 
         self._state.config_reloaded.connect(self._refresh_config_state)
+        self._state.data_refreshed.connect(self._refresh_debut_notice)
         self._state.theme_changed.connect(self._apply_theme)
         self._proxy_snapshot_signal.connect(self._on_proxy_snapshot)
 
         self._apply_theme()
         enforce_plain_text_labels(self)
         self._refresh_config_state()
+        self._refresh_debut_notice()
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
@@ -359,6 +515,17 @@ class CollectorInterface(QScrollArea):
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self._refresh_config_state()
+        self._refresh_debut_notice()
+
+    def _refresh_debut_notice(self, *_: object) -> None:
+        pal = self._state.palette
+        debut_rule = self._state.bundle.rules.pools["debut_drama"]
+        debut_max = debut_rule.max_pulls or debut_rule.hard_pity
+        debut_pulls = self._state.current_summary.pools["debut_drama"].total_pulls
+        self._debut_notice_banner.update_notice(
+            build_debut_pool_notice(debut_pulls, max_pulls=debut_max),
+            pal,
+        )
 
     def _refresh_completer(self) -> None:
         suggestions: list[str] = []
@@ -546,6 +713,88 @@ class CollectorInterface(QScrollArea):
             duration=2500,
         )
         return True
+
+    def submit_debut_backfill(
+        self,
+        *,
+        total_pulls: int,
+        five_star_name: str | None = None,
+        five_star_pull_index: int | None = None,
+        four_star_count: int = 0,
+        pulled_at: str | None = None,
+        is_estimated_pity: bool = False,
+    ) -> int:
+        """批量补录首演剧目（新手池）记录并写入原子撤销日志，返回实际新增条数。"""
+        acct = self._state.current_account
+        if acct is None or acct.id is None:
+            acct = self._state.db.create_or_get_account("100000000", nickname="本地白银侦探")
+            self._state.refresh_accounts_and_data(preferred_account_id=acct.id)
+        if acct.id is None:
+            return 0
+
+        raw_time = (pulled_at or "").strip() or utc_now_iso8601()
+        try:
+            pulled_utc = normalize_utc_iso8601(raw_time)
+        except ValueError:
+            try:
+                pulled_utc = local_time_to_utc_iso8601(raw_time, acct.server_timezone)
+            except ValueError as exc:
+                InfoBar.error(title="时间格式错误", content=str(exc), parent=self)
+                return 0
+
+        debut_rule = self._state.bundle.rules.pools["debut_drama"]
+        debut_max = debut_rule.max_pulls or debut_rule.hard_pity
+        try:
+            records = build_debut_pool_backfill_records(
+                total_pulls=total_pulls,
+                pulled_at_utc=pulled_utc,
+                five_star_name=five_star_name,
+                five_star_pull_index=five_star_pull_index,
+                four_star_count=four_star_count,
+                is_estimated_pity=is_estimated_pity,
+                items_config=self._state.bundle.items,
+                max_pulls=debut_max,
+            )
+            res = self._state.db.insert_records(acct.id, records, record_edit_log=True)
+        except (DatabaseError, ValueError) as exc:
+            InfoBar.error(title="新手池补录失败", content=str(exc), parent=self)
+            return 0
+
+        self._state.refresh_current_data()
+        InfoBar.success(
+            title="新手池快速补录完成",
+            content=(
+                f"已为「首演剧目」补录 {res.inserted_count} 条记录"
+                f"（跳过重复 {res.skipped_count} 条，可在「破幕明细」一步撤销）。"
+            ),
+            parent=self,
+            duration=3500,
+        )
+        return res.inserted_count
+
+    def _on_open_debut_backfill(self) -> None:
+        debut_stats = self._state.current_summary.pools["debut_drama"]
+        debut_rule = self._state.bundle.rules.pools["debut_drama"]
+        debut_max = debut_rule.max_pulls or debut_rule.hard_pity
+        dlg = DebutBackfillDialog(
+            state=self._state,
+            existing_pulls=debut_stats.total_pulls,
+            existing_five_star=debut_stats.count_5star,
+            max_pulls=debut_max,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.submit_debut_backfill(
+            total_pulls=dlg.pulls_spin.value(),
+            five_star_name=dlg.selected_five_star_name(),
+            five_star_pull_index=(
+                None if dlg.estimated_check.isChecked() else dlg.five_index_spin.value()
+            ),
+            four_star_count=dlg.four_spin.value(),
+            pulled_at=dlg.time_edit.text(),
+            is_estimated_pity=dlg.estimated_check.isChecked(),
+        )
 
     def shutdown_workers(self) -> None:
         """窗口关闭前安全停止代理（强制还原系统网络代理）并等待后台线程结束。"""

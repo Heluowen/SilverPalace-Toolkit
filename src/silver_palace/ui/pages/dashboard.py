@@ -15,12 +15,18 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import ComboBox, PrimaryPushButton, PushButton
 
+from silver_palace.gacha.debut_backfill import build_debut_pool_notice
 from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
 from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
 from silver_palace.ui.safe_text import enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import KpiCard, PoolProgressCard, PreviewNoticeBanner
+from silver_palace.ui.widgets.cards import (
+    DebutPoolNoticeBanner,
+    KpiCard,
+    PoolProgressCard,
+    PreviewNoticeBanner,
+)
 
 
 class DashboardInterface(QScrollArea):
@@ -43,9 +49,11 @@ class DashboardInterface(QScrollArea):
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(16)
 
-        # 顶部预览提示横幅（P0-05）
+        # 顶部预览提示横幅（P0-05）与新手池抽满隐藏预警横幅
         self._preview_banner = PreviewNoticeBanner()
         root.addWidget(self._preview_banner)
+        self._debut_notice_banner = DebutPoolNoticeBanner()
+        root.addWidget(self._debut_notice_banner)
 
         # 《白银之城》液银侦探档案专属 Hero 横幅（上下两排防溢出，100%~200% DPI 均宽松优雅）
         header_card = QFrame()
@@ -221,6 +229,13 @@ class DashboardInterface(QScrollArea):
         pal = self._state.palette
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         summary = self._state.current_summary
+        debut_rule = self._state.bundle.rules.pools["debut_drama"]
+        debut_max = debut_rule.max_pulls or debut_rule.hard_pity
+        debut_msg = build_debut_pool_notice(
+            summary.pools["debut_drama"].total_pulls,
+            max_pulls=debut_max,
+        )
+        self._debut_notice_banner.update_notice(debut_msg, pal)
 
         self._kpi_pulls.set_content(
             f"{summary.total_pulls:,}",

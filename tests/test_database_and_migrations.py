@@ -552,3 +552,70 @@ def test_multithreaded_concurrent_read_write_and_snapshots(tmp_path: Path) -> No
         snaps = db.list_luck_snapshots(first_acct_id)
         assert len(snaps) == 1
         assert snaps[0].seed_used == 123456789
+
+
+def test_debut_pool_backfill_builder_db_insert_and_atomic_undo(tmp_path: Path) -> None:
+    """v1.0.2：新手池临界留档提醒、50 抽/残余抽数快速补录构造、规范映射与一步原子撤销。"""
+    from silver_palace.gacha.debut_backfill import (
+        build_debut_pool_backfill_records,
+        build_debut_pool_notice,
+        list_debut_five_star_candidates,
+    )
+
+    paths = AppPaths.create(
+        project_root=Path(__file__).resolve().parents[1],
+        data_dir=tmp_path / "debut_data",
+    )
+    bundle = load_config_bundle(paths)
+
+    assert build_debut_pool_notice(0) is None
+    mid_notice = build_debut_pool_notice(40)
+    assert mid_notice is not None and "40/50" in mid_notice and "剩余 10 抽" in mid_notice
+    assert build_debut_pool_notice(50) is None
+
+    candidates = list_debut_five_star_candidates(bundle.items)
+    assert "馨西亚二世" in candidates
+
+    # 边界校验拦截非法参数
+    with pytest.raises(ValueError, match="1～50"):
+        build_debut_pool_backfill_records(total_pulls=51, pulled_at_utc="2026-12-16T00:00:00Z")
+    with pytest.raises(ValueError, match="四星数量"):
+        build_debut_pool_backfill_records(
+            total_pulls=10,
+            five_star_name="馨西亚二世",
+            four_star_count=10,
+            pulled_at_utc="2026-12-16T00:00:00Z",
+        )
+
+    # 1. 构造 50 抽完整补录（第 38 抽出馨西亚二世 + 5 个 4★ 占位）
+    recs = build_debut_pool_backfill_records(
+        total_pulls=50,
+        pulled_at_utc="2026-12-16T00:00:00Z",
+        five_star_name="Cynthia II",
+        five_star_pull_index=38,
+        four_star_count=5,
+        is_estimated_pity=False,
+        items_config=bundle.items,
+    )
+    assert len(recs) == 50
+    assert [r.seq_in_batch for r in recs] == list(range(50))
+    assert recs[37].rarity == 5
+    assert recs[37].item_id == "char_cynthia_ii"
+    assert recs[37].item_name == "馨西亚二世"
+    assert sum(1 for r in recs if r.rarity == 4) == 5
+    assert sum(1 for r in recs if r.rarity == 3) == 44
+    assert all(r.pool_type == "debut_drama" and r.is_manual_override for r in recs)
+
+    # 2. 写入数据库并验证一步原子撤销整批 50 条记录
+    with Database(paths.db_path, backups_dir=paths.backups_dir) as db:
+        acct = db.create_or_get_account("1000211454")
+        assert acct.id is not None
+        res = db.insert_records(acct.id, recs, record_edit_log=True)
+        assert res.inserted_count == 50
+        assert res.skipped_count == 0
+        assert len(db.list_records(acct.id, pool_type="debut_drama")) == 50
+
+        undone = db.undo_last_edit(acct.id)
+        assert undone is not None
+        assert undone.affected_count == 50
+        assert db.list_records(acct.id, pool_type="debut_drama") == []
