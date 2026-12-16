@@ -800,7 +800,7 @@ class CollectorInterface(QScrollArea):
         """窗口关闭前安全停止代理（强制还原系统网络代理）并等待后台线程结束。"""
         if self._proxy_session is not None:
             try:
-                self._proxy_session.stop()
+                self._proxy_session.stop(wait_for_fetches=False)
             finally:
                 self._proxy_session = None
         for worker in (self._http_worker, self._cache_worker):
@@ -884,10 +884,13 @@ class CollectorInterface(QScrollArea):
         if snap_obj.captured_pools:
             summary_parts = [f"{name} {cnt} 条" for name, cnt in snap_obj.captured_pools.items()]
             uid_part = f"UID {snap_obj.role_id_masked} · " if snap_obj.role_id_masked else ""
+            status_tail = (
+                f"\n当前状态：{snap_obj.status_message}" if snap_obj.status_message else ""
+            )
             self.proxy_status_lbl.setText(
                 f"监听中（127.0.0.1:{snap_obj.listening_port}）| {uid_part}"
-                f"已捕获 {' · '.join(summary_parts)}（共 {snap_obj.total_records} 条）—— "
-                "点完所有卡池后请点击「停止并导入数据库」"
+                f"已捕获 {' · '.join(summary_parts)}（共 {snap_obj.total_records} 条）"
+                f"{status_tail}"
             )
         else:
             self.proxy_status_lbl.setText(snap_obj.status_message)

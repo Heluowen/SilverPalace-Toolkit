@@ -4,14 +4,14 @@
 > An offline-first, security-hardened desktop gacha analyzer & detective dossier toolkit for *Silver Palace*.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-74B6E8.svg)](LICENSE)
-[![Version: v1.0.2](https://img.shields.io/badge/Version-v1.0.2%20(%E5%85%AC%E6%B5%8B%E9%A6%96%E5%8F%91%E6%AD%A3%E5%BC%8F%E7%89%88)-2A5D96.svg)](pyproject.toml)
+[![Version: v1.0.3](https://img.shields.io/badge/Version-v1.0.3%20(%E5%85%AC%E6%B5%8B%E9%A6%96%E5%8F%91%E6%AD%A3%E5%BC%8F%E7%89%88)-2A5D96.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#安装与运行--installation--usage)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Heluowen%2FSilverPalace--Toolkit-181717.svg)](https://github.com/Heluowen/SilverPalace-Toolkit)
 
 ---
 
-## 核心特性 / Key Features (`v1.0.2` · 2026-12-14 公测首发正式版)
+## 核心特性 / Key Features (`v1.0.3` · 2026-12-14 公测首发正式版)
 
 - **《白银之城》液银雾都 Fluent 桌面端**：基于 `PySide6` + `PySide6-Fluent-Widgets` 与**全原生 `QPainter` 抗锯齿矢量图表**（环形饼图、出金分布柱状图、四维欧气雷达图）及**液银呼吸雾光 × 维多利亚双齿轮动态背景**，零 OCR、零 `matplotlib`；支持雾都深色（`#0B111C`）与白银浅色（`#F1F5FA`）一键切换，启动前通过 `QT_SCALE_FACTOR` 统一适配 75%～200% DPI 缩放。
 - **六大独立核心页面**：
@@ -85,7 +85,7 @@ uv run python -m scripts.build_exe
 
 > 仓库内保留 [PLAN.md](PLAN.md) 与 [fix_list.md](fix_list.md) 作为公开的架构设计与门禁审计记录（不含任何密钥或本机路径）。
 
-- **v1.0.2（当前 · 公测体验强化版）**：针对公测新手池「首演剧目（`4001`）」抽满 50 抽后游戏隐藏查询入口的问题，新增 **1～49 抽临界防丢留档预警** 与 **新手池（首演剧目）一键快速补录助手**（自动计算剩余抽数、识别 5★ 角色头像并支持一步原子撤销）；完整继承全部 5 池实机代理自动分页同步、实机规则、固定种子欧非档案与 Ed25519 强制验签在线更新器。
+- **v1.0.3（当前 · 频控防护热修版）**：修复多页卡池（尤其限时剧目高抽数）触发官方 `HTTP 429` 限流导致拉取失败的问题——新增 `HTTP 429` / `5xx` / `network_busy` 指数退避重试与 `Retry-After` 解析、命中频控后自动自适应降速、多卡池全局串行队列 + `1.2s` 错峰避让游戏内预取突发，并在界面实时展示每页拉取与重试进度；完整包含 `v1.0.2` 新手池临界留档预警与快速补录助手。
 - **v1.1（公测后 1～2 周 · Gate 4）**：图鉴百科（规范化 `item_id` 持有联动与活动赠送补录）、多目标两步法 3:1 材料合成与混合副本体力估算、服务器时区体力倒计时与周本清单。
 - **v1.2（公测后 2～4 周 · Gate 5）**：遗物当前分与潜力分双评分、双件替换对比、整套配装仓与可选托盘提醒。
 

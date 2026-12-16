@@ -1302,3 +1302,74 @@ def test_proxy_collector_ca_parser_multipage_and_security_boundaries(tmp_path: P
             transport=httpx.MockTransport(_mock_get_list),
             sleep_fn=lambda _s: None,
         )
+
+    # 5. HTTP 429 频控自动退避重试（解析 Retry-After、自适应降速、network_busy 恢复与耗尽报错）
+    sleep_calls: list[float] = []
+    progress_msgs: list[str] = []
+    attempt_counter = {"p1": 0, "p2": 0}
+
+    def _mock_rate_limited(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("page", "1")
+        if page == "1":
+            attempt_counter["p1"] += 1
+            if attempt_counter["p1"] == 1:
+                return httpx.Response(429, headers={"Retry-After": "2.5"})
+            if attempt_counter["p1"] == 2:
+                return httpx.Response(200, json={"code": -1, "desc": "network_busy"})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "desc": "ok",
+                    "data": {
+                        "total_page": 2,
+                        "next_cursor": "CUR_429_P2",
+                        "log_data": raw_newest_first[:2],
+                    },
+                },
+            )
+        attempt_counter["p2"] += 1
+        if attempt_counter["p2"] == 1:
+            return httpx.Response(429)
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "desc": "ok",
+                "data": {
+                    "total_page": 2,
+                    "next_cursor": "",
+                    "log_data": raw_newest_first[2:],
+                },
+            },
+        )
+
+    recovered_rows, recovered_pages = fetch_all_pages_with_bearer_token(
+        host="pd-release-cn-gacha.happyelement.com.cn",
+        list_path="/server/index.php/gacha/get_list",
+        access_token="SECRET_BEARER_43",
+        api_profile=bundle.api_profile,
+        transport=httpx.MockTransport(_mock_rate_limited),
+        sleep_fn=sleep_calls.append,
+        on_progress=progress_msgs.append,
+        initial_delay_s=1.2,
+    )
+    assert recovered_pages == 2
+    assert len(recovered_rows) == 3
+    # 验证错峰等待、Retry-After=2.5s 与 429 后的自适应降速间隔均已生效
+    assert sleep_calls[0] == pytest.approx(1.2)
+    assert 2.5 in sleep_calls
+    assert any(s >= 1.1 for s in sleep_calls[2:])
+    assert any("HTTP 429" in msg for msg in progress_msgs)
+
+    # 持续 429 耗尽重试后抛出清晰的中文可操作提示
+    with pytest.raises(ProxyCollectorError, match="HTTP 429"):
+        fetch_all_pages_with_bearer_token(
+            host="pd-release-cn-gacha.happyelement.com.cn",
+            list_path="/server/index.php/gacha/get_list",
+            access_token="SECRET_BEARER_43",
+            api_profile=bundle.api_profile,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(429)),
+            sleep_fn=lambda _s: None,
+            max_rate_limit_retries=2,
+        )

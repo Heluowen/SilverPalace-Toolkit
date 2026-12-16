@@ -3,7 +3,7 @@
   "data_status": "verified",
   "source": "2026-12-14 官方公测实机核验（国服 pd-release-cn-gacha.happyelement.com.cn 定向代理 + Bearer 分页）",
   "verified_at": "2026-12-14T03:02:00Z",
-  "content_hash": "sha256:e34a370e494a7597d27f551c018432a096bf0b5cbc30b1670d382157b995e67c",
+  "content_hash": "sha256:420cfdf2a49a1c6bb2c8347e125bb8f94772d5a53862edf0dbcb40694029df93",
   "enabled": true,
   "require_https": true,
   "allowed_hosts": [
@@ -46,7 +46,7 @@
     "page_size": 20,
     "max_pages": 500,
     "max_records": 50000,
-    "request_interval_ms": 350,
+    "request_interval_ms": 700,
     "connect_timeout_s": 5.0,
     "read_timeout_s": 10.0,
     "total_timeout_s": 120.0,

@@ -273,6 +273,44 @@ def parse_silver_palace_gacha_rows(
     return batch_pool_type, display, parsed
 
 
+_RETRYABLE_HTTP_STATUS: Final[frozenset[int]] = frozenset({429, 500, 502, 503, 504})
+_RATE_LIMIT_BACKOFF_SCHEDULE: Final[tuple[float, ...]] = (1.8, 3.5, 6.0, 9.5, 14.0)
+
+
+def _parse_retry_after_seconds(raw_value: str | None) -> float | None:
+    if not raw_value:
+        return None
+    cleaned = raw_value.strip()
+    try:
+        secs = float(cleaned)
+    except ValueError:
+        return None
+    if secs <= 0:
+        return None
+    return min(15.0, max(1.0, secs))
+
+
+def _interruptible_sleep(
+    seconds: float,
+    *,
+    sleep_fn: Callable[[float], None],
+    cancel_event: threading.Event | None,
+) -> bool:
+    """支持取消中断的平滑等待；若等待期间被取消返回 False。"""
+    if seconds <= 0:
+        return True
+    if cancel_event is None:
+        sleep_fn(seconds)
+        return True
+    if sleep_fn is time.sleep:
+        return not cancel_event.wait(timeout=seconds)
+    # 单元测试注入自定义 sleep_fn（如 lambda _s: None）时直接单次调用，保持零真实延迟
+    if cancel_event.is_set():
+        return False
+    sleep_fn(seconds)
+    return not cancel_event.is_set()
+
+
 def fetch_all_pages_with_bearer_token(
     *,
     host: str,
@@ -281,8 +319,12 @@ def fetch_all_pages_with_bearer_token(
     api_profile: ApiProfileConfig,
     transport: httpx.BaseTransport | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    on_progress: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    initial_delay_s: float = 0.0,
+    max_rate_limit_retries: int = 5,
 ) -> tuple[list[dict[str, Any]], int]:
-    """持实时捕获的 Bearer Token 直连官方接口拉取该池全部历史页（trust_env=False 防代理回环）。"""
+    """持实时捕获的 Bearer Token 直连官方接口拉取该池全部历史页（防回环 + 429 自动退避重试）。"""
     allowed = {h.lower() for h in api_profile.allowed_hosts}
     if host.lower() not in allowed:
         raise ProxyCollectorError(f"安全红线拦截：拒绝向非白名单主机 '{host}' 发起记录拉取。")
@@ -292,13 +334,24 @@ def fetch_all_pages_with_bearer_token(
     max_pages = api_profile.pagination.max_pages
     max_records = api_profile.pagination.max_records
     max_bytes = api_profile.pagination.max_response_bytes
-    interval_s = api_profile.pagination.request_interval_ms / 1000.0
+    max_transient_retries = max(1, api_profile.pagination.max_retries)
+    current_interval_s = max(0.0, api_profile.pagination.request_interval_ms / 1000.0)
     timeout = httpx.Timeout(
         connect=api_profile.pagination.connect_timeout_s,
         read=api_profile.pagination.read_timeout_s,
         write=10.0,
         pool=10.0,
     )
+    req_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://{host}/",
+    }
+
+    # 错峰避开游戏内 CEF3 页面打开瞬间的 1~4 页自动预取突发流量，大幅降低 HTTP 429 概率
+    if initial_delay_s > 0:
+        if not _interruptible_sleep(initial_delay_s, sleep_fn=sleep_fn, cancel_event=cancel_event):
+            return [], 0
 
     all_rows: list[dict[str, Any]] = []
     total_pages = 1
@@ -313,27 +366,128 @@ def fetch_all_pages_with_bearer_token(
         transport=transport,
     ) as client:
         while page <= total_pages and page <= max_pages and len(all_rows) < max_records:
-            params = {
-                "page": str(page),
-                "cursor": cursor,
-                "t": str(int(time.time() * 1000)),
-            }
-            resp = client.get(
-                base_url,
-                params=params,
-                headers={"Authorization": f"Bearer {access_token}"},
-            )
-            if len(resp.content) > max_bytes:
-                raise ProxyCollectorError(f"响应体积超过安全上限（{max_bytes} 字节）。")
-            if resp.status_code != 200:
-                raise ProxyCollectorError(f"官方记录接口返回异常状态码 HTTP {resp.status_code}。")
+            if cancel_event is not None and cancel_event.is_set():
+                break
 
-            payload = resp.json()
-            if not isinstance(payload, dict) or payload.get("code") != 0:
-                desc = str(payload.get("desc") or payload.get("message") or "unknown")
-                raise ProxyCollectorError(f"官方记录接口返回错误：{desc}")
+            payload: dict[str, Any] | None = None
+            rate_limit_attempts = 0
+            transient_attempts = 0
 
-            data = payload.get("data")
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return all_rows, total_pages
+
+                params = {
+                    "page": str(page),
+                    "cursor": cursor,
+                    "t": str(int(time.time() * 1000)),
+                }
+                try:
+                    resp = client.get(base_url, params=params, headers=req_headers)
+                except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                    transient_attempts += 1
+                    if transient_attempts > max_transient_retries:
+                        raise ProxyCollectorError(
+                            f"第 {page} 页网络请求超时或断开（已重试 {max_transient_retries} 次）。"
+                        ) from exc
+                    wait_s = min(8.0, 1.0 * transient_attempts)
+                    if on_progress is not None:
+                        on_progress(f"第 {page} 页网络波动，{wait_s:.1f} 秒后自动重试...")
+                    if not _interruptible_sleep(
+                        wait_s, sleep_fn=sleep_fn, cancel_event=cancel_event
+                    ):
+                        return all_rows, total_pages
+                    continue
+
+                if len(resp.content) > max_bytes:
+                    raise ProxyCollectorError(f"响应体积超过安全上限（{max_bytes} 字节）。")
+
+                if resp.status_code == 429:
+                    rate_limit_attempts += 1
+                    # 一旦命中官方频控，后续分页自动自适应降速，避免连续撞墙
+                    current_interval_s = min(2.0, max(current_interval_s * 1.5, 1.1))
+                    if rate_limit_attempts > max_rate_limit_retries:
+                        raise ProxyCollectorError(
+                            f"官方记录接口触发频率限制（HTTP 429），已自动退避重试 "
+                            f"{max_rate_limit_retries} 次仍受限；"
+                            "请稍等 15～30 秒后重新点开该卡池的「破幕历史」再试。"
+                        )
+                    retry_after = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
+                    sched_idx = min(rate_limit_attempts - 1, len(_RATE_LIMIT_BACKOFF_SCHEDULE) - 1)
+                    wait_s = (
+                        retry_after
+                        if retry_after is not None
+                        else _RATE_LIMIT_BACKOFF_SCHEDULE[sched_idx]
+                    )
+                    if on_progress is not None:
+                        on_progress(
+                            f"触发官方频控（HTTP 429），自动等待 {wait_s:.1f} 秒后重试第 {page} 页"
+                            f"（第 {rate_limit_attempts}/{max_rate_limit_retries} 次）..."
+                        )
+                    if not _interruptible_sleep(
+                        wait_s, sleep_fn=sleep_fn, cancel_event=cancel_event
+                    ):
+                        return all_rows, total_pages
+                    continue
+
+                if resp.status_code in _RETRYABLE_HTTP_STATUS:
+                    transient_attempts += 1
+                    if transient_attempts > max_transient_retries:
+                        raise ProxyCollectorError(
+                            f"官方记录接口返回异常状态码 HTTP {resp.status_code}（已重试）。"
+                        )
+                    wait_s = min(8.0, 1.2 * transient_attempts)
+                    if on_progress is not None:
+                        on_progress(
+                            f"官方接口临时繁忙（HTTP {resp.status_code}），"
+                            f"{wait_s:.1f} 秒后自动重试第 {page} 页..."
+                        )
+                    if not _interruptible_sleep(
+                        wait_s, sleep_fn=sleep_fn, cancel_event=cancel_event
+                    ):
+                        return all_rows, total_pages
+                    continue
+
+                if resp.status_code != 200:
+                    raise ProxyCollectorError(
+                        f"官方记录接口返回异常状态码 HTTP {resp.status_code}。"
+                    )
+
+                parsed_json = resp.json()
+                if not isinstance(parsed_json, dict):
+                    raise ProxyCollectorError("官方记录接口返回了非法的 JSON 结构。")
+
+                if parsed_json.get("code") != 0:
+                    desc = str(parsed_json.get("desc") or parsed_json.get("message") or "unknown")
+                    desc_low = desc.lower()
+                    if any(k in desc_low for k in ("busy", "limit", "too many", "rate")):
+                        rate_limit_attempts += 1
+                        current_interval_s = min(2.0, max(current_interval_s * 1.5, 1.1))
+                        if rate_limit_attempts <= max_rate_limit_retries:
+                            sched_idx = min(
+                                rate_limit_attempts - 1, len(_RATE_LIMIT_BACKOFF_SCHEDULE) - 1
+                            )
+                            wait_s = _RATE_LIMIT_BACKOFF_SCHEDULE[sched_idx]
+                            if on_progress is not None:
+                                on_progress(
+                                    f"官方接口繁忙（{desc}），自动等待 {wait_s:.1f} 秒后"
+                                    f"重试第 {page} 页..."
+                                )
+                            if not _interruptible_sleep(
+                                wait_s, sleep_fn=sleep_fn, cancel_event=cancel_event
+                            ):
+                                return all_rows, total_pages
+                            continue
+                    if any(k in desc_low for k in ("expired", "invalid_ticket", "token")):
+                        raise ProxyCollectorError(
+                            "登录凭据已过期，请在游戏内重新点开该卡池的「破幕历史」。"
+                        )
+                    raise ProxyCollectorError(f"官方记录接口返回错误：{desc}")
+
+                payload = parsed_json
+                break
+
+            data = payload.get("data") if payload is not None else None
             if not isinstance(data, dict):
                 break
             if page == 1:
@@ -349,13 +503,19 @@ def fetch_all_pages_with_bearer_token(
                     if len(all_rows) >= max_records:
                         break
 
+            if on_progress is not None:
+                on_progress(f"第 {page}/{total_pages} 页已拉取（累计 {len(all_rows)} 条）...")
+
             next_cursor = data.get("next_cursor")
             if next_cursor is None or str(next_cursor) == "":
                 break
             cursor = str(next_cursor)
             page += 1
-            if page <= total_pages and interval_s > 0:
-                sleep_fn(interval_s)
+            if page <= total_pages and current_interval_s > 0:
+                if not _interruptible_sleep(
+                    current_interval_s, sleep_fn=sleep_fn, cancel_event=cancel_event
+                ):
+                    break
 
     return all_rows, total_pages
 
@@ -741,7 +901,9 @@ class SilverPalaceProxySession:
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._fetch_cancel_event = threading.Event()
         self._lock = threading.Lock()
+        self._fetch_serial_lock = threading.Lock()
         self._ssl_contexts: dict[str, ssl.SSLContext] = {}
         self._client_ssl_ctx = ssl.create_default_context()
 
@@ -778,6 +940,7 @@ class SilverPalaceProxySession:
         self._listening_port = int(srv.getsockname()[1])
         self._server_sock = srv
         self._stop_event.clear()
+        self._fetch_cancel_event.clear()
 
         if self._configure_system_proxy:
             self._proxy_guard.enable("127.0.0.1", self._listening_port)
@@ -794,9 +957,16 @@ class SilverPalaceProxySession:
         )
         return self._listening_port
 
-    def stop(self) -> list[CapturedPoolBatch]:
-        """停止代理、立即恢复系统代理并等待进行中的分页拉取结束，返回全部捕获批次。"""
+    def stop(
+        self,
+        *,
+        wait_for_fetches: bool = True,
+        fetch_wait_timeout_s: float = 35.0,
+    ) -> list[CapturedPoolBatch]:
+        """停止代理、立即恢复系统代理并可选等待进行中的分页拉取结束，返回全部捕获批次。"""
         self._stop_event.set()
+        if not wait_for_fetches:
+            self._fetch_cancel_event.set()
         if self._configure_system_proxy:
             self._proxy_guard.restore()
         if self._server_sock is not None:
@@ -808,9 +978,11 @@ class SilverPalaceProxySession:
 
         with self._lock:
             threads = list(self._fetch_threads)
+        deadline = time.monotonic() + (fetch_wait_timeout_s if wait_for_fetches else 1.0)
         for th in threads:
             if th.is_alive():
-                th.join(timeout=10.0)
+                rem = max(0.05, deadline - time.monotonic())
+                th.join(timeout=rem)
 
         with self._lock:
             return list(self._batches.values())
@@ -1031,40 +1203,55 @@ class SilverPalaceProxySession:
         pool_id: str,
     ) -> None:
         redact_keys = self._api_profile.url_extraction.redact_query_keys
+        fallback_pt = resolve_pool_type(None, pool_id)
+        pool_label = _POOL_DISPLAY_NAME.get(fallback_pt, f"卡池 {pool_id or '?'}")
         try:
-            self._emit_snapshot(f"已捕获卡池 {pool_id or '?'} 实时凭据，正在自动拉取全部历史页...")
-            raw_rows, total_pages = fetch_all_pages_with_bearer_token(
-                host=host,
-                list_path=list_path,
-                access_token=access_token,
-                api_profile=self._api_profile,
-            )
-            pool_type, display_name, parsed_records = parse_silver_palace_gacha_rows(
-                raw_rows,
-                pool_id=pool_id,
-                server_timezone=server_tz,
-                items_config=self._items_config,
-                source_batch_id=f"proxy_{pool_id}_{int(time.time())}",
-            )
-            batch = CapturedPoolBatch(
-                role_id=role_id or "proxy_default",
-                region=region,
-                server_timezone=server_tz,
-                pool_id=pool_id,
-                pool_type=pool_type,
-                pool_display_name=display_name,
-                records=tuple(parsed_records),
-                total_pages=total_pages,
-            )
-            batch_key = (batch.role_id, batch.pool_id or batch.pool_type)
-            with self._lock:
-                existing = self._batches.get(batch_key)
-                if existing is None or batch.records or not existing.records:
-                    self._batches[batch_key] = batch
-            self._emit_snapshot(
-                f"已自动拉取「{display_name}」{len(parsed_records)} 条记录（共 {total_pages} 页）"
-            )
+            self._emit_snapshot(f"已捕获「{pool_label}」实时凭据，等待错峰安全拉取全部历史页...")
+            # 串行化多池后台拉取，彻底避免玩家快速切换 5 个卡池时并发打爆官方 HTTP 429 频控
+            with self._fetch_serial_lock:
+                if self._fetch_cancel_event.is_set():
+                    return
+                self._emit_snapshot(f"正在拉取「{pool_label}」历史分页（错峰防频控中）...")
+                raw_rows, total_pages = fetch_all_pages_with_bearer_token(
+                    host=host,
+                    list_path=list_path,
+                    access_token=access_token,
+                    api_profile=self._api_profile,
+                    initial_delay_s=1.2,
+                    cancel_event=self._fetch_cancel_event,
+                    on_progress=lambda msg: self._emit_snapshot(f"「{pool_label}」{msg}"),
+                )
+                pool_type, display_name, parsed_records = parse_silver_palace_gacha_rows(
+                    raw_rows,
+                    pool_id=pool_id,
+                    server_timezone=server_tz,
+                    items_config=self._items_config,
+                    source_batch_id=f"proxy_{pool_id}_{int(time.time())}",
+                )
+                batch = CapturedPoolBatch(
+                    role_id=role_id or "proxy_default",
+                    region=region,
+                    server_timezone=server_tz,
+                    pool_id=pool_id,
+                    pool_type=pool_type,
+                    pool_display_name=display_name,
+                    records=tuple(parsed_records),
+                    total_pages=total_pages,
+                )
+                batch_key = (batch.role_id, batch.pool_id or batch.pool_type)
+                with self._lock:
+                    existing = self._batches.get(batch_key)
+                    if existing is None or batch.records or not existing.records:
+                        self._batches[batch_key] = batch
+                self._emit_snapshot(
+                    f"已完成「{display_name}」拉取：{len(parsed_records)} 条记录"
+                    f"（共 {total_pages} 页）"
+                )
+                # 池间留 0.6s 温和冷却，避免紧接着拉下一个池子立刻触发 429
+                _interruptible_sleep(
+                    0.6, sleep_fn=time.sleep, cancel_event=self._fetch_cancel_event
+                )
         except Exception as exc:
             safe_err = redact_sensitive_text(str(exc), extra_keys=redact_keys)
             logger.warning("代理后台拉取卡池 %s 失败：%s", pool_id, safe_err)
-            self._emit_snapshot(f"拉取卡池 {pool_id or '?'} 失败：{safe_err}")
+            self._emit_snapshot(f"拉取「{pool_label}」失败：{safe_err}")
