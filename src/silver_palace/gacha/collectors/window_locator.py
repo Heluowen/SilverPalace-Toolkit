@@ -58,6 +58,9 @@ _EXCLUDED_HOST_EXECUTABLES: Final[frozenset[str]] = frozenset(
         "silverpalace-toolkit.exe",
         "silverpalacelaunchercn.exe",
         "silverpalacemonitorcn.exe",
+        "silverpalacelauncherglobal.exe",
+        "silverpalacemonitorglobal.exe",
+        "silverpalacelaunchergoogle.exe",
     }
 )
 
@@ -630,7 +633,12 @@ def locate_game_cache_from_window(
     )
     fallback_search_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
-    for cand in (game_root, game_root / "SilverPalace", *inferred_dirs):
+    # 兼容同时安装国服与国际服：优先已运行目录，并纳入全部启动器目录按缓存时间择优
+    all_candidates: list[Path] = []
+    for root_item in install_roots:
+        all_candidates.extend((root_item, root_item / "SilverPalace"))
+    all_candidates.extend(inferred_dirs)
+    for cand in all_candidates:
         try:
             safe_d = reject_unsafe_path(cand, allow_missing=False).resolve()
         except PathSecurityError:

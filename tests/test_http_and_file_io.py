@@ -1373,3 +1373,230 @@ def test_proxy_collector_ca_parser_multipage_and_security_boundaries(tmp_path: P
             sleep_fn=lambda _s: None,
             max_rate_limit_retries=2,
         )
+
+
+def test_global_servers_multilingual_upstream_proxy_and_dual_launcher(tmp_path: Path) -> None:
+    """v1.0.5 回归：国际服全大区域名/多语卡池/上游代理链式解析/双启动器定位与全量词典图标。"""
+    from silver_palace.gacha.collectors.proxy_collector import (
+        _parse_windows_upstream_proxy,
+        fetch_all_pages_with_bearer_token,
+        parse_silver_palace_gacha_rows,
+        resolve_pool_type,
+        resolve_region_and_server_tag,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bundle = load_config_bundle(AppPaths.create(project_root=repo_root))
+
+    # 1. 国服 + 国际服四大区白名单与链接正则匹配校验
+    for host in (
+        "pd-release-cn-gacha.happyelement.com.cn",
+        "pd-release-asia-gacha.silverpalacegame.com",
+        "pd-release-na-gacha.silverpalacegame.com",
+        "pd-release-eu-gacha.silverpalacegame.com",
+        "pd-release-hmt-gacha.silverpalacegame.com",
+    ):
+        assert host in bundle.api_profile.allowed_hosts
+        url = (
+            f"https://{host}/gacha/redirect"
+            "?pool_id=4001&region=asia&ticket=GLOBAL_SECRET&sign=SIG_OK"
+        )
+        extracted = extract_authorized_url_from_text(url, bundle.api_profile)
+        assert extracted is not None
+        assert "GLOBAL_SECRET" not in extracted.redacted_url
+
+    # 2. 区服与大区标签识别
+    assert resolve_region_and_server_tag("cn", "pd-release-cn-gacha.happyelement.com.cn") == (
+        "cn",
+        "CN",
+    )
+    assert resolve_region_and_server_tag("asia", "pd-release-asia-gacha.silverpalacegame.com") == (
+        "global",
+        "ASIA",
+    )
+    assert resolve_region_and_server_tag("", "pd-release-na-gacha.silverpalacegame.com") == (
+        "global",
+        "NA",
+    )
+    assert resolve_region_and_server_tag("eu", "pd-release-eu-gacha.silverpalacegame.com") == (
+        "global",
+        "EU",
+    )
+    assert resolve_region_and_server_tag("hmt", "pd-release-hmt-gacha.silverpalacegame.com") == (
+        "global",
+        "HMT",
+    )
+
+    # 3. 多语言卡池名称 + 未知语种 pool_id 回退校验
+    assert resolve_pool_type("Limited Drama", "2001") == "limited_drama"
+    assert resolve_pool_type("Limited Monologue", "3001") == "limited_monologue"
+    assert resolve_pool_type("Debut Drama", "4001") == "debut_drama"
+    assert resolve_pool_type("Permanent Monologue", "1002") == "standard_monologue"
+    assert resolve_pool_type("初演劇目", "4001") == "debut_drama"
+    assert resolve_pool_type("Révélation Inconnue", "3001") == "limited_monologue"
+    assert resolve_pool_type("Неизвестный баннер", "4001") == "debut_drama"
+
+    # 4. 国际服英文/日文记录解析与 20 角色 / 71 动机全量词典及图标映射校验
+    en_rows = [
+        {
+            "pool_type_name": "Limited Monologue",
+            "item_name": "The Burning Stone Mystery",
+            "item_type_name": "Motive",
+            "date": "2026-12-21 00:30:00",
+            "level": 4,
+        },
+        {
+            "pool_type_name": "Limited Monologue",
+            "item_name": "The Unrecognised Gear Mystery",
+            "item_type_name": "Motive",
+            "date": "2026-12-21 00:29:00",
+            "level": 3,
+        },
+        {
+            "pool_type_name": "Limited Drama",
+            "item_name": "Tinsley",
+            "item_type_name": "Character",
+            "date": "2026-12-21 00:28:00",
+            "level": 3,
+        },
+        {
+            "pool_type_name": "Debut Drama",
+            "item_name": "菲斯",
+            "item_type_name": "角色",
+            "date": "2026-12-21 00:27:00",
+            "level": 1,
+        },
+        {
+            "pool_type_name": "Debut Drama",
+            "item_name": "法索",
+            "item_type_name": "角色",
+            "date": "2026-12-21 00:26:00",
+            "level": 1,
+        },
+    ]
+    _, _, parsed = parse_silver_palace_gacha_rows(
+        en_rows,
+        pool_id="3001",
+        server_timezone="Etc/GMT-8",
+        items_config=bundle.items,
+        source_batch_id="global_asia_test",
+    )
+    mapped_ids = {rec.item_name: rec.item_id for rec in parsed}
+    assert mapped_ids["The Burning Stone Mystery"] == "motive_12053001"
+    assert mapped_ids["The Unrecognised Gear Mystery"] == "motive_12053003"
+    assert mapped_ids["Tinsley"] == "char_tinsley"
+    assert mapped_ids["菲斯"] == "char_feys"
+    assert mapped_ids["法索"] == "char_firtho"
+
+    # 校验国服实机高频名（石中流火之谜/隐秘齿轮之谜/考狄莱/蓝舌/咯噔队长/梭闪/劳伦）均有图标文件
+    icons_dir = repo_root / "assets" / "icons"
+    for live_name in (
+        "石中流火之谜",
+        "隐秘齿轮之谜",
+        "考狄莱",
+        "蓝舌",
+        "咯噔队长",
+        "梭闪",
+        "劳伦",
+        "摩戈",
+        "汀思黎",
+        "库拉蒂",
+        "雷可司",
+        "假真心之谜",
+        "无声雨之谜",
+        "功勋之谜",
+        "宝匣之谜",
+    ):
+        matched_item = bundle.items.resolve_item(item_name=live_name)
+        assert matched_item is not None, f"未命中实机词条：{live_name}"
+        assert matched_item.icon_id is not None
+        assert (icons_dir / matched_item.icon_id).is_file()
+
+    # 5. 国际服亚服域名通过白名单校验完成分页拉取
+    asia_rows, asia_pages = fetch_all_pages_with_bearer_token(
+        host="pd-release-asia-gacha.silverpalacegame.com",
+        list_path="/server/index.php/gacha/get_list",
+        access_token="GLOBAL_BEARER_TOKEN",
+        api_profile=bundle.api_profile,
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "desc": "ok",
+                    "data": {"total_page": 1, "next_cursor": "", "log_data": en_rows[:1]},
+                },
+            )
+        ),
+        sleep_fn=lambda _s: None,
+    )
+    assert asia_pages == 1
+    assert len(asia_rows) == 1
+
+    # 6. Windows 上游系统代理链式解析（含多协议写法、SOCKS 跳过与自回环拦截）
+    assert _parse_windows_upstream_proxy(
+        {"ProxyEnable": {"value": 1}, "ProxyServer": {"value": "127.0.0.1:7890"}},
+        own_port=8564,
+    ) == ("127.0.0.1", 7890)
+    assert _parse_windows_upstream_proxy(
+        {
+            "ProxyEnable": {"value": 1},
+            "ProxyServer": {"value": "http=127.0.0.1:7890;https=127.0.0.1:7891"},
+        },
+        own_port=8564,
+    ) == ("127.0.0.1", 7891)
+    assert (
+        _parse_windows_upstream_proxy(
+            {"ProxyEnable": {"value": 0}, "ProxyServer": {"value": "127.0.0.1:7890"}},
+            own_port=8564,
+        )
+        is None
+    )
+    assert (
+        _parse_windows_upstream_proxy(
+            {"ProxyEnable": {"value": 1}, "ProxyServer": {"value": "127.0.0.1:8564"}},
+            own_port=8564,
+        )
+        is None
+    )
+    assert (
+        _parse_windows_upstream_proxy(
+            {"ProxyEnable": {"value": 1}, "ProxyServer": {"value": "socks5://127.0.0.1:1080"}},
+            own_port=8564,
+        )
+        is None
+    )
+
+    # 7. 双启动器（SilverPalaceLauncherCN + SilverPalaceLauncherGoogle）缓存探测与启动器进程过滤
+    roaming = tmp_path / "roaming"
+    cn_root = tmp_path / "GameCN"
+    global_root = tmp_path / "GameGlobal"
+    global_hist = global_root / "SilverPalace" / "Saved" / "webcache_6613" / "Default" / "History"
+    global_hist.parent.mkdir(parents=True)
+    global_hist.write_bytes(b"SQLite format 3\x00")
+    cn_root.mkdir(parents=True)
+
+    cn_bind = roaming / "SilverPalaceLauncherCN" / "game_install_binding.conf.dat"
+    cn_bind.parent.mkdir(parents=True)
+    cn_bind.write_text(json.dumps([{"SilverPalacerPath": str(cn_root), "version": 1}]), "utf-8")
+
+    gl_bind = roaming / "SilverPalaceLauncherGoogle" / "game_install_binding.conf.dat"
+    gl_bind.parent.mkdir(parents=True)
+    gl_bind.write_text(json.dumps([{"SilverPalacerPath": str(global_root), "version": 1}]), "utf-8")
+
+    launcher_exe = tmp_path / "SilverPalaceLauncherGlobal.exe"
+    launcher_exe.write_bytes(b"MZ")
+    loc = locate_game_cache_from_window(
+        bundle.api_profile,
+        window_provider=lambda: [
+            VisibleWindowInfo(
+                hwnd=9,
+                pid=9999,
+                title="SilverPalace Launcher",
+                executable_path=launcher_exe,
+            )
+        ],
+        launcher_binding_roots=[roaming],
+    )
+    assert loc is not None
+    assert any(f.path.resolve() == global_hist.resolve() for f in loc.cache_files)

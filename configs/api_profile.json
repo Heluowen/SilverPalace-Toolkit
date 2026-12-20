@@ -1,13 +1,17 @@
 {
   "schema_version": "1.0",
   "data_status": "verified",
-  "source": "2026-12-14 官方公测实机核验（国服 pd-release-cn-gacha.happyelement.com.cn 定向代理 + Bearer 分页）",
-  "verified_at": "2026-12-14T03:02:00Z",
-  "content_hash": "sha256:420cfdf2a49a1c6bb2c8347e125bb8f94772d5a53862edf0dbcb40694029df93",
+  "source": "2026-12-21 国服与国际服全大区实机核验（CN happyelement.com.cn + Global Asia/NA/EU/HMT silverpalacegame.com 定向代理 + Bearer 分页）",
+  "verified_at": "2026-12-20T16:31:00Z",
+  "content_hash": "sha256:7eb4c63c6a0375d70325a085c8948d1a99d83a0e7148b8606f4ebba258a4a662",
   "enabled": true,
   "require_https": true,
   "allowed_hosts": [
-    "pd-release-cn-gacha.happyelement.com.cn"
+    "pd-release-cn-gacha.happyelement.com.cn",
+    "pd-release-asia-gacha.silverpalacegame.com",
+    "pd-release-na-gacha.silverpalacegame.com",
+    "pd-release-eu-gacha.silverpalacegame.com",
+    "pd-release-hmt-gacha.silverpalacegame.com"
   ],
   "cache_discovery": {
     "log_relative_paths": [
@@ -29,7 +33,7 @@
     ]
   },
   "url_extraction": {
-    "url_pattern": "https://pd-release-cn-gacha\\.happyelement\\.com\\.cn/gacha/redirect\\?[^\\s\\\"'<>\\x00-\\x1f\\x7f]+",
+    "url_pattern": "https://(?:pd-release-cn-gacha\\.happyelement\\.com\\.cn|pd-release-(?:asia|na|eu|hmt)-gacha\\.silverpalacegame\\.com)/gacha/redirect\\?[^\\s\\\"'<>\\x00-\\x1f\\x7f]+",
     "redact_query_keys": [
       "ticket",
       "sign",

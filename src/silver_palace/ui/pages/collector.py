@@ -279,8 +279,9 @@ class CollectorInterface(QScrollArea):
         proxy_row.addStretch(1)
 
         self.proxy_status_lbl = QLabel(
-            "使用方法：点「开启代理自动捕获」→ 进游戏逐个点开想同步的「破幕历史」"
-            "→ 点「停止并导入数据库」（仅旁路官方抽卡域名，退出自动还原网络；"
+            "使用方法：点「开启代理自动捕获」→ 进国服或国际服（亚/美/欧/港澳台）游戏"
+            "逐个点开「破幕历史」→ 点「停止并导入数据库」（仅旁路官方抽卡域名，"
+            "自动链式兼容 Clash/v2rayN 系统代理，退出自动还原网络；"
             "新手池抽满 50 抽后会隐藏入口，建议抽完前先同步或用下方快速补录）。"
         )
         self.proxy_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -549,8 +550,8 @@ class CollectorInterface(QScrollArea):
         pal = self._state.palette
         if enabled:
             self.reserved_status_lbl.setText(
-                "已适配 2026-12-14 公测实机协议"
-                "（推荐使用下方「开启代理自动捕获」，支持全分页自动拉取）。"
+                "已适配国服与国际服全大区（CN / Asia / NA / EU / HMT）公测实机协议"
+                "（推荐使用下方「开启代理自动捕获」，自动兼容系统代理并全分页拉取）。"
             )
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.emerald}; font-size: 12px;")
         else:
@@ -901,11 +902,16 @@ class CollectorInterface(QScrollArea):
         total_skipped = 0
         last_acct_id: int | None = None
         for batch in batches:
+            nickname = (
+                f"白银侦探({batch.server_tag})·{mask_role_id(batch.role_id)}"
+                if batch.region == "global" and batch.server_tag
+                else f"白银侦探·{mask_role_id(batch.role_id)}"
+            )
             acct = self._state.db.create_or_get_account(
                 batch.role_id,
                 region=batch.region,
                 server_timezone=batch.server_timezone,
-                nickname=f"白银侦探·{mask_role_id(batch.role_id)}",
+                nickname=nickname,
             )
             if acct.id is None:
                 continue

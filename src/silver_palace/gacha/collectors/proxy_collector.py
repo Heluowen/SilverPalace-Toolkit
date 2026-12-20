@@ -105,6 +105,7 @@ class CapturedPoolBatch:
     pool_display_name: str
     records: tuple[GachaRecordInput, ...]
     total_pages: int
+    server_tag: str = "CN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,27 +138,119 @@ def timeoffset_seconds_to_iana_tz(offset_seconds: int) -> str:
     return f"Etc/GMT{sign}{abs(hours)}"
 
 
+def resolve_region_and_server_tag(
+    raw_region: str | None,
+    host: str = "",
+) -> tuple[RegionType, str]:
+    """根据回调参数 region 与官方域名识别国服/国际服归属及大区标签（CN/ASIA/NA/EU/HMT）。"""
+    reg = (raw_region or "").strip().lower()
+    host_low = host.strip().lower()
+    if reg in {"cn", "zh", "c_zh"} or ".happyelement.com.cn" in host_low:
+        return "cn", "CN"
+    if reg in {"asia", "ap"} or "-asia-gacha." in host_low:
+        return "global", "ASIA"
+    if reg in {"na", "us", "usa", "america"} or "-na-gacha." in host_low:
+        return "global", "NA"
+    if reg in {"eu", "europe"} or "-eu-gacha." in host_low:
+        return "global", "EU"
+    if reg in {"hmt", "tw", "hk", "mo"} or "-hmt-gacha." in host_low:
+        return "global", "HMT"
+    if reg == "":
+        return "cn", "CN"
+    return "global", reg.upper()[:12]
+
+
 def resolve_pool_type(pool_type_name: str | None, pool_id: str | None) -> PoolType:
-    """优先依据官方记录中的 pool_type_name 归类卡池，缺失时回退 pool_id。"""
+    """结合多语言 pool_type_name 与官方实机核验 pool_id（1001/1002/2001/3001/4001）精准归类卡池。"""
     name = (pool_type_name or "").strip()
     lower = name.casefold()
     if name:
-        if any(k in lower for k in ("首演", "新手", "debut", "novice", "beginner")):
+        if any(
+            k in lower
+            for k in (
+                "首演",
+                "新手",
+                "初演",
+                "debut",
+                "novice",
+                "beginner",
+                "starter",
+                "premiere",
+                "초연",
+                "신규",
+            )
+        ):
             return "debut_drama"
-        if any(k in lower for k in ("限时剧目", "限時劇目", "限定剧目", "限定角色")):
+        if any(
+            k in lower
+            for k in (
+                "限时剧目",
+                "限時劇目",
+                "限定剧目",
+                "限定角色",
+                "限定劇目",
+                "limited drama",
+                "featured drama",
+                "event drama",
+                "limited character",
+            )
+        ):
             return "limited_drama"
-        if any(k in lower for k in ("限时独白", "限時獨白", "限定独白", "限定武器", "限定动机")):
+        if any(
+            k in lower
+            for k in (
+                "限时独白",
+                "限時獨白",
+                "限定独白",
+                "限定武器",
+                "限定动机",
+                "限定獨白",
+                "limited monologue",
+                "featured monologue",
+                "event monologue",
+                "limited motive",
+                "limited weapon",
+            )
+        ):
             return "limited_monologue"
-        if any(k in lower for k in ("固定剧目", "基础剧目", "常驻剧目", "固定劇目", "基礎劇目")):
+        if any(
+            k in lower
+            for k in (
+                "固定剧目",
+                "基础剧目",
+                "常驻剧目",
+                "固定劇目",
+                "基礎劇目",
+                "常駐劇目",
+                "常設劇目",
+                "standard drama",
+                "permanent drama",
+                "regular drama",
+            )
+        ):
             return "standard_drama"
-        if any(k in lower for k in ("固定独白", "基础独白", "常驻独白", "固定獨白", "基礎獨白")):
+        if any(
+            k in lower
+            for k in (
+                "固定独白",
+                "基础独白",
+                "常驻独白",
+                "固定獨白",
+                "基礎獨白",
+                "常駐獨白",
+                "常設獨白",
+                "standard monologue",
+                "permanent monologue",
+                "regular monologue",
+            )
+        ):
             return "standard_monologue"
-        if "独白" in name or "獨白" in name or "monologue" in lower or "weapon" in lower:
-            if "限" in name or "limited" in lower or "event" in lower:
+        if any(k in lower for k in ("独白", "獨白", "monologue", "weapon", "motive", "モチーフ")):
+            if any(k in lower for k in ("限", "limited", "event", "featured", "pickup", "ピック")):
                 return "limited_monologue"
             return "standard_monologue"
-        if "剧目" in name or "劇目" in name or "drama" in lower:
-            if "限" in name or "limited" in lower or "event" in lower:
+        if any(k in lower for k in ("剧目", "劇目", "drama", "character", "キャラ")):
+            if any(k in lower for k in ("限", "limited", "event", "featured", "pickup", "ピック")):
                 return "limited_drama"
             return "standard_drama"
 
@@ -176,9 +269,39 @@ def _resolve_item_type(
     if mapped_type is not None:
         return mapped_type
     raw = (item_type_name or "").strip().casefold()
-    if any(k in raw for k in ("角色", "character", "キャラ", "캐릭터")):
+    if any(
+        k in raw
+        for k in (
+            "角色",
+            "character",
+            "operative",
+            "キャラ",
+            "캐릭터",
+            "personnage",
+            "personaje",
+            "personagem",
+            "персонаж",
+            "ตัวละคร",
+            "karakter",
+        )
+    ):
         return "character"
-    if any(k in raw for k in ("动机", "動機", "武器", "motive", "weapon", "モチーフ")):
+    if any(
+        k in raw
+        for k in (
+            "动机",
+            "動機",
+            "武器",
+            "motive",
+            "motif",
+            "weapon",
+            "モチーフ",
+            "モーティヴ",
+            "모티브",
+            "무기",
+            "мотив",
+        )
+    ):
         return "motive"
     return "motive" if "monologue" in pool_type else "character"
 
@@ -318,6 +441,7 @@ def fetch_all_pages_with_bearer_token(
     access_token: str,
     api_profile: ApiProfileConfig,
     transport: httpx.BaseTransport | None = None,
+    upstream_proxy_url: str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -358,11 +482,14 @@ def fetch_all_pages_with_bearer_token(
     cursor = ""
     page = 1
 
-    # trust_env=False 强制绕过本机系统代理，防止自身请求回环打进本地监听端口
+    # trust_env=False 强制绕过本机系统代理，防止自身请求回环打进本地监听端口；
+    # 若启动前用户原本启用了外部 HTTP 系统代理（如国际服 Clash/v2rayN），则显式链式转发至上游代理。
+    effective_proxy = upstream_proxy_url if transport is None else None
     with httpx.Client(
         timeout=timeout,
         follow_redirects=False,
         trust_env=False,
+        proxy=effective_proxy,
         transport=transport,
     ) as client:
         while page <= total_pages and page <= max_pages and len(all_rows) < max_records:
@@ -582,6 +709,96 @@ def restore_stale_proxy_if_needed(data_dir: Path) -> bool:
         return False
 
 
+def _parse_windows_upstream_proxy(
+    saved_state: dict[str, Any] | None,
+    *,
+    own_port: int = 0,
+) -> tuple[str, int] | None:
+    """从备份的 Windows 系统代理状态中提取原本启用的 HTTP 上游代理（供国际服链式透传）。"""
+    if not isinstance(saved_state, dict):
+        return None
+    enable_entry = saved_state.get("ProxyEnable")
+    server_entry = saved_state.get("ProxyServer")
+    if not isinstance(enable_entry, dict) or not isinstance(server_entry, dict):
+        return None
+    try:
+        if int(enable_entry.get("value") or 0) != 1:
+            return None
+    except (TypeError, ValueError):
+        return None
+    raw_server = str(server_entry.get("value") or "").strip()
+    if not raw_server:
+        return None
+
+    # 兼容 "127.0.0.1:7890" 以及 "http=127.0.0.1:7890;https=127.0.0.1:7890"
+    chosen = raw_server
+    if "=" in raw_server:
+        proto_map: dict[str, str] = {}
+        for seg in raw_server.split(";"):
+            seg = seg.strip()
+            if "=" in seg:
+                k, v = seg.split("=", 1)
+                proto_map[k.strip().lower()] = v.strip()
+        chosen = proto_map.get("https") or proto_map.get("http") or ""
+    if not chosen:
+        return None
+
+    low = chosen.lower()
+    if low.startswith(("socks://", "socks5://", "socks4://")):
+        return None
+    if "://" not in chosen:
+        chosen = f"http://{chosen}"
+    sp = urlsplit(chosen)
+    if sp.scheme not in {"http", "https"} or not sp.hostname or sp.port is None:
+        return None
+    if not (1 <= sp.port <= 65_535):
+        return None
+    # 严防自回环指向本会话自身监听端口
+    if own_port > 0 and sp.port == own_port and sp.hostname.lower() in {"127.0.0.1", "localhost"}:
+        return None
+    return sp.hostname, int(sp.port)
+
+
+def _open_upstream_tcp(
+    target_host: str,
+    target_port: int,
+    *,
+    upstream_proxy: tuple[str, int] | None,
+    timeout: float = 12.0,
+) -> socket.socket:
+    """建立到上游目标的 TCP 连接；若配置了链式 HTTP 上游代理则优先经由 CONNECT 隧道转发。"""
+    if upstream_proxy is not None:
+        phost, pport = upstream_proxy
+        sock: socket.socket | None = None
+        try:
+            sock = socket.create_connection((phost, pport), timeout=timeout)
+            sock.settimeout(timeout)
+            connect_req = (
+                f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
+                f"Host: {target_host}:{target_port}\r\n"
+                "Proxy-Connection: keep-alive\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(connect_req)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise OSError("上游代理连接已关闭")
+                buf += chunk
+                if len(buf) > 16_384:
+                    raise OSError("上游代理响应头过长")
+            status_line = buf.split(b"\r\n", 1)[0].decode("latin1", "ignore")
+            parts = status_line.split(" ", 2)
+            if len(parts) < 2 or not parts[1].startswith("200"):
+                raise OSError(f"上游代理拒绝隧道：{status_line}")
+            return sock
+        except OSError:
+            if sock is not None:
+                with contextlib.suppress(Exception):
+                    sock.close()
+    return socket.create_connection((target_host, target_port), timeout=timeout)
+
+
 class SystemProxyGuard:
     """带磁盘快照兜底的 Windows 当前用户系统代理守护器（退出必还原）。"""
 
@@ -591,6 +808,10 @@ class SystemProxyGuard:
         ).resolve()
         self._active = False
         self._saved_state: dict[str, Any] | None = None
+
+    @property
+    def saved_state(self) -> dict[str, Any] | None:
+        return self._saved_state
 
     def enable(self, host: str, port: int) -> None:
         if sys.platform != "win32":
@@ -908,7 +1129,8 @@ class SilverPalaceProxySession:
         self._client_ssl_ctx = ssl.create_default_context()
 
         self._listening_port: int = 0
-        self._batches: dict[tuple[str, str], CapturedPoolBatch] = {}
+        self._upstream_proxy: tuple[str, int] | None = None
+        self._batches: dict[tuple[str, str, str], CapturedPoolBatch] = {}
         self._fetch_threads: list[threading.Thread] = []
         self._last_role_id: str = ""
         self._status_message: str = "代理未启动"
@@ -944,6 +1166,10 @@ class SilverPalaceProxySession:
 
         if self._configure_system_proxy:
             self._proxy_guard.enable("127.0.0.1", self._listening_port)
+            self._upstream_proxy = _parse_windows_upstream_proxy(
+                self._proxy_guard.saved_state,
+                own_port=self._listening_port,
+            )
             atexit.register(self._proxy_guard.restore)
 
         self._accept_thread = threading.Thread(
@@ -952,8 +1178,14 @@ class SilverPalaceProxySession:
             daemon=True,
         )
         self._accept_thread.start()
+        chain_note = (
+            f"（已自动链式兼容上游代理 {self._upstream_proxy[0]}:{self._upstream_proxy[1]}）"
+            if self._upstream_proxy is not None
+            else ""
+        )
         self._emit_snapshot(
-            f"代理监听中（127.0.0.1:{self._listening_port}）：请在游戏内逐个点开想同步的「破幕历史」"
+            f"代理监听中（127.0.0.1:{self._listening_port}）{chain_note}："
+            "请在国服或国际服游戏内逐个点开想同步的「破幕历史」"
         )
         return self._listening_port
 
@@ -1053,7 +1285,9 @@ class SilverPalaceProxySession:
                 if host_lower in self._allowed_hosts and port == 443:
                     self._handle_allowlisted_mitm(client_sock, host_lower)
                     return
-                up = socket.create_connection((host, port), timeout=10.0)
+                up = _open_upstream_tcp(
+                    host, port, upstream_proxy=self._upstream_proxy, timeout=10.0
+                )
                 try:
                     client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     _blind_tcp_tunnel(client_sock, up)
@@ -1065,7 +1299,9 @@ class SilverPalaceProxySession:
                 port = sp.port or 80
                 if not host:
                     return
-                up = socket.create_connection((host, port), timeout=10.0)
+                up = _open_upstream_tcp(
+                    host, port, upstream_proxy=self._upstream_proxy, timeout=10.0
+                )
                 try:
                     up.sendall(buf)
                     _blind_tcp_tunnel(client_sock, up)
@@ -1099,7 +1335,9 @@ class SilverPalaceProxySession:
                 target_path = parts[1] if len(parts) >= 2 else "/"
                 sp = urlsplit(target_path)
 
-                raw_up = socket.create_connection((host, 443), timeout=15.0)
+                raw_up = _open_upstream_tcp(
+                    host, 443, upstream_proxy=self._upstream_proxy, timeout=15.0
+                )
                 tls_up = self._client_ssl_ctx.wrap_socket(raw_up, server_hostname=host)
                 tls_up.settimeout(15.0)
                 try:
@@ -1172,8 +1410,8 @@ class SilverPalaceProxySession:
 
         qs = parse_qs(raw_query)
         role_id = (qs.get("role_id") or qs.get("user_id") or [""])[0].strip()
-        raw_region = (qs.get("region") or ["cn"])[0].strip().lower()
-        region: RegionType = "cn" if raw_region in {"", "cn", "zh", "c_zh"} else "global"
+        raw_region = (qs.get("region") or [""])[0].strip().lower()
+        region, server_tag = resolve_region_and_server_tag(raw_region, host)
         pool_id = (qs.get("pool_id") or [""])[0].strip()
         try:
             offset_sec = int((qs.get("timeoffset") or ["28800"])[0])
@@ -1183,7 +1421,7 @@ class SilverPalaceProxySession:
 
         worker = threading.Thread(
             target=self._fetch_pool_in_background,
-            args=(host, list_path, access_token, role_id, region, server_tz, pool_id),
+            args=(host, list_path, access_token, role_id, region, server_tag, server_tz, pool_id),
             daemon=True,
         )
         with self._lock:
@@ -1199,34 +1437,48 @@ class SilverPalaceProxySession:
         access_token: str,
         role_id: str,
         region: RegionType,
+        server_tag: str,
         server_tz: str,
         pool_id: str,
     ) -> None:
         redact_keys = self._api_profile.url_extraction.redact_query_keys
         fallback_pt = resolve_pool_type(None, pool_id)
         pool_label = _POOL_DISPLAY_NAME.get(fallback_pt, f"卡池 {pool_id or '?'}")
+        srv_prefix = f"[{server_tag}] " if server_tag != "CN" else ""
+        upstream_url = (
+            f"http://{self._upstream_proxy[0]}:{self._upstream_proxy[1]}"
+            if self._upstream_proxy is not None
+            else None
+        )
         try:
-            self._emit_snapshot(f"已捕获「{pool_label}」实时凭据，等待错峰安全拉取全部历史页...")
+            self._emit_snapshot(
+                f"{srv_prefix}已捕获「{pool_label}」实时凭据，等待错峰安全拉取全部历史页..."
+            )
             # 串行化多池后台拉取，彻底避免玩家快速切换 5 个卡池时并发打爆官方 HTTP 429 频控
             with self._fetch_serial_lock:
                 if self._fetch_cancel_event.is_set():
                     return
-                self._emit_snapshot(f"正在拉取「{pool_label}」历史分页（错峰防频控中）...")
+                self._emit_snapshot(
+                    f"{srv_prefix}正在拉取「{pool_label}」历史分页（错峰防频控中）..."
+                )
                 raw_rows, total_pages = fetch_all_pages_with_bearer_token(
                     host=host,
                     list_path=list_path,
                     access_token=access_token,
                     api_profile=self._api_profile,
+                    upstream_proxy_url=upstream_url,
                     initial_delay_s=1.2,
                     cancel_event=self._fetch_cancel_event,
-                    on_progress=lambda msg: self._emit_snapshot(f"「{pool_label}」{msg}"),
+                    on_progress=lambda msg: self._emit_snapshot(
+                        f"{srv_prefix}「{pool_label}」{msg}"
+                    ),
                 )
                 pool_type, display_name, parsed_records = parse_silver_palace_gacha_rows(
                     raw_rows,
                     pool_id=pool_id,
                     server_timezone=server_tz,
                     items_config=self._items_config,
-                    source_batch_id=f"proxy_{pool_id}_{int(time.time())}",
+                    source_batch_id=f"proxy_{server_tag.lower()}_{pool_id}_{int(time.time())}",
                 )
                 batch = CapturedPoolBatch(
                     role_id=role_id or "proxy_default",
@@ -1237,14 +1489,15 @@ class SilverPalaceProxySession:
                     pool_display_name=display_name,
                     records=tuple(parsed_records),
                     total_pages=total_pages,
+                    server_tag=server_tag,
                 )
-                batch_key = (batch.role_id, batch.pool_id or batch.pool_type)
+                batch_key = (batch.region, batch.role_id, batch.pool_id or batch.pool_type)
                 with self._lock:
                     existing = self._batches.get(batch_key)
                     if existing is None or batch.records or not existing.records:
                         self._batches[batch_key] = batch
                 self._emit_snapshot(
-                    f"已完成「{display_name}」拉取：{len(parsed_records)} 条记录"
+                    f"{srv_prefix}已完成「{display_name}」拉取：{len(parsed_records)} 条记录"
                     f"（共 {total_pages} 页）"
                 )
                 # 池间留 0.6s 温和冷却，避免紧接着拉下一个池子立刻触发 429
@@ -1254,4 +1507,4 @@ class SilverPalaceProxySession:
         except Exception as exc:
             safe_err = redact_sensitive_text(str(exc), extra_keys=redact_keys)
             logger.warning("代理后台拉取卡池 %s 失败：%s", pool_id, safe_err)
-            self._emit_snapshot(f"拉取「{pool_label}」失败：{safe_err}")
+            self._emit_snapshot(f"{srv_prefix}拉取「{pool_label}」失败：{safe_err}")
