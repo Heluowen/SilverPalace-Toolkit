@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QAbstractItemView, QLabel
 
 from silver_palace.app import create_main_window
 from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
+from silver_palace.models.schema import GachaRecordInput
 from silver_palace.paths import AppPaths
 from silver_palace.ui.safe_text import SafeInfoBar
 from silver_palace.ui.scaling import (
@@ -378,6 +379,7 @@ from PySide6.QtWidgets import QAbstractItemView, QLabel
 
 from silver_palace.app import create_main_window
 from silver_palace.gacha.collectors.window_locator import VisibleWindowInfo
+from silver_palace.models.schema import GachaRecordInput
 from silver_palace.paths import AppPaths
 from silver_palace.ui.safe_text import SafeInfoBar
 
@@ -422,3 +424,103 @@ print("DPI_OK", sys.argv[3])
         f"DPI={scale_str} 失败:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
     )
     assert f"DPI_OK {scale_str}" in proc.stdout
+
+
+def test_limited_gold_stats_dashboard_and_analytics_filter(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    """验证总览限定角色/武器金双 KPI 卡、分析页真大保底 75 抽展示及「仅看限定 UP 金」筛选。"""
+    paths = AppPaths.create(project_root=_repo_root(), data_dir=tmp_path / "limited_ui_data")
+    window = create_main_window(paths=paths, theme_mode="dark", scale_factor=1.0)
+    qtbot.addWidget(window)
+    window.show()
+
+    acct = window.state.db.create_or_get_account("900000075", nickname="限定金测试号")
+    assert acct.id is not None
+
+    records: list[GachaRecordInput] = []
+    # 限时独白（限定武器池）：第 15 抽歪常驻五星，第 75 抽出限定 UP 武器
+    for idx in range(1, 76):
+        if idx == 15:
+            rarity, is_up, name = 5, False, "常驻武器·星霜"
+        elif idx == 75:
+            rarity, is_up, name = 5, True, "限定武器·银辉"
+        else:
+            rarity, is_up, name = 3, False, "普通动机"
+        records.append(
+            GachaRecordInput(
+                remote_id=f"lm_{idx}",
+                pool_type="limited_monologue",
+                item_name=name,
+                item_type="motive",
+                rarity=rarity,  # type: ignore[arg-type]
+                is_rate_up=is_up,
+                pulled_at="2026-12-16T12:00:00Z",
+                source_order=idx,
+                seq_in_batch=idx,
+            )
+        )
+    # 限时剧目（限定角色池）：第 45 抽出限定 UP 角色
+    for idx in range(1, 46):
+        rarity, is_up, name = (5, True, "限定角色·亚瑟") if idx == 45 else (3, False, "普通动机")
+        records.append(
+            GachaRecordInput(
+                remote_id=f"ld_{idx}",
+                pool_type="limited_drama",
+                item_name=name,
+                item_type="character" if rarity == 5 else "motive",
+                rarity=rarity,  # type: ignore[arg-type]
+                is_rate_up=is_up,
+                pulled_at="2026-12-16T13:00:00Z",
+                source_order=idx,
+                seq_in_batch=idx,
+            )
+        )
+
+    window.state.db.insert_records(acct.id, records)
+    window.state.select_account(acct.id)
+    qtbot.wait(30)
+
+    # 1. 总览页限定角色金 & 限定武器金专属 KPI 卡
+    window.navigate_to("dashboard")
+    qtbot.wait(15)
+    assert window.dashboard_page._kpi_limited_char._value_lbl.text() == "1 金"
+    assert "均抽 45.0 抽" in window.dashboard_page._kpi_limited_char._sub_lbl.text()
+    assert window.dashboard_page._kpi_limited_weapon._value_lbl.text() == "1 金"
+    assert "均抽 75.0 抽" in window.dashboard_page._kpi_limited_weapon._sub_lbl.text()
+    assert "歪常驻 1" in window.dashboard_page._kpi_limited_weapon._sub_lbl.text()
+
+    # 2. 破幕分析页切换到限时独白：确认 75 抽 (距上金 60) + 常驻不重置标签 + 筛选开关生效
+    window.navigate_to("analytics")
+    window.analytics_page.select_pool("limited_monologue")
+    qtbot.wait(20)
+    assert window.analytics_page._limited_stats_card.isHidden() is False
+    summary_text = window.analytics_page.limited_summary_lbl.text()
+    assert "限定均抽：75.0 抽" in summary_text
+    assert "中途歪常驻：1 个" in summary_text
+
+    seq_texts = [lbl.text() for lbl in window.analytics_page._sequence_bar.findChildren(QLabel)]
+    assert any("75 抽 (距上金 60)" in t for t in seq_texts)
+    assert any("[常驻·不重置]" in t for t in seq_texts)
+
+    # 开启「仅看限定 UP 金」：滤除常驻并保留限定 UP 武器（直方图落入 65-80 档而非 49-64）
+    assert [c for _, c, _ in window.analytics_page.hist_chart._bins] == [1, 0, 0, 0, 1]
+    window.analytics_page.only_rate_up_chk.setChecked(True)
+    qtbot.wait(20)
+    seq_texts_up = [lbl.text() for lbl in window.analytics_page._sequence_bar.findChildren(QLabel)]
+    assert any("75 抽 (距上金 60)" in t for t in seq_texts_up)
+    assert not any("[常驻·不重置]" in t for t in seq_texts_up)
+    assert window.analytics_page.hist_chart._only_rate_up is True
+    assert [c for _, c, _ in window.analytics_page.hist_chart._bins] == [0, 0, 0, 0, 1]
+
+    # 切换到常驻池后，限定金专项卡自动隐藏
+    window.analytics_page.select_pool("standard_drama")
+    qtbot.wait(15)
+    assert window.analytics_page._limited_stats_card.isHidden() is True
+
+    # 确认动态新增的序列条与限定统计标签仍全部锁定 PlainText（R1）
+    for lbl in window.analytics_page.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+
+    window.close()

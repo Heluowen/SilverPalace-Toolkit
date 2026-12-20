@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 from silver_palace import APP_NAME
 from silver_palace.config_loader import ConfigBundle
 from silver_palace.gacha.luck_engine import LuckReport
-from silver_palace.gacha.stats import AccountGachaSummary, GoldPullEvent
+from silver_palace.gacha.stats import AccountGachaSummary, GoldPullEvent, effective_gold_cost
 from silver_palace.models.schema import ALL_POOL_TYPES, Account
 from silver_palace.paths import AppPaths, reject_unsafe_path
 from silver_palace.sharing.item_icons import IconRegistry
@@ -399,15 +399,17 @@ def _collect_roster_5star(
     best_pulls_map: dict[str, int] = {}
 
     for pool_type in ALL_POOL_TYPES:
+        resets_on = bundle.rules.pools[pool_type].hard_pity_resets_on
         for ev in summary.pools[pool_type].gold_events:
             resolved = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
             key = (
                 resolved.item_id if resolved is not None else (ev.item_id or f"raw:{ev.item_name}")
             )
             counter[key] += 1
+            cost = effective_gold_cost(ev, hard_pity_resets_on=resets_on)
             prev_best = best_pulls_map.get(key)
-            if prev_best is None or ev.pulls_used < prev_best:
-                best_pulls_map[key] = ev.pulls_used
+            if prev_best is None or cost < prev_best:
+                best_pulls_map[key] = cost
             if resolved is not None:
                 display_map[key] = resolved.name
                 icon_map[key] = resolved.icon_id
@@ -433,27 +435,28 @@ def _collect_roster_5star(
 def _collect_recent_golds(
     summary: AccountGachaSummary,
     bundle: ConfigBundle,
-) -> list[tuple[str, int, GoldPullEvent]]:
+) -> list[tuple[str, int, str, GoldPullEvent]]:
     """收集跨池最新五星出金事件（按时间倒序取前 MAX_TIMELINE_EVENTS 条）。"""
-    rows: list[tuple[str, int, GoldPullEvent]] = []
+    rows: list[tuple[str, int, str, GoldPullEvent]] = []
     for pool_type in ALL_POOL_TYPES:
         ps = summary.pools[pool_type]
-        hard_pity = bundle.rules.pools[pool_type].hard_pity
+        rule = bundle.rules.pools[pool_type]
         for ev in ps.gold_events:
-            rows.append((ps.display_name, hard_pity, ev))
-    rows.sort(key=lambda item: (item[2].pulled_at, item[2].pull_index), reverse=True)
+            rows.append((ps.display_name, rule.hard_pity, rule.hard_pity_resets_on, ev))
+    rows.sort(key=lambda item: (item[3].pulled_at, item[3].pull_index), reverse=True)
     return rows[:MAX_TIMELINE_EVENTS]
 
 
 def _pick_spotlight_gold(
     summary: AccountGachaSummary,
     bundle: ConfigBundle,
-) -> _SpotlightGold | None:
-    """挑选账号最高光五星出金（优先抽数最少、其次当期 UP 角色/武器）。"""
+) -> tuple[_SpotlightGold, int] | None:
+    """挑选账号最高光五星出金（按真实保底消耗优先抽数最少、其次当期 UP 角色/武器）。"""
     candidates: list[tuple[int, int, str, _SpotlightGold]] = []
 
     for pool_type in ALL_POOL_TYPES:
         ps = summary.pools[pool_type]
+        resets_on = bundle.rules.pools[pool_type].hard_pity_resets_on
         for ev in ps.gold_events:
             resolved = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
             if resolved is not None:
@@ -462,10 +465,11 @@ def _pick_spotlight_gold(
             else:
                 name = ev.item_name
                 icon_id = None
+            cost = effective_gold_cost(ev, hard_pity_resets_on=resets_on)
             up_rank = 0 if ev.is_rate_up is True else 1
             candidates.append(
                 (
-                    ev.pulls_used,
+                    cost,
                     up_rank,
                     ev.pulled_at,
                     _SpotlightGold(
@@ -480,7 +484,7 @@ def _pick_spotlight_gold(
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    return candidates[0][3]
+    return candidates[0][3], candidates[0][0]
 
 
 def _overall_avg_pulls(summary: AccountGachaSummary) -> float | None:
@@ -520,7 +524,8 @@ def render_gacha_dossier(
 
     roster = _collect_roster_5star(summary, bundle)
     recent_golds = _collect_recent_golds(summary, bundle)
-    spotlight = _pick_spotlight_gold(summary, bundle)
+    spotlight_pair = _pick_spotlight_gold(summary, bundle)
+    spotlight, spotlight_cost = spotlight_pair if spotlight_pair is not None else (None, 0)
     avg_5star = _overall_avg_pulls(summary)
 
     # 动态布局高度（严格控制在 MAX_OUTPUT_HEIGHT 内）
@@ -717,7 +722,7 @@ def render_gacha_dossier(
     spot_text_max_w = (w - pad - 28 * s) - (pad + 232 * s)
     if spotlight is not None:
         up_phrase = "限定入魂" if spotlight.event.is_rate_up is True else "破幕出金"
-        raw_headline = f"{spotlight.display_name} · {spotlight.event.pulls_used} 抽{up_phrase}"
+        raw_headline = f"{spotlight.display_name} · {spotlight_cost} 抽{up_phrase}"
         extra_note = (
             luck_report.sample_notice
             if luck_report.is_small_sample and luck_report.sample_notice
@@ -815,10 +820,21 @@ def render_gacha_dossier(
         ps = summary.pools[pool_type]
         py = y + 66 * s + idx * 57 * s
         _draw_text(draw, (right_x + 24 * s, py), ps.display_name, fill=SILVER_TEXT, font=f_body_b)
+        if (
+            ps.hard_pity_resets_on == "rate_up_5star"
+            and ps.rate_up_5star_count > 0
+            and ps.avg_pulls_per_rate_up_5star is not None
+        ):
+            pool_meta = (
+                f"UP {ps.rate_up_5star_count} (均{ps.avg_pulls_per_rate_up_5star:.1f})"
+                f" · 共 {ps.total_pulls} 抽"
+            )
+        else:
+            pool_meta = f"5★ {ps.count_5star} · 共 {ps.total_pulls} 抽"
         _draw_text(
             draw,
             (right_x + 132 * s, py + 2 * s),
-            f"5★ {ps.count_5star} · 共 {ps.total_pulls} 抽",
+            pool_meta,
             fill=MUTED_TEXT,
             font=f_small,
         )
@@ -967,13 +983,14 @@ def render_gacha_dossier(
         else:
             bar_x0 = pad + 372 * s
             bar_w = w - pad - 140 * s - bar_x0
-            for idx, (pool_name, hard_pity, ev) in enumerate(recent_golds):
+            for idx, (pool_name, hard_pity, resets_on, ev) in enumerate(recent_golds):
                 ry = y + 84 * s + idx * 48 * s
                 if ry + 18 * s > y + tl_h:
                     break
-                if ev.pulls_used <= int(0.35 * hard_pity):
+                cost = effective_gold_cost(ev, hard_pity_resets_on=resets_on)
+                if cost <= int(0.35 * hard_pity):
                     bar_c = EMERALD_COLOR
-                elif ev.pulls_used >= int(0.85 * hard_pity):
+                elif cost >= int(0.85 * hard_pity):
                     bar_c = CRIMSON_COLOR
                 else:
                     bar_c = ACCENT_BLUE
@@ -986,9 +1003,10 @@ def render_gacha_dossier(
                     font=f_body_b,
                     anchor="lm",
                 )
+                tag_suffix = " [常驻]" if ev.is_rate_up is False else ""
                 label_txt = truncate_text_to_width(
                     draw,
-                    f"{ev.item_name}  ·  {pool_name}",
+                    f"{ev.item_name}{tag_suffix}  ·  {pool_name}",
                     f_tl_name,
                     286 * s,
                 )
@@ -1005,7 +1023,7 @@ def render_gacha_dossier(
                     radius=9 * s,
                     fill=TRACK_BG,
                 )
-                ratio = min(1.0, max(0.04, ev.pulls_used / max(1, hard_pity)))
+                ratio = min(1.0, max(0.04, cost / max(1, hard_pity)))
                 fw = max(22 * s, int(bar_w * ratio))
                 draw.rounded_rectangle(
                     (bar_x0, ry - 9 * s, min(bar_x0 + bar_w, bar_x0 + fw), ry + 9 * s),
@@ -1015,7 +1033,7 @@ def render_gacha_dossier(
                 _draw_text(
                     draw,
                     (w - pad - 30 * s, ry),
-                    f"{ev.pulls_used} 抽",
+                    f"{cost} 抽",
                     fill=bar_c,
                     font=f_tl_val,
                     anchor="rm",

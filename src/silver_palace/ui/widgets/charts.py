@@ -10,7 +10,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPaintEvent, QPen, QP
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from silver_palace.gacha.luck_engine import LuckReport
-from silver_palace.gacha.stats import GoldPullEvent
+from silver_palace.gacha.stats import GoldPullEvent, effective_gold_cost
 from silver_palace.ui.theme import DARK_PALETTE, VictoriaPalette
 
 
@@ -161,6 +161,7 @@ class PityHistogramChart(QWidget):
         super().__init__(parent)
         self._palette = palette
         self._hard_pity = 100
+        self._only_rate_up = False
         self._bins: list[tuple[str, int, str]] = []
         self.setMinimumWidth(300)
         self.setFixedHeight(220)
@@ -170,8 +171,16 @@ class PityHistogramChart(QWidget):
         self._palette = palette
         self.update()
 
-    def set_events(self, events: Sequence[GoldPullEvent], *, hard_pity: int = 100) -> None:
+    def set_events(
+        self,
+        events: Sequence[GoldPullEvent],
+        *,
+        hard_pity: int = 100,
+        hard_pity_resets_on: str = "any_5star",
+        only_rate_up: bool = False,
+    ) -> None:
         self._hard_pity = max(10, hard_pity)
+        self._only_rate_up = only_rate_up
         bucket_count = 5
         step = max(1, math.ceil(self._hard_pity / bucket_count))
         counts = [0] * bucket_count
@@ -193,8 +202,10 @@ class PityHistogramChart(QWidget):
             else:
                 colors.append("gold")
 
-        for ev in events:
-            pos = min(max(1, ev.pulls_used), self._hard_pity)
+        filtered = [ev for ev in events if ev.is_rate_up is True] if only_rate_up else list(events)
+        for ev in filtered:
+            cost = effective_gold_cost(ev, hard_pity_resets_on=hard_pity_resets_on)
+            pos = min(max(1, cost), self._hard_pity)
             b_idx = min(bucket_count - 1, (pos - 1) // step)
             counts[b_idx] += 1
 
@@ -220,7 +231,8 @@ class PityHistogramChart(QWidget):
         title_font.setBold(True)
         painter.setFont(title_font)
         painter.setPen(QColor(pal.silver))
-        painter.drawText(QRectF(16.0, 10.0, w - 32.0, 22.0), "五星出金抽数分布")
+        title_txt = "限定 UP 五星出金消耗分布" if self._only_rate_up else "五星出金抽数分布"
+        painter.drawText(QRectF(16.0, 10.0, w - 32.0, 22.0), title_txt)
 
         plot_left = 20.0
         plot_right = w - 20.0

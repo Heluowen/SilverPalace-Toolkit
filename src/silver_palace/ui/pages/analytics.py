@@ -67,6 +67,28 @@ class GachaAnalyticsInterface(QScrollArea):
         self._pool_card = PoolProgressCard("限时剧目")
         root.addWidget(self._pool_card)
 
+        # 限定池（限时剧目 / 限时独白）专属：限定金真实消耗统计与「仅看限定 UP 金」筛选
+        self._limited_stats_card = QFrame()
+        self._limited_stats_card.setObjectName("VictoriaCard")
+        lim_layout = QVBoxLayout(self._limited_stats_card)
+        lim_layout.setContentsMargins(16, 12, 16, 12)
+        lim_layout.setSpacing(6)
+        lim_header = QHBoxLayout()
+        self._limited_title_lbl = QLabel("限定金专项统计（按大保底真实消耗）")
+        self._limited_title_lbl.setObjectName("SectionTitle")
+        self.only_rate_up_chk = CheckBox("仅看限定 UP 金")
+        self.only_rate_up_chk.setChecked(False)
+        self.only_rate_up_chk.stateChanged.connect(self._refresh_view)
+        lim_header.addWidget(self._limited_title_lbl)
+        lim_header.addStretch(1)
+        lim_header.addWidget(self.only_rate_up_chk)
+        self.limited_summary_lbl = QLabel("")
+        self.limited_summary_lbl.setObjectName("BodyText")
+        self.limited_summary_lbl.setWordWrap(True)
+        lim_layout.addLayout(lim_header)
+        lim_layout.addWidget(self.limited_summary_lbl)
+        root.addWidget(self._limited_stats_card)
+
         self._notes_label = QLabel("")
         self._notes_label.setObjectName("DangerText")
         self._notes_label.setWordWrap(True)
@@ -183,6 +205,27 @@ class GachaAnalyticsInterface(QScrollArea):
         stats = self._state.current_summary.pools[self._selected_pool]
 
         self._pool_card.update_stats(stats, pal)
+        is_limited_pool = stats.hard_pity_resets_on == "rate_up_5star"
+        self._limited_stats_card.setVisible(is_limited_pool)
+        only_up = is_limited_pool and self.only_rate_up_chk.isChecked()
+        if is_limited_pool:
+            kind_name = "限定角色金" if self._selected_pool == "limited_drama" else "限定武器金"
+            self._limited_title_lbl.setText(f"{kind_name}专项统计（中途歪常驻不重置大保底）")
+            if stats.rate_up_5star_count > 0 and stats.avg_pulls_per_rate_up_5star is not None:
+                self.limited_summary_lbl.setText(
+                    f"{kind_name}：{stats.rate_up_5star_count} 个 · "
+                    f"限定均抽：{stats.avg_pulls_per_rate_up_5star:.1f} 抽 · "
+                    f"最欧 / 最非：{stats.best_rate_up_pulls} / {stats.worst_rate_up_pulls} 抽 · "
+                    f"中途歪常驻：{stats.off_banner_5star_count} 个 · "
+                    f"当前已垫：{stats.pity_5star_current}/{stats.hard_pity}"
+                )
+            else:
+                self.limited_summary_lbl.setText(
+                    f"{kind_name}：0 个 · "
+                    f"中途歪常驻：{stats.off_banner_5star_count} 个（不重置大保底）· "
+                    f"当前大保底已垫：{stats.pity_5star_current}/{stats.hard_pity} 抽"
+                )
+
         if stats.notes:
             self._notes_label.setText(" · ".join(stats.notes))
             self._notes_label.setVisible(True)
@@ -190,9 +233,19 @@ class GachaAnalyticsInterface(QScrollArea):
             self._notes_label.setVisible(False)
 
         self.pie_chart.set_data(stats.count_5star, stats.count_4star, stats.count_3star)
-        self.hist_chart.set_events(stats.gold_events, hard_pity=stats.hard_pity)
-        self._roster_wall.set_events(
+        self.hist_chart.set_events(
             stats.gold_events,
+            hard_pity=stats.hard_pity,
+            hard_pity_resets_on=stats.hard_pity_resets_on,
+            only_rate_up=only_up,
+        )
+        roster_events = (
+            [ev for ev in stats.gold_events if ev.is_rate_up is True]
+            if only_up
+            else stats.gold_events
+        )
+        self._roster_wall.set_events(
+            roster_events,
             bundle=self._state.bundle,
             paths=self._state.paths,
             palette=pal,
@@ -201,6 +254,8 @@ class GachaAnalyticsInterface(QScrollArea):
             stats.gold_events,
             hard_pity=stats.hard_pity,
             palette=pal,
+            hard_pity_resets_on=stats.hard_pity_resets_on,
+            only_rate_up=only_up,
         )
         self.guaranteed_chk.setChecked(stats.guaranteed_up_next)
         self.recalculate_plan()

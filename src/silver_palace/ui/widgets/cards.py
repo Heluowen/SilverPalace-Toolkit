@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from silver_palace.config_loader import ConfigBundle
-from silver_palace.gacha.stats import GoldPullEvent, PoolStats
+from silver_palace.gacha.stats import GoldPullEvent, PoolStats, effective_gold_cost
 from silver_palace.paths import AppPaths
 from silver_palace.sharing.item_icons import IconRegistry
 from silver_palace.ui.safe_text import enforce_plain_text_labels, make_plain_label
@@ -217,13 +217,36 @@ class PoolProgressCard(QFrame):
         self._name_lbl.setText(stats.display_name)
         self._name_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 14px; font-weight: 700;")
 
-        avg_str = (
-            f"均抽 {stats.avg_pulls_per_5star:.1f}" if stats.avg_pulls_per_5star else "暂无五星"
-        )
-        self._meta_lbl.setText(
-            f"共 {stats.total_pulls} 抽 · 5★ {stats.count_5star} · "
-            f"4★ {stats.count_4star} · {avg_str}"
-        )
+        if stats.hard_pity_resets_on == "rate_up_5star":
+            if stats.rate_up_5star_count > 0 and stats.avg_pulls_per_rate_up_5star is not None:
+                off_part = (
+                    f" · 常驻 {stats.off_banner_5star_count}"
+                    if stats.off_banner_5star_count > 0
+                    else ""
+                )
+                self._meta_lbl.setText(
+                    f"共 {stats.total_pulls} 抽 · 限定UP {stats.rate_up_5star_count}"
+                    f"（均 {stats.avg_pulls_per_rate_up_5star:.1f} 抽）{off_part} · "
+                    f"4★ {stats.count_4star}"
+                )
+            elif stats.off_banner_5star_count > 0:
+                self._meta_lbl.setText(
+                    f"共 {stats.total_pulls} 抽 · 限定UP 0 · "
+                    f"常驻 {stats.off_banner_5star_count}（不重置大保底）· "
+                    f"4★ {stats.count_4star}"
+                )
+            else:
+                self._meta_lbl.setText(
+                    f"共 {stats.total_pulls} 抽 · 5★ 0 · 4★ {stats.count_4star} · 暂无五星"
+                )
+        else:
+            avg_str = (
+                f"均抽 {stats.avg_pulls_per_5star:.1f}" if stats.avg_pulls_per_5star else "暂无五星"
+            )
+            self._meta_lbl.setText(
+                f"共 {stats.total_pulls} 抽 · 5★ {stats.count_5star} · "
+                f"4★ {stats.count_4star} · {avg_str}"
+            )
 
         ratio = stats.pity_5star_current / max(1, stats.hard_pity)
         bar_color = palette.crimson if ratio >= 0.85 else palette.accent
@@ -280,15 +303,22 @@ class PullSequenceBar(QFrame):
         *,
         hard_pity: int,
         palette: VictoriaPalette,
+        hard_pity_resets_on: str = "any_5star",
+        only_rate_up: bool = False,
     ) -> None:
         self._clear_rows()
-        if not events:
-            empty = make_plain_label("该卡池暂无五星出金记录")
+        self._title.setText("限定 UP 五星出金消耗序列" if only_rate_up else "五星出金间隔序列")
+        filtered = [ev for ev in events if ev.is_rate_up is True] if only_rate_up else list(events)
+        if not filtered:
+            empty_txt = (
+                "该卡池暂无限定 UP 五星出金记录" if only_rate_up else "该卡池暂无五星出金记录"
+            )
+            empty = make_plain_label(empty_txt)
             empty.setObjectName("MutedText")
             self._rows_box.addWidget(empty)
             return
 
-        for ev in reversed(events[-15:]):
+        for ev in reversed(filtered[-15:]):
             row_widget = QWidget()
             row_layout = QHBoxLayout(row_widget)
             row_layout.setContentsMargins(0, 2, 0, 2)
@@ -296,19 +326,20 @@ class PullSequenceBar(QFrame):
 
             up_tag = ""
             if ev.is_rate_up is True:
-                up_tag = " [UP]"
+                up_tag = " [限定UP]"
             elif ev.is_rate_up is False:
-                up_tag = " [常驻]"
+                up_tag = " [常驻·不重置]" if hard_pity_resets_on == "rate_up_5star" else " [常驻]"
 
             name_lbl = make_plain_label(f"{ev.item_name}{up_tag}")
-            name_lbl.setMinimumWidth(140)
-            name_lbl.setMaximumWidth(200)
+            name_lbl.setMinimumWidth(160)
+            name_lbl.setMaximumWidth(235)
             name_lbl.setStyleSheet(f"color: {palette.silver}; font-size: 12px;")
 
-            ratio = min(1.0, max(0.04, ev.pulls_used / max(1, hard_pity)))
-            if ev.pulls_used <= int(0.35 * hard_pity):
+            cost = effective_gold_cost(ev, hard_pity_resets_on=hard_pity_resets_on)
+            ratio = min(1.0, max(0.04, cost / max(1, hard_pity)))
+            if cost <= int(0.35 * hard_pity):
                 color_hex = palette.emerald
-            elif ev.pulls_used >= int(0.85 * hard_pity):
+            elif cost >= int(0.85 * hard_pity):
                 color_hex = palette.crimson
             else:
                 color_hex = palette.accent
@@ -316,8 +347,16 @@ class PullSequenceBar(QFrame):
             bar = _SmoothProgressBar(palette=palette)
             bar.set_progress(ratio, color_hex, palette)
 
-            pulls_lbl = make_plain_label(f"{ev.pulls_used} 抽")
-            pulls_lbl.setMinimumWidth(52)
+            if (
+                hard_pity_resets_on == "rate_up_5star"
+                and ev.is_rate_up is True
+                and ev.pity_used != ev.pulls_used
+            ):
+                pulls_text = f"{ev.pity_used} 抽 (距上金 {ev.pulls_used})"
+            else:
+                pulls_text = f"{cost} 抽"
+            pulls_lbl = make_plain_label(pulls_text)
+            pulls_lbl.setMinimumWidth(116)
             pulls_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             pulls_lbl.setStyleSheet(f"color: {color_hex}; font-size: 12px; font-weight: 700;")
 

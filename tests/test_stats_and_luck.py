@@ -23,6 +23,7 @@ from silver_palace.gacha.stats import (
     INCOMPLETE_HISTORY_NOTE,
     compute_all_pools_stats,
     compute_pool_stats,
+    effective_gold_cost,
     plan_pulls,
 )
 from silver_palace.models.schema import GachaRecordInput, PoolType
@@ -495,3 +496,68 @@ def test_luck_engine_soft_pity_curve_impact_ci_calibration_and_speed() -> None:
     )
     elapsed = time.perf_counter() - t0
     assert elapsed < 1.5, f"50,000 次蒙特卡洛耗时过长：{elapsed:.3f}s"
+
+
+def test_limited_pool_off_banner_does_not_reset_rate_up_cost() -> None:
+    """回归：限定武器池第 15 抽歪常驻、第 75 抽出 UP，真实限定金消耗应为 75 而非 60。"""
+    _, bundle = _repo_bundle()
+
+    # 复现 B 站评论区案例：限时独白（80 保底）第 15 抽歪常驻 5★，第 75 抽出 UP 武器，再垫 10 抽
+    seq_one_up = _seq_pulls(
+        "limited_monologue",
+        [(3, False, "w1")] * 14
+        + [(5, False, "w1")]
+        + [(3, False, "w1")] * 59
+        + [(5, True, "w1")]
+        + [(3, False, "w1")] * 10,
+    )
+    stats = compute_pool_stats("limited_monologue", seq_one_up, bundle.rules)
+    assert stats.hard_pity == 80
+    assert stats.hard_pity_resets_on == "rate_up_5star"
+    assert stats.count_5star == 2
+    assert stats.rate_up_5star_count == 1
+    assert stats.off_banner_5star_count == 1
+    assert stats.pity_5star_current == 10
+
+    off_ev, up_ev = stats.gold_events
+    assert off_ev.is_rate_up is False
+    assert off_ev.pulls_used == 15
+    assert off_ev.pity_used == 15
+    assert effective_gold_cost(off_ev, hard_pity_resets_on=stats.hard_pity_resets_on) == 15
+
+    assert up_ev.is_rate_up is True
+    assert up_ev.pulls_used == 60
+    assert up_ev.pity_used == 75
+    assert effective_gold_cost(up_ev, hard_pity_resets_on=stats.hard_pity_resets_on) == 75
+
+    # 限定金专项均值与最欧/最非均按真实大保底消耗（75 抽）统计
+    assert stats.avg_pulls_per_rate_up_5star == pytest.approx(75.0)
+    assert stats.best_rate_up_pulls == 75
+    assert stats.worst_rate_up_pulls == 75
+
+    # 欧非扎心洞察应准确识别 75/80 深度吃保底，而不会误按 60 抽漏判
+    rep = evaluate_luck(
+        account_id=777,
+        records=seq_one_up,
+        rules_config=bundle.rules,
+        rules_hash=bundle.rules_hash,
+        simulations=2_000,
+    )
+    assert any("75/80 抽" in line for line in rep.lowlights)
+    assert not any("60" in line for line in rep.lowlights)
+
+    # 再续抽 30 抽出第二把限定 UP 武器 -> 均抽 (75 + 30) / 2 = 52.5，最欧 30，最非 75
+    seq_two_up = _seq_pulls(
+        "limited_monologue",
+        [(3, False, "w1")] * 14
+        + [(5, False, "w1")]
+        + [(3, False, "w1")] * 59
+        + [(5, True, "w1")]
+        + [(3, False, "w2")] * 29
+        + [(5, True, "w2")],
+    )
+    stats_two = compute_pool_stats("limited_monologue", seq_two_up, bundle.rules)
+    assert stats_two.rate_up_5star_count == 2
+    assert stats_two.avg_pulls_per_rate_up_5star == pytest.approx(52.5)
+    assert stats_two.best_rate_up_pulls == 30
+    assert stats_two.worst_rate_up_pulls == 75

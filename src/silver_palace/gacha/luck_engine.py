@@ -16,6 +16,7 @@ from silver_palace.gacha.stats import (
     PoolStats,
     build_pity_pmf,
     compute_all_pools_stats,
+    effective_gold_cost,
 )
 from silver_palace.models.schema import (
     ALL_POOL_TYPES,
@@ -368,12 +369,16 @@ def _build_insights(
         if ps.total_pulls <= 0:
             continue
         h = rules_config.pools[pool_type].hard_pity
+        resets_on = rules_config.pools[pool_type].hard_pity_resets_on
         for ev in ps.gold_events:
-            all_events.append((ps, ev.pulls_used, ev.item_name, h))
-        if ps.pulls_since_last_5star >= int(np.ceil(0.85 * h)):
+            cost = effective_gold_cost(ev, hard_pity_resets_on=resets_on)
+            all_events.append((ps, cost, ev.item_name, h))
+        pity_tail = (
+            ps.pity_5star_current if resets_on == "rate_up_5star" else ps.pulls_since_last_5star
+        )
+        if pity_tail >= int(np.ceil(0.85 * h)):
             lowlights.append(
-                f"「{ps.display_name}」已连续 {ps.pulls_since_last_5star}/{h} 抽未出金，"
-                "逼近硬保底。"
+                f"「{ps.display_name}」已累计垫 {pity_tail}/{h} 抽未出目标五星，逼近硬保底。"
             )
 
     if all_events:

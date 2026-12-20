@@ -72,6 +72,21 @@ class PoolStats:
     # 数据完整性提示（P1-GC-02）
     history_incomplete: bool
     notes: tuple[str, ...]
+    best_rate_up_pulls: int | None = None
+    worst_rate_up_pulls: int | None = None
+
+
+def effective_gold_cost(event: GoldPullEvent, *, hard_pity_resets_on: str) -> int:
+    """返回该次出金的真实展示抽数。
+
+    在「仅限定 UP 重置大保底（rate_up_5star）」的限定池中：
+    - 限定 UP 五星展示大保底真实累计消耗 `pity_used`（中途歪常驻 15 抽后第 75 抽出限定，返回 75）；
+    - 中途歪出的常驻五星不重置大保底，展示距上次出金间隔 `pulls_used`。
+    在其余按任意五星重置（any_5star）的卡池中，一律返回 `pulls_used`。
+    """
+    if hard_pity_resets_on == "rate_up_5star" and event.is_rate_up is True:
+        return event.pity_used
+    return event.pulls_used
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,11 +289,19 @@ def compute_pool_stats(
         notes.insert(0, INCOMPLETE_HISTORY_NOTE)
 
     avg_5star = round((total_pulls - pulls_since_any_5) / count_5, 2) if count_5 > 0 else None
-    if rate_up_5 > 0:
-        last_up_idx = max(e.pull_index for e in gold_events if e.is_rate_up is True)
-        avg_up_5star: float | None = round(last_up_idx / rate_up_5, 2)
+    up_costs = [
+        effective_gold_cost(e, hard_pity_resets_on=rule.hard_pity_resets_on)
+        for e in gold_events
+        if e.is_rate_up is True
+    ]
+    if up_costs:
+        avg_up_5star: float | None = round(sum(up_costs) / len(up_costs), 2)
+        best_up_pulls: int | None = min(up_costs)
+        worst_up_pulls: int | None = max(up_costs)
     else:
         avg_up_5star = None
+        best_up_pulls = None
+        worst_up_pulls = None
 
     return PoolStats(
         pool_type=pool_type,
@@ -307,6 +330,8 @@ def compute_pool_stats(
         gold_events=tuple(gold_events),
         history_incomplete=detected_incomplete,
         notes=tuple(dict.fromkeys(notes)),
+        best_rate_up_pulls=best_up_pulls,
+        worst_rate_up_pulls=worst_up_pulls,
     )
 
 

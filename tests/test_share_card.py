@@ -175,3 +175,66 @@ def test_dossier_long_names_empty_account_and_font_fallback(
         )
         assert res_fallback.width == OUTPUT_WIDTH
         assert res_fallback.height <= MAX_OUTPUT_HEIGHT
+
+
+def test_dossier_limited_weapon_uses_true_hard_pity_cost(tmp_path: Path) -> None:
+    """验证战报长图在限定武器池歪常驻后，限定 UP 武器按真实大保底消耗（75 抽）展示。"""
+    paths = AppPaths.create(
+        project_root=Path(__file__).resolve().parents[1],
+        data_dir=tmp_path / "data_limited_cost",
+    )
+    bundle = load_config_bundle(paths)
+
+    with Database(paths.db_path) as db:
+        acct = db.create_or_get_account("800000075", nickname="限定武器实测")
+        assert acct.id is not None
+        recs_in: list[GachaRecordInput] = []
+        for idx in range(1, 76):
+            if idx == 15:
+                rarity, is_up, name = 5, False, "常驻五星武器"
+            elif idx == 75:
+                rarity, is_up, name = 5, True, "限定UP武器"
+            else:
+                rarity, is_up, name = 3, False, "普通动机"
+            recs_in.append(
+                GachaRecordInput(
+                    remote_id=f"w_{idx}",
+                    pool_type="limited_monologue",
+                    item_name=name,
+                    item_type="motive",
+                    rarity=rarity,  # type: ignore[arg-type]
+                    is_rate_up=is_up,
+                    pulled_at="2026-12-16T10:00:00Z",
+                    source_order=idx,
+                    seq_in_batch=idx,
+                )
+            )
+        db.insert_records(acct.id, recs_in)
+        recs = db.list_records(acct.id)
+        summary = compute_all_pools_stats(recs, bundle.rules)
+        luck = evaluate_luck(
+            account_id=acct.id,
+            records=recs,
+            rules_config=bundle.rules,
+            rules_hash=bundle.rules_hash,
+            simulations=500,
+        )
+
+        roster = gacha_card._collect_roster_5star(summary, bundle)
+        roster_map = {item.display_name: item.best_pulls for item in roster}
+        assert roster_map["常驻五星武器"] == 15
+        assert roster_map["限定UP武器"] == 75
+
+        spot = gacha_card._pick_spotlight_gold(summary, bundle)
+        assert spot is not None
+        assert spot[0].display_name == "常驻五星武器" and spot[1] == 15
+
+        dossier = render_gacha_dossier(
+            account=acct,
+            summary=summary,
+            luck_report=luck,
+            bundle=bundle,
+            paths=paths,
+        )
+        assert dossier.width == OUTPUT_WIDTH
+        assert dossier.height <= MAX_OUTPUT_HEIGHT

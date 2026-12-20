@@ -119,7 +119,7 @@ class DashboardInterface(QScrollArea):
         header_vbox.addLayout(action_bar)
         root.addWidget(header_card)
 
-        # 4 枚核心破幕 KPI 卡（2x2 网格兼顾 100%~200% DPI 缩放防截断）
+        # 6 枚核心破幕 KPI 卡（3x2 网格：总抽数/总五星/晶体/评级 + 限定角色金/限定武器金专项统计）
         kpi_grid = QGridLayout()
         kpi_grid.setSpacing(12)
         per_pull = self._state.bundle.rules.currency.per_pull
@@ -129,11 +129,19 @@ class DashboardInterface(QScrollArea):
             "折合反应釜晶体", "0", f"每抽 {per_pull} 晶体", accent="purple"
         )
         self._kpi_luck = KpiCard("血统评级", "--", "点击欧非档案查看", accent="emerald")
+        self._kpi_limited_char = KpiCard(
+            "限定角色金（限时剧目）", "0 金", "暂无限定角色 · 垫 0/100", accent="gold"
+        )
+        self._kpi_limited_weapon = KpiCard(
+            "限定武器金（限时独白）", "0 金", "暂无限定武器 · 垫 0/80", accent="accent"
+        )
 
         kpi_grid.addWidget(self._kpi_pulls, 0, 0)
         kpi_grid.addWidget(self._kpi_five, 0, 1)
         kpi_grid.addWidget(self._kpi_currency, 1, 0)
         kpi_grid.addWidget(self._kpi_luck, 1, 1)
+        kpi_grid.addWidget(self._kpi_limited_char, 2, 0)
+        kpi_grid.addWidget(self._kpi_limited_weapon, 2, 1)
         root.addLayout(kpi_grid)
 
         # 五大卡池核心保底进度卡片网格
@@ -169,7 +177,14 @@ class DashboardInterface(QScrollArea):
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
-        for card in (self._kpi_pulls, self._kpi_five, self._kpi_currency, self._kpi_luck):
+        for card in (
+            self._kpi_pulls,
+            self._kpi_five,
+            self._kpi_currency,
+            self._kpi_luck,
+            self._kpi_limited_char,
+            self._kpi_limited_weapon,
+        ):
             card.apply_palette(pal)
         self._refresh_view()
 
@@ -261,6 +276,31 @@ class DashboardInterface(QScrollArea):
                 self._kpi_luck.set_content(f"{rep.grade} · {rep.composite_score:.1f}", rep.title)
         else:
             self._kpi_luck.set_content("--", "导入记录后自动评定")
+
+        limited_kpi_specs: tuple[tuple[KpiCard, PoolType, str], ...] = (
+            (self._kpi_limited_char, "limited_drama", "限定角色"),
+            (self._kpi_limited_weapon, "limited_monologue", "限定武器"),
+        )
+        for kpi_card, pool_key, label in limited_kpi_specs:
+            ps = summary.pools[pool_key]
+            if ps.rate_up_5star_count > 0 and ps.avg_pulls_per_rate_up_5star is not None:
+                off_note = (
+                    f" · 歪常驻 {ps.off_banner_5star_count}"
+                    if ps.off_banner_5star_count > 0
+                    else ""
+                )
+                sub = (
+                    f"均抽 {ps.avg_pulls_per_rate_up_5star:.1f} 抽{off_note} · "
+                    f"垫 {ps.pity_5star_current}/{ps.hard_pity}"
+                )
+            elif ps.off_banner_5star_count > 0:
+                sub = (
+                    f"歪常驻 {ps.off_banner_5star_count}（不重置大保底）· "
+                    f"垫 {ps.pity_5star_current}/{ps.hard_pity}"
+                )
+            else:
+                sub = f"暂无{label} · 垫 {ps.pity_5star_current}/{ps.hard_pity}"
+            kpi_card.set_content(f"{ps.rate_up_5star_count} 金", sub)
 
         for pool_type, card in self._pool_cards.items():
             card.update_stats(summary.pools[pool_type], pal)
