@@ -25,3 +25,6 @@ backups/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local promotional media & video rendering assets (~200MB, never commit)
+promo_kit/

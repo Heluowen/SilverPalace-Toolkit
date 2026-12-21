@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import re
 import shutil
 import stat
 import tempfile
+import time
 import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, TypeVar
@@ -38,6 +41,9 @@ from silver_palace.paths import (
     PathSecurityError,
     ensure_user_dirs,
     ensure_within_root,
+    has_ntfs_ads,
+    has_windows_reserved_device_name,
+    is_link_or_junction,
     is_unc_path,
     reject_unsafe_path,
 )
@@ -134,6 +140,9 @@ def format_validation_error(exc: ValidationError, filename: str) -> str:
     return "\n".join(lines)
 
 
+_CONTENT_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
 class ConfigMetadataBase(BaseModel):
     """所有静态配置 JSON 统一的轻量化可信元数据头（P0-05）。"""
 
@@ -163,8 +172,8 @@ class ConfigMetadataBase(BaseModel):
     @field_validator("content_hash")
     @classmethod
     def _check_content_hash_prefix(cls, value: str) -> str:
-        if not value.startswith("sha256:"):
-            raise ValueError("content_hash 必须以 'sha256:' 开头。")
+        if not _CONTENT_HASH_RE.match(value):
+            raise ValueError("content_hash 必须符合 'sha256:<64位小写十六进制>' 格式。")
         return value
 
     @model_validator(mode="after")
@@ -417,8 +426,79 @@ _NESTED_QUANTIFIER_RE = re.compile(
 _BACKREF_RE = re.compile(r"\\[1-9]")
 
 
+def _extract_leading_token_signature(branch: Any) -> set[str] | None:
+    """提取分支首元素的保守字符签名集合；None 表示无法静态界定（如任意字符/复合组）。"""
+    if not branch:
+        return None
+    op, av = branch[0]
+    op_name = str(op)
+    if op_name == "LITERAL":
+        return {f"lit:{av}"}
+    if op_name == "IN":
+        tokens: set[str] = set()
+        for sub_op, sub_av in av:
+            sub_name = str(sub_op)
+            if sub_name == "LITERAL":
+                tokens.add(f"lit:{sub_av}")
+            elif sub_name == "RANGE":
+                lo, hi = sub_av
+                if hi - lo <= 128:
+                    tokens.update(f"lit:{code}" for code in range(lo, hi + 1))
+                else:
+                    return None
+            else:
+                return None
+        return tokens
+    if op_name == "SUBPATTERN":
+        return _extract_leading_token_signature(av[3])
+    return None
+
+
+def _check_regex_ast_safe(nodes: Any, *, in_repeat: bool = False) -> None:
+    """递归审计正则 AST，拒绝嵌套量词、反向引用及重复组内的重叠分支（防 ReDoS 绕过）。"""
+    for op, av in nodes:
+        op_name = str(op)
+        if op_name in ("GROUPREF", "GROUPREF_EXISTS", "GROUPREF_IGNORE"):
+            raise ValueError("url_pattern 包含可能导致回溯灾难（ReDoS）的反向引用，已被拒绝。")
+        if op_name in ("MAX_REPEAT", "MIN_REPEAT"):
+            _min_c, max_c, sub = av
+            is_unbounded_or_multi = max_c > 1
+            if in_repeat and is_unbounded_or_multi:
+                raise ValueError("url_pattern 包含可能导致回溯灾难（ReDoS）的嵌套量词，已被拒绝。")
+            _check_regex_ast_safe(sub, in_repeat=in_repeat or is_unbounded_or_multi)
+        elif op_name == "SUBPATTERN":
+            _check_regex_ast_safe(av[3], in_repeat=in_repeat)
+        elif op_name in ("ASSERT", "ASSERT_NOT"):
+            _check_regex_ast_safe(av[1], in_repeat=in_repeat)
+        elif op_name == "BRANCH":
+            branches = av[1]
+            if in_repeat and len(branches) >= 2:
+                seen_sigs: set[str] = set()
+                seen_reprs: set[str] = set()
+                for branch in branches:
+                    branch_repr = repr(list(branch))
+                    if branch_repr in seen_reprs:
+                        raise ValueError(
+                            "url_pattern 在重复量词内包含重复分支（疑似 ReDoS），已被拒绝。"
+                        )
+                    seen_reprs.add(branch_repr)
+                    sig = _extract_leading_token_signature(branch)
+                    if sig is None:
+                        raise ValueError(
+                            "url_pattern 在重复量词内包含不可界定边界的复杂分支"
+                            "（疑似 ReDoS），已被拒绝。"
+                        )
+                    if seen_sigs & sig:
+                        raise ValueError(
+                            "url_pattern 在重复量词内包含重叠分支（疑似 ReDoS），已被拒绝。"
+                        )
+                    seen_sigs.update(sig)
+            for branch in branches:
+                _check_regex_ast_safe(branch, in_repeat=in_repeat)
+
+
 class UrlExtractionConfig(BaseModel):
-    """授权 URL 提取与脱敏键配置（含 R7 正则长度与 ReDoS 复杂度静态校验）。"""
+    """授权 URL 提取与脱敏键配置（含 R7 正则长度与 AST 级 ReDoS 复杂度静态校验）。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -432,6 +512,13 @@ class UrlExtractionConfig(BaseModel):
             raise ValueError(
                 "url_pattern 包含可能导致回溯灾难（ReDoS）的嵌套量词或反向引用，已被拒绝。"
             )
+        re_parser: Any = getattr(re, "_parser", None)
+        if re_parser is not None:
+            try:
+                parsed = re_parser.parse(pattern)
+            except re.error as exc:
+                raise ValueError(f"url_pattern 不是合法正则表达式：{exc}") from exc
+            _check_regex_ast_safe(parsed, in_repeat=False)
         try:
             re.compile(pattern)
         except re.error as exc:
@@ -498,7 +585,7 @@ class ResponseMappingConfig(BaseModel):
 
 
 class ApiProfileConfig(ConfigMetadataBase):
-    """configs/api_profile.json 预留采集配置（v1.0 默认 enabled=False，禁止社区 zip 覆盖）。"""
+    """configs/api_profile.json 官方采集配置（Schema 默认关闭，公测内置包启用，禁社区覆盖）。"""
 
     enabled: bool = False
     require_https: Literal[True] = True
@@ -588,13 +675,12 @@ def _parse_config_model(
         raise ConfigValidationError(format_validation_error(exc, filename)) from exc
 
     if verify_content_hash and isinstance(model, ConfigMetadataBase):
-        if model.content_hash != "sha256:pending":
-            expected = compute_config_content_hash(data)
-            if model.content_hash != expected:
-                raise ConfigValidationError(
-                    f"配置文件 '{filename}' 的 content_hash 校验不一致："
-                    f"声明 {model.content_hash}，实际计算 {expected}。"
-                )
+        expected = compute_config_content_hash(data)
+        if model.content_hash != expected:
+            raise ConfigValidationError(
+                f"配置文件 '{filename}' 的 content_hash 校验不一致："
+                f"声明 {model.content_hash}，实际计算 {expected}。"
+            )
     return model
 
 
@@ -604,15 +690,21 @@ def _validate_cross_references(
     banners: BannersConfig,
     icon_registry: IconRegistry,
 ) -> list[str]:
-    """执行跨文件引用一致性校验（P2-SEC-01），缺图标降级为 warning 而非报错。"""
+    """执行跨文件引用一致性校验（P2-SEC-01），缺图标与同池时间重叠降级为 warning。"""
     item_map = items.by_id()
     errors: list[str] = []
+    warnings_list: list[str] = []
 
+    banners_by_pool: dict[PoolType, list[BannerDefinition]] = {}
     for banner in banners.banners:
-        if banner.pool_type not in rules.pools:
+        pool_rule = rules.pools.get(banner.pool_type)
+        if pool_rule is None:
             errors.append(
                 f"banners.json 卡池 '{banner.banner_id}' 引用了未知 pool_type：'{banner.pool_type}'"
             )
+            continue
+
+        banners_by_pool.setdefault(banner.pool_type, []).append(banner)
 
         for item_id in banner.up_5star_ids:
             item_def = item_map.get(item_id)
@@ -625,6 +717,11 @@ def _validate_cross_references(
                 errors.append(
                     f"banners.json 卡池 '{banner.banner_id}' 的 up_5star_ids "
                     f"引用的 '{item_id}' 实际为 {item_def.rarity} 星，非 5 星。"
+                )
+            elif item_def.item_type != pool_rule.category:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}'（{pool_rule.category}）的 "
+                    f"up_5star_ids 引用了类型不匹配的物品 '{item_id}'（{item_def.item_type}）。"
                 )
 
         for item_id in banner.up_4star_ids:
@@ -639,11 +736,26 @@ def _validate_cross_references(
                     f"banners.json 卡池 '{banner.banner_id}' 的 up_4star_ids "
                     f"引用的 '{item_id}' 实际为 {item_def.rarity} 星，非 4 星。"
                 )
+            elif item_def.item_type != pool_rule.category:
+                errors.append(
+                    f"banners.json 卡池 '{banner.banner_id}'（{pool_rule.category}）的 "
+                    f"up_4star_ids 引用了类型不匹配的物品 '{item_id}'（{item_def.item_type}）。"
+                )
 
     if errors:
         raise ConfigValidationError("配置交叉引用校验失败：\n  - " + "\n  - ".join(errors))
 
-    warnings_list: list[str] = []
+    for pool_type, pool_banners in banners_by_pool.items():
+        ordered = sorted(pool_banners, key=lambda b: parse_utc_iso8601(b.start_at))
+        for prev_b, curr_b in itertools.pairwise(ordered):
+            prev_end = parse_utc_iso8601(prev_b.end_at) if prev_b.end_at is not None else None
+            curr_start = parse_utc_iso8601(curr_b.start_at)
+            if prev_end is None or prev_end >= curr_start:
+                warnings_list.append(
+                    f"卡池类型 '{pool_type}' 存在时间窗重叠："
+                    f"'{prev_b.banner_id}' 与 '{curr_b.banner_id}'。"
+                )
+
     for item in items.items:
         if item.icon_id and icon_registry.resolve_icon_path(item.icon_id) is None:
             warnings_list.append(
@@ -757,6 +869,8 @@ def _normalize_and_classify_zip_entry(raw_name: str) -> tuple[str, Literal["json
         raise CommunityPackSecurityError("压缩包包含空路径或非法空字符条目。")
     if is_unc_path(raw_name):
         raise CommunityPackSecurityError(f"已拦截 UNC 路径条目：{raw_name}")
+    if has_ntfs_ads(raw_name) or has_windows_reserved_device_name(raw_name):
+        raise CommunityPackSecurityError(f"已拦截非法设备名或冒号路径条目：{raw_name}")
 
     unified = raw_name.replace("\\", "/")
     if unified.startswith("/") or ":" in unified:
@@ -810,21 +924,38 @@ def _normalize_and_classify_zip_entry(raw_name: str) -> tuple[str, Literal["json
     )
 
 
+def _rename_with_retry(src: Path, dst: Path, *, attempts: int = 5) -> None:
+    """针对 Windows 杀软短时句柄占锁的重命名退避重试。"""
+    delay = 0.05
+    for idx in range(attempts):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if idx + 1 >= attempts:
+                raise
+            time.sleep(delay)
+            delay = min(0.25, delay * 2.0)
+
+
 def _atomic_swap_directory(target_dir: Path, staging_dir: Path) -> None:
-    """将 staging_dir 原子替换至 target_dir；失败时自动还原原目录，绝不留下半更新状态。"""
+    """将 staging_dir 原子替换至 target_dir；失败时带退避重试还原原目录，绝不留下半更新状态。"""
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     if not target_dir.exists():
-        staging_dir.rename(target_dir)
+        _rename_with_retry(staging_dir, target_dir)
         return
 
     backup_old = target_dir.parent / f".{target_dir.name}.rollback.{uuid.uuid4().hex}"
-    target_dir.rename(backup_old)
+    _rename_with_retry(target_dir, backup_old)
     try:
-        staging_dir.rename(target_dir)
+        _rename_with_retry(staging_dir, target_dir)
     except Exception:
-        # 回滚还原旧目录
+        # 回滚还原旧目录（同样重试，防止杀软短暂锁占导致回滚失败丢目录）
         if not target_dir.exists() and backup_old.exists():
-            backup_old.rename(target_dir)
+            try:
+                _rename_with_retry(backup_old, target_dir)
+            except OSError:
+                pass
         raise
     else:
         shutil.rmtree(backup_old, ignore_errors=True)
@@ -865,14 +996,22 @@ def import_community_pack(
     staging_root_moved = False
 
     try:
-        # 预拷贝现有已生效的 override 内容（确保增量更新不丢失旧的有效覆盖项）
+        # 预拷贝现有已生效的 override 内容（跳过符号链接，确保增量更新不丢失旧的有效覆盖项）
         if paths.override_configs_dir.exists():
             for existing in paths.override_configs_dir.iterdir():
-                if existing.is_file() and existing.name.lower() in ALLOWED_COMMUNITY_JSON_FILES:
+                if (
+                    not is_link_or_junction(existing)
+                    and existing.is_file()
+                    and existing.name.lower() in ALLOWED_COMMUNITY_JSON_FILES
+                ):
                     shutil.copy2(existing, staging_configs / existing.name)
         if paths.override_icons_dir.exists():
             for existing in paths.override_icons_dir.iterdir():
-                if existing.is_file() and is_safe_icon_filename(existing.name):
+                if (
+                    not is_link_or_junction(existing)
+                    and existing.is_file()
+                    and is_safe_icon_filename(existing.name)
+                ):
                     shutil.copy2(existing, staging_icons / existing.name)
 
         extracted_jsons: list[Path] = []
@@ -882,102 +1021,127 @@ def import_community_pack(
         file_entry_count = 0
 
         try:
-            zf_cm = zipfile.ZipFile(safe_zip, "r")
-        except (zipfile.BadZipFile, OSError) as exc:
+            with zipfile.ZipFile(safe_zip, "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > MAX_COMMUNITY_ENTRIES:
+                    raise CommunityPackSecurityError(
+                        f"压缩包条目总数超限（{len(infos)} > {MAX_COMMUNITY_ENTRIES}）。"
+                    )
+
+                # 阶段 1：严格白名单 + 路径穿越 + 拒绝加密 + 防伪造 Header + 流式防 ZIP 炸弹解压
+                for info in infos:
+                    if info.flag_bits & 0x1:
+                        raise CommunityPackSecurityError(
+                            f"已拦截加密压缩包条目（社区数据包必须为明文可读）：{info.filename}"
+                        )
+                    if _is_zip_symlink(info):
+                        raise CommunityPackSecurityError(
+                            f"已拦截压缩包内符号链接条目：{info.filename}"
+                        )
+                    if info.is_dir():
+                        cleaned_dir = info.filename.replace("\\", "/").rstrip("/")
+                        if cleaned_dir:
+                            dir_parts = cleaned_dir.split("/")
+                            if (
+                                cleaned_dir.startswith("/")
+                                or ":" in cleaned_dir
+                                or has_windows_reserved_device_name(cleaned_dir)
+                                or any(p in ("", ".", "..") for p in dir_parts)
+                                or len(dir_parts) > MAX_COMMUNITY_PATH_DEPTH
+                            ):
+                                raise CommunityPackSecurityError(
+                                    f"已拦截压缩包内非法目录条目：{info.filename}"
+                                )
+                        continue
+
+                    file_entry_count += 1
+                    if file_entry_count > MAX_COMMUNITY_ENTRIES:
+                        raise CommunityPackSecurityError(
+                            f"压缩包文件数量超限（> {MAX_COMMUNITY_ENTRIES}）。"
+                        )
+
+                    normalized_rel, kind = _normalize_and_classify_zip_entry(info.filename)
+                    folded_key = normalized_rel.casefold()
+                    if folded_key in seen_casefolded:
+                        raise CommunityPackSecurityError(
+                            f"已拦截重复或大小写冲突的压缩包路径："
+                            f"{info.filename} -> {normalized_rel}"
+                        )
+                    seen_casefolded.add(folded_key)
+
+                    # 拦截恶意篡改 ZIP header 虚报压缩/解压尺寸以绕过校验的行为
+                    if info.compress_size < 0 or info.compress_size > zip_size:
+                        raise CommunityPackSecurityError(
+                            f"条目 '{info.filename}' 的压缩尺寸元数据异常（疑似恶意构造 ZIP）。"
+                        )
+                    if info.file_size > MAX_COMMUNITY_SINGLE_FILE_BYTES:
+                        raise CommunityPackSecurityError(
+                            f"条目 '{info.filename}' 声明解压体积超出单文件上限"
+                            f"（{info.file_size} > {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
+                        )
+
+                    dest_path = ensure_within_root(staging_root, normalized_rel)
+                    dest_path.parent.mkdir(parents=True, exist_ok=True)
+                    # 清理预拷贝中同名异大小写的旧文件，避免大小写敏感文件系统产生残留双份
+                    if dest_path.parent.is_dir():
+                        target_cf = dest_path.name.casefold()
+                        for sibling in dest_path.parent.iterdir():
+                            if (
+                                sibling.name != dest_path.name
+                                and sibling.name.casefold() == target_cf
+                            ):
+                                sibling.unlink(missing_ok=True)
+
+                    # 流式读取防 ZIP 炸弹（绝不轻信 header 中可能虚报偏小的 file_size）
+                    single_written = 0
+                    compressed_size = max(info.compress_size, 1)
+                    with zf.open(info, "r") as src_stream, dest_path.open("wb") as dst_stream:
+                        while True:
+                            chunk = src_stream.read(STREAM_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            chunk_len = len(chunk)
+                            single_written += chunk_len
+                            total_uncompressed += chunk_len
+
+                            if single_written > MAX_COMMUNITY_SINGLE_FILE_BYTES:
+                                raise CommunityPackSecurityError(
+                                    f"条目 '{info.filename}' 解压体积超出单文件上限"
+                                    f"（> {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
+                                )
+                            if total_uncompressed > MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES:
+                                raise CommunityPackSecurityError(
+                                    f"压缩包累计解压体积超出安全上限"
+                                    f"（> {MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES} 字节）。"
+                                )
+                            if (
+                                single_written >= COMPRESSION_RATIO_MIN_BYTES
+                                and (single_written / compressed_size)
+                                > MAX_COMMUNITY_COMPRESSION_RATIO
+                            ):
+                                raise CommunityPackSecurityError(
+                                    f"条目 '{info.filename}' 压缩比异常（疑似 ZIP 炸弹，超过 "
+                                    f"{MAX_COMMUNITY_COMPRESSION_RATIO:.0f}:1 上限）。"
+                                )
+                            dst_stream.write(chunk)
+
+                    if kind == "icon":
+                        extracted_icons.append((info.filename, dest_path))
+                    else:
+                        extracted_jsons.append(dest_path)
+        except CommunityPackSecurityError:
+            raise
+        except (
+            zipfile.BadZipFile,
+            zlib.error,
+            RuntimeError,
+            NotImplementedError,
+            OSError,
+            PathSecurityError,
+        ) as exc:
             raise CommunityPackSecurityError(
-                f"无法打开压缩包（文件损坏或非合法 ZIP）：{exc}"
+                f"无法安全解压社区数据包（文件损坏、已加密或压缩格式不受支持）：{exc}"
             ) from exc
-
-        with zf_cm as zf:
-            infos = zf.infolist()
-            if len(infos) > MAX_COMMUNITY_ENTRIES:
-                raise CommunityPackSecurityError(
-                    f"压缩包条目总数超限（{len(infos)} > {MAX_COMMUNITY_ENTRIES}）。"
-                )
-
-            # 阶段 1：严格白名单 + 路径穿越 + 防伪造 Header + 流式防 ZIP 炸弹全量解压
-            for info in infos:
-                if _is_zip_symlink(info):
-                    raise CommunityPackSecurityError(f"已拦截压缩包内符号链接条目：{info.filename}")
-                if info.is_dir():
-                    cleaned_dir = info.filename.replace("\\", "/").rstrip("/")
-                    if cleaned_dir:
-                        dir_parts = cleaned_dir.split("/")
-                        if (
-                            cleaned_dir.startswith("/")
-                            or ":" in cleaned_dir
-                            or any(p in ("", ".", "..") for p in dir_parts)
-                            or len(dir_parts) > MAX_COMMUNITY_PATH_DEPTH
-                        ):
-                            raise CommunityPackSecurityError(
-                                f"已拦截压缩包内非法目录条目：{info.filename}"
-                            )
-                    continue
-
-                file_entry_count += 1
-                if file_entry_count > MAX_COMMUNITY_ENTRIES:
-                    raise CommunityPackSecurityError(
-                        f"压缩包文件数量超限（> {MAX_COMMUNITY_ENTRIES}）。"
-                    )
-
-                normalized_rel, kind = _normalize_and_classify_zip_entry(info.filename)
-                folded_key = normalized_rel.casefold()
-                if folded_key in seen_casefolded:
-                    raise CommunityPackSecurityError(
-                        f"已拦截重复或大小写冲突的压缩包路径：{info.filename} -> {normalized_rel}"
-                    )
-                seen_casefolded.add(folded_key)
-
-                # 拦截恶意篡改 ZIP header 虚报压缩/解压尺寸以绕过校验的行为
-                if info.compress_size < 0 or info.compress_size > zip_size:
-                    raise CommunityPackSecurityError(
-                        f"条目 '{info.filename}' 的压缩尺寸元数据异常（疑似恶意构造 ZIP）。"
-                    )
-                if info.file_size > MAX_COMMUNITY_SINGLE_FILE_BYTES:
-                    raise CommunityPackSecurityError(
-                        f"条目 '{info.filename}' 声明解压体积超出单文件上限"
-                        f"（{info.file_size} > {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
-                    )
-
-                dest_path = ensure_within_root(staging_root, normalized_rel)
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-
-                # 流式读取防 ZIP 炸弹（绝不轻信 header 中可能虚报偏小的 file_size）
-                single_written = 0
-                compressed_size = max(info.compress_size, 1)
-                with zf.open(info, "r") as src_stream, dest_path.open("wb") as dst_stream:
-                    while True:
-                        chunk = src_stream.read(STREAM_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        chunk_len = len(chunk)
-                        single_written += chunk_len
-                        total_uncompressed += chunk_len
-
-                        if single_written > MAX_COMMUNITY_SINGLE_FILE_BYTES:
-                            raise CommunityPackSecurityError(
-                                f"条目 '{info.filename}' 解压体积超出单文件上限"
-                                f"（> {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
-                            )
-                        if total_uncompressed > MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES:
-                            raise CommunityPackSecurityError(
-                                f"压缩包累计解压体积超出安全上限"
-                                f"（> {MAX_COMMUNITY_TOTAL_UNCOMPRESSED_BYTES} 字节）。"
-                            )
-                        if (
-                            single_written >= COMPRESSION_RATIO_MIN_BYTES
-                            and (single_written / compressed_size) > MAX_COMMUNITY_COMPRESSION_RATIO
-                        ):
-                            raise CommunityPackSecurityError(
-                                f"条目 '{info.filename}' 压缩比异常（疑似 ZIP 炸弹，超过 "
-                                f"{MAX_COMMUNITY_COMPRESSION_RATIO:.0f}:1 上限）。"
-                            )
-                        dst_stream.write(chunk)
-
-                if kind == "icon":
-                    extracted_icons.append((info.filename, dest_path))
-                else:
-                    extracted_jsons.append(dest_path)
 
         if not extracted_jsons and not extracted_icons:
             raise CommunityPackSecurityError("社区数据包为空，未包含任何白名单 JSON 或图标文件。")

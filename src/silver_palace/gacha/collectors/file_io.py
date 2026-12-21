@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,9 +36,15 @@ from silver_palace.models.schema import (
     utc_now_iso8601,
     validate_iana_timezone,
 )
-from silver_palace.paths import AppPaths, reject_unsafe_path
+from silver_palace.paths import AppPaths, PathSecurityError, reject_unsafe_path
 
-CSV_FORMULA_PREFIXES: Final[tuple[str, ...]] = ("=", "+", "-", "@", "\t", "\r")
+CSV_FORMULA_PREFIXES: Final[tuple[str, ...]] = ("=", "+", "-", "@", "|", "\t", "\r", "\n")
+_CSV_FORMULA_START_CHARS: Final[tuple[str, ...]] = ("=", "+", "-", "@", "|")
+_CSV_LEADING_STRIP_CHARS: Final[str] = " \t\r\n\x0b\x0c\u00a0\u200b\u200c\u200d\ufeff"
+
+MAX_IMPORT_FILE_BYTES: Final[int] = 32 * 1024 * 1024  # 32 MB
+MAX_IMPORT_RECORDS: Final[int] = 200_000
+MAX_EXTRA_JSON_BYTES: Final[int] = 16 * 1024  # 16 KB
 CSV_COLUMNS: Final[tuple[str, ...]] = (
     "uid",
     "region",
@@ -76,20 +83,44 @@ class FileImportSummary:
     source_batch_id: str
 
 
+def _is_csv_formula_risk(text: str) -> bool:
+    """检测单元格首行及多行换行后是否存在公式触发字符（覆盖前导空格/制表符/换行/零宽字符/BOM）。"""
+    if not text:
+        return False
+    if text[0] in CSV_FORMULA_PREFIXES:
+        return True
+    stripped_head = text.lstrip(_CSV_LEADING_STRIP_CHARS)
+    if stripped_head and stripped_head[0] in _CSV_FORMULA_START_CHARS:
+        return True
+    if "\n" in text or "\r" in text:
+        for line in text.splitlines()[1:]:
+            stripped_line = line.lstrip(_CSV_LEADING_STRIP_CHARS)
+            if stripped_line and stripped_line[0] in _CSV_FORMULA_START_CHARS:
+                return True
+    return False
+
+
 def sanitize_csv_cell(value: object) -> str:
-    """CSV 导出防公式注入（P2-SEC-04）：中和以 = + - @ \\t \\r 开头的单元格。"""
+    """CSV 导出防公式注入（覆盖前导空白/零宽/多行载荷，并对原单引号开头数据保持无损往返）。"""
     if value is None:
         return ""
     text = str(value)
-    if text and text[0] in CSV_FORMULA_PREFIXES:
+    if not text:
+        return ""
+    if _is_csv_formula_risk(text):
+        return "'" + text
+    # 若原值本身以单引号开头且去除首引号后会触发 unsanitize，则双写单引号保障 100% 无损往返
+    if text[0] == "'" and len(text) >= 2 and (text[1] == "'" or _is_csv_formula_risk(text[1:])):
         return "'" + text
     return text
 
 
 def unsanitize_csv_cell(text: str) -> str:
-    """还原导出时注入的单引号中和前缀，保障 CSV 往返一致。"""
-    if len(text) >= 2 and text[0] == "'" and text[1] in CSV_FORMULA_PREFIXES:
-        return text[1:]
+    """无损还原导出时注入的单引号中和前缀，保障 CSV 往返一致。"""
+    if len(text) >= 2 and text[0] == "'":
+        rest = text[1:]
+        if rest and (rest[0] == "'" or _is_csv_formula_risk(rest)):
+            return rest
     return text
 
 
@@ -115,10 +146,9 @@ def _resolve_item_mapping(
 
     matched = items_config.resolve_item(item_id=item_id, item_name=item_name)
     if matched is not None:
-        return matched.item_id, matched.item_type, items_config.schema_version
+        return matched.item_id, matched.item_type, items_config.content_hash
 
-    # 词典中未匹配：若原本指定了 item_id 也不盲信为已存在，但仅当原本为空保持 None
-    return item_id, item_type, items_config.schema_version
+    return item_id, item_type, items_config.content_hash
 
 
 def _select_accounts(db: Database, account_ids: Sequence[int] | None) -> list[Account]:
@@ -187,10 +217,16 @@ def export_spgf_json(
         accounts=account_blocks,
     )
     serialized = doc.model_dump(mode="json", by_alias=True)
-    safe_out.write_text(
-        json.dumps(serialized, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    tmp_path = safe_out.with_name(f".{safe_out.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_text(
+            json.dumps(serialized, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, safe_out)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return doc
 
 
@@ -201,40 +237,49 @@ def import_spgf_json(
     items_config: ItemsConfig | None = None,
     source_override: RecordSourceType = "import",
 ) -> FileImportSummary:
-    """导入 SPGF v1 JSON 文件（支持多账号、跨时区、未知扩展字段容错与幂等去重）。"""
-    safe_in = reject_unsafe_path(input_path, allow_missing=False).resolve()
+    """导入 SPGF v1 JSON 文件（体积/记录数/深度硬限、缺省序号自动补齐、全账号单事务写入）。"""
+    try:
+        safe_in = reject_unsafe_path(input_path, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise FileIOError(f"文件路径不安全：{exc}") from exc
+
+    if not safe_in.is_file():
+        raise FileIOError(f"SPGF 路径不是常规文件：{safe_in.name}")
+    file_size = safe_in.stat().st_size
+    if file_size > MAX_IMPORT_FILE_BYTES:
+        raise FileIOError(
+            f"SPGF JSON 文件体积超过上限（{file_size} 字节 > {MAX_IMPORT_FILE_BYTES} 字节）。"
+        )
+
     try:
         raw_text = safe_in.read_text(encoding="utf-8-sig")
         raw_obj = json.loads(raw_text)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise FileIOError(f"无法读取或解析 SPGF JSON 文件 '{safe_in.name}'：{exc}") from exc
 
     try:
         doc = SpgfDocument.model_validate(raw_obj)
-    except ValidationError as exc:
-        raise FileIOError(format_validation_error(exc, safe_in.name)) from exc
+    except (ValidationError, ValueError, OverflowError, RecursionError) as exc:
+        if isinstance(exc, ValidationError):
+            raise FileIOError(format_validation_error(exc, safe_in.name)) from exc
+        raise FileIOError(f"SPGF 文件结构校验失败 '{safe_in.name}'：{exc}") from exc
 
     batch_id = f"spgf_{uuid.uuid4().hex[:12]}"
     total_read = 0
-    total_inserted = 0
-    total_skipped = 0
     unknown_items = 0
-    accounts_touched = 0
+    staged_accounts: list[tuple[SpgfAccountBlock, list[GachaRecordInput]]] = []
 
+    # 阶段 1：先全量构建并校验所有账号与记录（含自动分配缺省/冲突的同秒 seq_in_batch），不触碰数据库
     for block in doc.accounts:
-        acct = db.create_or_get_account(
-            block.uid,
-            region=block.region,
-            nickname=block.nickname,
-            server_timezone=block.region_time_zone,
-        )
-        if acct.id is None:
-            raise FileIOError(f"账号 '{block.uid}' 缺少数据库主键 ID。")
-        accounts_touched += 1
-
         to_insert: list[GachaRecordInput] = []
+        used_seqs: dict[tuple[str, str], set[int]] = {}
+        next_auto_seq: dict[tuple[str, str], int] = {}
+
         for row_idx, item in enumerate(block.records):
             total_read += 1
+            if total_read > MAX_IMPORT_RECORDS:
+                raise FileIOError(f"SPGF 记录总数超过安全上限（> {MAX_IMPORT_RECORDS} 条）。")
+
             mapped_id, mapped_type, map_ver = _resolve_item_mapping(
                 item_id=item.item_id,
                 item_name=item.item_name,
@@ -247,38 +292,84 @@ def import_spgf_json(
             extra_data = dict(item.model_extra) if item.model_extra else {}
             raw_payload: dict[str, Any] | None = None
             if extra_data:
-                safe_extra = redact_sensitive_mapping(extra_data)
+                try:
+                    safe_extra = redact_sensitive_mapping(extra_data)
+                    encoded_extra = json.dumps(safe_extra, ensure_ascii=False)
+                except (ValueError, RecursionError, TypeError) as exc:
+                    raise FileIOError(
+                        f"账号 '{block.uid}' 第 {row_idx + 1} 条记录的扩展字段非法：{exc}"
+                    ) from exc
+                if len(encoded_extra.encode("utf-8")) > MAX_EXTRA_JSON_BYTES:
+                    raise FileIOError(
+                        f"账号 '{block.uid}' 第 {row_idx + 1} 条记录的扩展字段超过 "
+                        f"{MAX_EXTRA_JSON_BYTES} 字节上限。"
+                    )
                 raw_payload = {"spgf_extra": safe_extra}
 
-            to_insert.append(
-                GachaRecordInput(
-                    remote_id=item.remote_id,
-                    pool_type=item.pool_type,
-                    banner_id=item.banner_id,
-                    item_id=mapped_id,
-                    raw_item_id=item.raw_item_id,
-                    item_name=item.item_name,
-                    item_type=mapped_type,
-                    rarity=item.rarity,
-                    is_rate_up=item.is_rate_up,
-                    is_manual_override=item.is_manual_override,
-                    pulled_at=item.pulled_at,
-                    source_order=item.source_order,
-                    seq_in_batch=item.seq_in_batch,
-                    source_batch_id=batch_id,
-                    source_row_index=row_idx,
-                    mapping_version=map_ver,
-                    source=source_override,
-                    raw_payload=raw_payload,
-                )
-            )
+            sec_key = (item.pool_type, item.pulled_at)
+            used_set = used_seqs.setdefault(sec_key, set())
+            explicit_seq = "seq_in_batch" in item.model_fields_set
+            if explicit_seq and item.seq_in_batch not in used_set:
+                effective_seq = item.seq_in_batch
+            else:
+                cand = next_auto_seq.get(sec_key, 0)
+                while cand in used_set:
+                    cand += 1
+                effective_seq = cand
+                next_auto_seq[sec_key] = cand + 1
+            used_set.add(effective_seq)
 
-        res = db.insert_records(acct.id, to_insert)
-        total_inserted += res.inserted_count
-        total_skipped += res.skipped_count
+            try:
+                to_insert.append(
+                    GachaRecordInput(
+                        remote_id=item.remote_id,
+                        pool_type=item.pool_type,
+                        banner_id=item.banner_id,
+                        item_id=mapped_id,
+                        raw_item_id=item.raw_item_id,
+                        item_name=item.item_name,
+                        item_type=mapped_type,
+                        rarity=item.rarity,
+                        is_rate_up=item.is_rate_up,
+                        is_manual_override=item.is_manual_override,
+                        pulled_at=item.pulled_at,
+                        source_order=item.source_order,
+                        seq_in_batch=effective_seq,
+                        source_batch_id=batch_id,
+                        source_row_index=row_idx,
+                        mapping_version=map_ver,
+                        source=source_override,
+                        raw_payload=raw_payload,
+                    )
+                )
+            except (ValidationError, ValueError) as exc:
+                if isinstance(exc, ValidationError):
+                    raise FileIOError(format_validation_error(exc, safe_in.name)) from exc
+                raise FileIOError(
+                    f"账号 '{block.uid}' 第 {row_idx + 1} 条记录校验失败：{exc}"
+                ) from exc
+
+        staged_accounts.append((block, to_insert))
+
+    # 阶段 2：单一外层事务原子提交全部账号，杜绝跨账号半提交脏状态
+    total_inserted = 0
+    total_skipped = 0
+    with db.transaction():
+        for block, to_insert in staged_accounts:
+            acct = db.create_or_get_account(
+                block.uid,
+                region=block.region,
+                nickname=block.nickname,
+                server_timezone=block.region_time_zone,
+            )
+            if acct.id is None:
+                raise FileIOError(f"账号 '{block.uid}' 缺少数据库主键 ID。")
+            res = db.insert_records(acct.id, to_insert)
+            total_inserted += res.inserted_count
+            total_skipped += res.skipped_count
 
     return FileImportSummary(
-        accounts_touched=accounts_touched,
+        accounts_touched=len(staged_accounts),
         total_records_read=total_read,
         inserted_count=total_inserted,
         skipped_count=total_skipped,
@@ -312,38 +403,46 @@ def export_csv(
 
     accounts = _select_accounts(db, account_ids)
     written = 0
+    tmp_path = safe_out.with_name(f".{safe_out.name}.{uuid.uuid4().hex}.tmp")
 
-    with safe_out.open("w", encoding="utf-8-sig", newline="") as fp:
-        writer = csv.writer(fp)
-        writer.writerow(CSV_COLUMNS)
-        for acct in accounts:
-            if acct.id is None:
-                raise FileIOError(f"账号 '{acct.uid}' 缺少数据库主键 ID。")
-            for rec in db.list_records(acct.id):
-                extra = _extract_spgf_extra(rec)
-                extra_text = json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else ""
-                row_values: list[object] = [
-                    acct.uid,
-                    acct.region,
-                    acct.server_timezone,
-                    acct.nickname,
-                    rec.remote_id or "",
-                    rec.pool_type,
-                    rec.banner_id or "",
-                    rec.item_id or "",
-                    rec.raw_item_id or "",
-                    rec.item_name,
-                    rec.item_type,
-                    rec.rarity,
-                    "" if rec.is_rate_up is None else ("1" if rec.is_rate_up else "0"),
-                    "1" if rec.is_manual_override else "0",
-                    rec.pulled_at,
-                    "" if rec.source_order is None else rec.source_order,
-                    rec.seq_in_batch,
-                    extra_text,
-                ]
-                writer.writerow([sanitize_csv_cell(v) for v in row_values])
-                written += 1
+    try:
+        with tmp_path.open("w", encoding="utf-8-sig", newline="") as fp:
+            writer = csv.writer(fp)
+            writer.writerow(CSV_COLUMNS)
+            for acct in accounts:
+                if acct.id is None:
+                    raise FileIOError(f"账号 '{acct.uid}' 缺少数据库主键 ID。")
+                for rec in db.list_records(acct.id):
+                    extra = _extract_spgf_extra(rec)
+                    extra_text = (
+                        json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else ""
+                    )
+                    row_values: list[object] = [
+                        acct.uid,
+                        acct.region,
+                        acct.server_timezone,
+                        acct.nickname,
+                        rec.remote_id or "",
+                        rec.pool_type,
+                        rec.banner_id or "",
+                        rec.item_id or "",
+                        rec.raw_item_id or "",
+                        rec.item_name,
+                        rec.item_type,
+                        rec.rarity,
+                        "" if rec.is_rate_up is None else ("1" if rec.is_rate_up else "0"),
+                        "1" if rec.is_manual_override else "0",
+                        rec.pulled_at,
+                        "" if rec.source_order is None else rec.source_order,
+                        rec.seq_in_batch,
+                        extra_text,
+                    ]
+                    writer.writerow([sanitize_csv_cell(v) for v in row_values])
+                    written += 1
+        os.replace(tmp_path, safe_out)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
     return written
 
@@ -379,12 +478,26 @@ def import_csv(
     default_timezone: str = DEFAULT_SERVER_TIMEZONE,
     default_nickname: str = "白银侦探",
 ) -> FileImportSummary:
-    """导入 UTF-8 / UTF-8-BOM CSV（支持多账号往返、跨时区转换、公式中和还原与幂等去重）。"""
-    safe_in = reject_unsafe_path(input_path, allow_missing=False).resolve()
+    """导入 UTF-8 / UTF-8-BOM CSV（体积/行数硬限、缺省序号补齐、原子跨账号提交与幂等去重）。"""
+    try:
+        safe_in = reject_unsafe_path(input_path, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise FileIOError(f"文件路径不安全：{exc}") from exc
+
+    if not safe_in.is_file():
+        raise FileIOError(f"CSV 路径不是常规文件：{safe_in.name}")
+    file_size = safe_in.stat().st_size
+    if file_size > MAX_IMPORT_FILE_BYTES:
+        raise FileIOError(
+            f"CSV 文件体积超过上限（{file_size} 字节 > {MAX_IMPORT_FILE_BYTES} 字节）。"
+        )
+
     validate_iana_timezone(default_timezone)
 
     batch_id = f"csv_{uuid.uuid4().hex[:12]}"
     grouped_accounts: dict[tuple[str, RegionType], tuple[str, str, list[GachaRecordInput]]] = {}
+    used_seqs_per_acct: dict[tuple[str, RegionType, str, str], set[int]] = {}
+    next_auto_seq_per_acct: dict[tuple[str, RegionType, str, str], int] = {}
     total_read = 0
     unknown_items = 0
 
@@ -401,11 +514,16 @@ def import_csv(
 
             for row_idx, raw_row in enumerate(reader):
                 total_read += 1
+                if total_read > MAX_IMPORT_RECORDS:
+                    raise FileIOError(f"CSV 记录总数超过安全上限（> {MAX_IMPORT_RECORDS} 行）。")
+
                 row = {k: unsanitize_csv_cell(v or "") for k, v in raw_row.items() if k is not None}
 
                 uid = row.get("uid", "").strip() or (default_uid or "")
                 if not uid:
                     raise FileIOError(f"第 {row_idx + 2} 行缺少 uid，且未提供默认 default_uid。")
+                if len(uid) > 64:
+                    raise FileIOError(f"第 {row_idx + 2} 行 uid 长度超过 64 字符上限。")
 
                 raw_region = row.get("region", "").strip() or default_region
                 if raw_region not in ("cn", "global"):
@@ -418,6 +536,8 @@ def import_csv(
                 except ValueError as exc:
                     raise FileIOError(f"第 {row_idx + 2} 行 {exc}") from exc
                 nickname = row.get("nickname", "").strip() or default_nickname
+                if len(nickname) > 64:
+                    raise FileIOError(f"第 {row_idx + 2} 行 nickname 长度超过 64 字符上限。")
 
                 raw_pool = row.get("pool_type", "").strip()
                 if raw_pool not in ALL_POOL_TYPES:
@@ -460,21 +580,45 @@ def import_csv(
                     unknown_items += 1
 
                 source_order = _parse_optional_int(row.get("source_order", ""), "source_order")
-                seq_in_batch = _parse_optional_int(row.get("seq_in_batch", ""), "seq_in_batch") or 0
+                explicit_seq = _parse_optional_int(row.get("seq_in_batch", ""), "seq_in_batch")
+                if explicit_seq is not None and explicit_seq < 0:
+                    raise FileIOError(f"第 {row_idx + 2} 行 seq_in_batch 不可为负数。")
+
+                sec_key = (uid, region, pool_type, pulled_utc)
+                used_set = used_seqs_per_acct.setdefault(sec_key, set())
+                if explicit_seq is not None and explicit_seq not in used_set:
+                    seq_in_batch = explicit_seq
+                else:
+                    cand = next_auto_seq_per_acct.get(sec_key, 0)
+                    while cand in used_set:
+                        cand += 1
+                    seq_in_batch = cand
+                    next_auto_seq_per_acct[sec_key] = cand + 1
+                used_set.add(seq_in_batch)
+
                 is_rate_up = _parse_optional_bool(row.get("is_rate_up", ""))
                 is_manual = _parse_optional_bool(row.get("is_manual_override", "")) or False
 
                 raw_payload: dict[str, Any] | None = None
                 extra_text = row.get("extra_json", "").strip()
                 if extra_text:
+                    if len(extra_text.encode("utf-8")) > MAX_EXTRA_JSON_BYTES:
+                        raise FileIOError(
+                            f"第 {row_idx + 2} 行 extra_json 超过 {MAX_EXTRA_JSON_BYTES} 字节上限。"
+                        )
                     try:
                         parsed_extra = json.loads(extra_text)
-                    except json.JSONDecodeError as exc:
+                    except (json.JSONDecodeError, RecursionError) as exc:
                         raise FileIOError(
                             f"第 {row_idx + 2} 行 extra_json 不是合法 JSON：{exc}"
                         ) from exc
                     if isinstance(parsed_extra, dict) and parsed_extra:
-                        raw_payload = {"spgf_extra": parsed_extra}
+                        try:
+                            raw_payload = {"spgf_extra": redact_sensitive_mapping(parsed_extra)}
+                        except (ValueError, RecursionError) as exc:
+                            raise FileIOError(
+                                f"第 {row_idx + 2} 行 extra_json 嵌套深度超限：{exc}"
+                            ) from exc
 
                 try:
                     rec_input = GachaRecordInput(
@@ -497,31 +641,38 @@ def import_csv(
                         source="import",
                         raw_payload=raw_payload,
                     )
-                except ValidationError as exc:
-                    detail = format_validation_error(exc, safe_in.name)
-                    raise FileIOError(f"第 {row_idx + 2} 行记录字段校验失败：{detail}") from exc
+                except (ValidationError, ValueError) as exc:
+                    if isinstance(exc, ValidationError):
+                        detail = format_validation_error(exc, safe_in.name)
+                        raise FileIOError(f"第 {row_idx + 2} 行记录字段校验失败：{detail}") from exc
+                    raise FileIOError(f"第 {row_idx + 2} 行记录字段校验失败：{exc}") from exc
 
                 key = (uid, region)
                 if key not in grouped_accounts:
                     grouped_accounts[key] = (nickname, server_tz, [])
                 grouped_accounts[key][2].append(rec_input)
-    except OSError as exc:
-        raise FileIOError(f"无法读取 CSV 文件 '{safe_in.name}'：{exc}") from exc
+    except FileIOError:
+        raise
+    except (OSError, UnicodeDecodeError, csv.Error, RecursionError, OverflowError) as exc:
+        raise FileIOError(
+            f"无法读取或解析 CSV 文件 '{safe_in.name}'（请确认文件为合法 UTF-8 编码）：{exc}"
+        ) from exc
 
     total_inserted = 0
     total_skipped = 0
-    for (uid, region), (nickname, server_tz, records) in grouped_accounts.items():
-        acct = db.create_or_get_account(
-            uid,
-            region=region,
-            nickname=nickname,
-            server_timezone=server_tz,
-        )
-        if acct.id is None:
-            raise FileIOError(f"账号 '{uid}' 缺少数据库主键 ID。")
-        res = db.insert_records(acct.id, records)
-        total_inserted += res.inserted_count
-        total_skipped += res.skipped_count
+    with db.transaction():
+        for (uid, region), (nickname, server_tz, records) in grouped_accounts.items():
+            acct = db.create_or_get_account(
+                uid,
+                region=region,
+                nickname=nickname,
+                server_timezone=server_tz,
+            )
+            if acct.id is None:
+                raise FileIOError(f"账号 '{uid}' 缺少数据库主键 ID。")
+            res = db.insert_records(acct.id, records)
+            total_inserted += res.inserted_count
+            total_skipped += res.skipped_count
 
     return FileImportSummary(
         accounts_touched=len(grouped_accounts),

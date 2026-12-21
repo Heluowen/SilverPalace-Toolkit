@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import sys
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
+from types import TracebackType
 
 from PySide6.QtWidgets import QApplication
 
 from silver_palace import APP_NAME
 from silver_palace.config_loader import ConfigValidationError, load_config_bundle
 from silver_palace.gacha.collectors.proxy_collector import restore_stale_proxy_if_needed
-from silver_palace.models.database import Database
+from silver_palace.models.database import Database, DatabaseError
 from silver_palace.models.migrations import DatabaseMigrationError, FutureSchemaVersionError
+from silver_palace.models.schema import redact_sensitive_text
 from silver_palace.paths import AppPaths, PathSecurityError, ensure_user_dirs
 from silver_palace.ui.main_window import MainWindow
 from silver_palace.ui.safe_text import show_plain_critical
@@ -20,6 +25,43 @@ from silver_palace.ui.scaling import ThemeMode, apply_startup_scaling
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import apply_fluent_theme
 from silver_palace.ui.win_icon import configure_windows_app_user_model_id, load_app_qicon
+
+logger = logging.getLogger(__name__)
+
+
+def _install_global_excepthook(*, smoke_test: bool) -> None:
+    """安装进程级未捕获异常兜底钩子（M14）：脱敏记录堆栈并在桌面模式下弹出纯文本告警。"""
+    prev_hook = sys.excepthook
+    in_hook = False
+
+    def _handle_exception(
+        exc_type: type[BaseException],
+        exc_value: BaseException,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        nonlocal in_hook
+        if issubclass(exc_type, KeyboardInterrupt):
+            prev_hook(exc_type, exc_value, exc_tb)
+            return
+        if in_hook:
+            return
+        in_hook = True
+        try:
+            formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            redacted = redact_sensitive_text(formatted)
+            logger.error("未捕获异常：\n%s", redacted)
+            print(f"[{APP_NAME}] 未捕获异常：\n{redacted}", file=sys.stderr)
+            if not smoke_test and QApplication.instance() is not None:
+                msg = redact_sensitive_text(f"{exc_type.__name__}: {exc_value}")
+                show_plain_critical(
+                    None,
+                    f"{APP_NAME} — 发生意外错误",
+                    f"程序运行期间遇到未处理错误（敏感凭据已自动脱敏）：\n\n{msg}",
+                )
+        finally:
+            in_hook = False
+
+    sys.excepthook = _handle_exception
 
 
 def create_main_window(
@@ -73,6 +115,7 @@ def launch_desktop_app(
     if not isinstance(app, QApplication):
         app = QApplication(filtered_qt_args)
     app.setApplicationName(APP_NAME)
+    _install_global_excepthook(smoke_test=smoke_test)
     app_icon = load_app_qicon(paths)
     if not app_icon.isNull():
         app.setWindowIcon(app_icon)
@@ -89,11 +132,20 @@ def launch_desktop_app(
         else:
             show_plain_critical(None, f"{APP_NAME} — 数据库版本过高", str(exc))
         return 3
-    except (ConfigValidationError, DatabaseMigrationError, RuntimeError) as exc:
+    except (
+        ConfigValidationError,
+        DatabaseMigrationError,
+        DatabaseError,
+        sqlite3.Error,
+        PathSecurityError,
+        OSError,
+        RuntimeError,
+    ) as exc:
+        safe_msg = redact_sensitive_text(str(exc))
         if smoke_test:
-            print(f"[{APP_NAME}] 启动校验失败：{exc}", file=sys.stderr)
+            print(f"[{APP_NAME}] 启动校验失败：{safe_msg}", file=sys.stderr)
         else:
-            show_plain_critical(None, f"{APP_NAME} — 启动校验失败", str(exc))
+            show_plain_critical(None, f"{APP_NAME} — 启动校验失败", safe_msg)
         return 4
 
     if smoke_test:

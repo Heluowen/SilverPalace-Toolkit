@@ -210,7 +210,7 @@ def test_cross_reference_validation_and_duplicate_detection(tmp_path: Path) -> N
         load_config_bundle(paths, override_configs_dir=cfg_dir)
 
     # 4 星误填进 up_5star_ids
-    first["up_5star_ids"] = ["char_iris_lantern"]
+    first["up_5star_ids"] = ["char_alf"]
     banner_list[0] = first
     banners["banners"] = banner_list
     _write_json_with_hash(cfg_dir / "banners.json", banners)

@@ -29,6 +29,7 @@ class AppState(QObject):
     config_reloaded = Signal()
     theme_changed = Signal(str)
     navigate_requested = Signal(str)
+    sync_busy_changed = Signal(bool)
 
     def __init__(
         self,
@@ -52,6 +53,7 @@ class AppState(QObject):
         self._current_records: list[GachaRecord] = []
         self._current_summary: AccountGachaSummary = compute_all_pools_stats([], bundle.rules)
         self._current_luck: LuckReport | None = None
+        self._sync_busy: bool = False
 
         # 初始化时尝试恢复上次选中的账号，若无则取首个已有账号
         self._restore_initial_account()
@@ -83,6 +85,18 @@ class AppState(QObject):
     @property
     def current_luck(self) -> LuckReport | None:
         return self._current_luck
+
+    @property
+    def is_sync_busy(self) -> bool:
+        """当前是否有正在运行的数据采集/代理停止同步任务（M16 跨页并发保护）。"""
+        return self._sync_busy
+
+    def set_sync_busy(self, busy: bool) -> None:
+        """设置全局同步忙碌状态并广播给账号切换/恢复备份等敏感入口。"""
+        flag = bool(busy)
+        if self._sync_busy != flag:
+            self._sync_busy = flag
+            self.sync_busy_changed.emit(flag)
 
     def _restore_initial_account(self) -> None:
         accounts = self.db.list_accounts()

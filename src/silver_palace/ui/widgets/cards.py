@@ -1,4 +1,4 @@
-"""维多利亚雾都银金可复用业务卡片控件（预览横幅、KPI卡、保底条、出金序列与头像墙）。"""
+"""维多利亚雾都银金可复用业务卡片控件（KPI卡、保底条、出金序列与头像墙）。"""
 
 from __future__ import annotations
 
@@ -32,23 +32,6 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     raw = rgba.tobytes("raw", "RGBA")
     qimg = QImage(raw, rgba.width, rgba.height, rgba.width * 4, QImage.Format.Format_RGBA8888)
     return QPixmap.fromImage(qimg.copy())
-
-
-class PreviewNoticeBanner(QFrame):
-    """P0-05：当加载含 data_status='preview' 的配置时在页面顶部显式警示「预览/待验证」。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("PreviewBanner")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 8, 14, 8)
-        self._label = make_plain_label("【预览数据】当前卡池规则来自公测前瞻，待公测后更新校准。")
-        self._label.setWordWrap(True)
-        layout.addWidget(self._label)
-
-    def set_preview_visible(self, has_preview: bool, palette: VictoriaPalette) -> None:
-        self.setVisible(has_preview)
-        self._label.setStyleSheet(f"color: {palette.accent}; font-size: 12px; font-weight: 600;")
 
 
 class DebutPoolNoticeBanner(QFrame):
@@ -295,6 +278,8 @@ class PullSequenceBar(QFrame):
             item = self._rows_box.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
     def set_events(
@@ -386,12 +371,16 @@ class RosterWallWidget(QFrame):
         self._grid.setSpacing(12)
         self._grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self._root.addWidget(self._grid_host)
+        self._pixmap_cache_hash: str = ""
+        self._pixmap_cache: dict[tuple[str | None, str], QPixmap] = {}
 
     def _clear_grid(self) -> None:
         while self._grid.count():
             item = self._grid.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
 
     def set_events(
@@ -412,19 +401,23 @@ class RosterWallWidget(QFrame):
         counter: Counter[str] = Counter()
         display_names: dict[str, str] = {}
         icon_ids: dict[str, str | None] = {}
-        item_by_id = bundle.items.by_id()
 
         for ev in events:
-            key = ev.item_id or f"raw:{ev.item_name}"
+            resolved = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
+            key = (
+                resolved.item_id if resolved is not None else (ev.item_id or f"raw:{ev.item_name}")
+            )
             counter[key] += 1
-            if ev.item_id and ev.item_id in item_by_id:
-                item_def = item_by_id[ev.item_id]
-                display_names[key] = item_def.name
-                icon_ids[key] = item_def.icon_id
+            if resolved is not None:
+                display_names[key] = resolved.name
+                icon_ids[key] = resolved.icon_id
             else:
                 display_names[key] = ev.item_name
                 icon_ids[key] = None
 
+        if self._pixmap_cache_hash != bundle.items.content_hash:
+            self._pixmap_cache.clear()
+            self._pixmap_cache_hash = bundle.items.content_hash
         registry = IconRegistry(paths)
         ranked = sorted(counter.items(), key=lambda kv: (-kv[1], display_names[kv[0]]))
         cols = 6
@@ -441,13 +434,18 @@ class RosterWallWidget(QFrame):
             tile_layout.setSpacing(5)
             tile_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            pil_img, _ = registry.load_icon(
-                icon_ids[key], label=display_names[key], rarity=5, size=68
-            )
+            cache_key = (icon_ids[key], display_names[key])
+            pixmap = self._pixmap_cache.get(cache_key)
+            if pixmap is None:
+                pil_img, _ = registry.load_icon(
+                    icon_ids[key], label=display_names[key], rarity=5, size=68
+                )
+                pixmap = pil_to_qpixmap(pil_img)
+                self._pixmap_cache[cache_key] = pixmap
             pic_lbl = QLabel()
             pic_lbl.setFixedSize(68, 68)
             pic_lbl.setStyleSheet("background: transparent; border: none;")
-            pic_lbl.setPixmap(pil_to_qpixmap(pil_img))
+            pic_lbl.setPixmap(pixmap)
             pic_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
             short_name = display_names[key]

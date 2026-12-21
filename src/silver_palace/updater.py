@@ -22,7 +22,13 @@ import httpx
 
 from silver_palace import APP_NAME, __version__
 from silver_palace.crypto_ed25519 import ed25519_verify, verify_authenticode_win32
-from silver_palace.paths import AppPaths, PathSecurityError, ensure_within_root, reject_unsafe_path
+from silver_palace.paths import (
+    AppPaths,
+    PathSecurityError,
+    ensure_within_root,
+    get_windows_system32_dir,
+    reject_unsafe_path,
+)
 
 GITHUB_REPO: Final[str] = "Heluowen/SilverPalace-Toolkit"
 GITHUB_REPO_URL: Final[str] = f"https://github.com/{GITHUB_REPO}"
@@ -642,6 +648,93 @@ def _parse_detached_ed25519_signature(raw_bytes: bytes) -> bytes:
     return sig_bytes
 
 
+_ASSET_VERSION_RE = re.compile(r"(?:^|[-_])v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)(?:[-_.]|$)")
+
+# 静态零插值 PowerShell 便携版原地替换脚本：全部路径与等待 PID 仅经由进程环境变量传入，
+# 彻底杜绝 cmd.exe &^()%! 命令注入，严格等待主进程退出并校检 robocopy 退出码（失败自动回滚）。
+_PORTABLE_SWAP_PS1_SCRIPT: Final[str] = r"""
+$ErrorActionPreference = 'Stop'
+$stage = $env:SP_UPDATE_STAGE
+$src = $env:SP_UPDATE_SRC
+$dst = $env:SP_UPDATE_DST
+$exeName = $env:SP_UPDATE_EXE_NAME
+$waitPidRaw = $env:SP_UPDATE_WAIT_PID
+
+if (
+    [string]::IsNullOrWhiteSpace($stage) -or
+    [string]::IsNullOrWhiteSpace($src) -or
+    [string]::IsNullOrWhiteSpace($dst) -or
+    [string]::IsNullOrWhiteSpace($exeName)
+) {
+    exit 2
+}
+
+$waitPid = 0
+if ([int]::TryParse($waitPidRaw, [ref]$waitPid) -and $waitPid -gt 0) {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline) {
+        $proc = Get-Process -Id $waitPid -ErrorAction SilentlyContinue
+        if ($null -eq $proc) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($null -ne (Get-Process -Id $waitPid -ErrorAction SilentlyContinue)) {
+        exit 3
+    }
+}
+
+$srcApp = Join-Path $src 'app'
+$dstApp = Join-Path $dst 'app'
+$rollbackApp = Join-Path $stage 'rollback_app'
+
+if (-not (Test-Path -LiteralPath $srcApp -PathType Container)) {
+    exit 4
+}
+
+# 替换前先热备现有 app/，若 robocopy 失败则完整回滚，避免留下新旧混杂 DLL
+if (Test-Path -LiteralPath $dstApp -PathType Container) {
+    & robocopy.exe $dstApp $rollbackApp /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        exit 5
+    }
+}
+
+& robocopy.exe $srcApp $dstApp /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+if ($LASTEXITCODE -ge 8) {
+    if (Test-Path -LiteralPath $rollbackApp -PathType Container) {
+        $rbArgs = @($rollbackApp, $dstApp, '/MIR', '/R:5', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS')
+        & robocopy.exe @rbArgs /NC /NS /NP | Out-Null
+    }
+    exit 6
+}
+
+$srcLauncher = Join-Path $src $exeName
+$dstLauncher = Join-Path $dst $exeName
+if (Test-Path -LiteralPath $srcLauncher -PathType Leaf) {
+    Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
+}
+
+if (Test-Path -LiteralPath $dstLauncher -PathType Leaf) {
+    Start-Process -FilePath $dstLauncher -WorkingDirectory $dst
+}
+
+Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+if ($PSCommandPath) {
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+}
+""".lstrip()
+
+
+def _extract_asset_semver(filename: str) -> str | None:
+    """从更新包文件名提取语义化版本号（如 SilverPalace-Toolkit-v1.0.6-win64-Setup.exe）。"""
+    m = _ASSET_VERSION_RE.search(filename)
+    if not m:
+        return None
+    raw = m.group(1)
+    # 剥离尾部如 -win64-Setup 等非预发布构建后缀，仅保留核心主次修版本（及标准 prerelease）
+    core_m = re.match(r"^(\d+\.\d+\.\d+)", raw)
+    return core_m.group(1) if core_m else None
+
+
 def download_and_verify_release_asset(
     *,
     asset: ReleaseAsset,
@@ -653,8 +746,10 @@ def download_and_verify_release_asset(
     on_progress: ProgressFn | None = None,
     cancel_check: CancelFn | None = None,
     timeout_s: float = 60.0,
+    expected_version: str | None = None,
+    current_version: str | None = None,
 ) -> Path:
-    """下载 GitHub Release 附件并执行 SHA256SUMS + 可选离线 Ed25519 签名 + Authenticode 强校验。"""
+    """下载 Release 附件并执行 SHA256SUMS + Ed25519 签名 + 版本防降级 + 可选 Authenticode 校验。"""
     if checksums_asset is None:
         raise UpdateSecurityError("该 Release 缺少 SHA256SUMS.txt 校验文件，已拒绝自动安装。")
 
@@ -674,6 +769,25 @@ def download_and_verify_release_asset(
     safe_name = Path(asset.name).name
     if safe_name != asset.name or not safe_name:
         raise UpdateSecurityError(f"非法的更新包文件名：'{asset.name}'")
+
+    # 防重放降级攻击（H3）：被签名清单中的目标文件名必须携带与目标 Release 一致且严格递增的版本号
+    if expected_version is not None:
+        asset_ver = _extract_asset_semver(safe_name)
+        if asset_ver is None:
+            raise UpdateSecurityError(
+                f"安全拦截：更新包文件名 '{safe_name}' 未携带可验证的版本号，"
+                "已拒绝安装以防降级重放。"
+            )
+        if parse_semver(asset_ver) != parse_semver(expected_version):
+            raise UpdateSecurityError(
+                f"安全拦截：签名清单中的资产版本 v{asset_ver} 与目标发布版本 {expected_version} "
+                "不一致（疑似重放旧版官方签名实施降级攻击）！"
+            )
+        if current_version is not None and not is_newer_version(current_version, asset_ver):
+            raise UpdateSecurityError(
+                f"安全拦截：目标更新包版本 v{asset_ver} 不高于当前版本 "
+                f"v{current_version}，已阻止降级。"
+            )
 
     timeout = httpx.Timeout(connect=8.0, read=timeout_s, write=8.0, pool=8.0)
     part_path = safe_dest_dir / f".{safe_name}.part"
@@ -807,14 +921,20 @@ def _safe_extract_zip(
     max_total_bytes: int = MAX_PORTABLE_TOTAL_BYTES,
     max_compression_ratio: float = MAX_PORTABLE_COMPRESSION_RATIO,
 ) -> Path:
-    """安全流式解压便携更新包（R3）：拦截目录穿越、符号链接与多维度 ZIP 炸弹。"""
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
+    """安全流式解压便携更新包（R3）：先校验目标目录再清理，拦截目录穿越、符号链接与 ZIP 炸弹。"""
+    try:
+        safe_zip = reject_unsafe_path(zip_path, allow_missing=False).resolve()
+        safe_target = reject_unsafe_path(target_dir, allow_missing=True).resolve()
+    except PathSecurityError as exc:
+        raise UpdateSecurityError(f"更新包或解压目标路径不安全：{exc}") from exc
+
+    if safe_target.exists():
+        shutil.rmtree(safe_target)
+    safe_target.mkdir(parents=True, exist_ok=True)
 
     total_written = 0
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
+        with zipfile.ZipFile(safe_zip, "r") as zf:
             infos = zf.infolist()
             if len(infos) > max_entries:
                 raise UpdateSecurityError(
@@ -822,6 +942,8 @@ def _safe_extract_zip(
                 )
 
             for info in infos:
+                if info.flag_bits & 0x1:
+                    raise UpdateSecurityError(f"更新压缩包包含加密条目 '{info.filename}'，已拦截。")
                 mode = (info.external_attr >> 16) & 0o170000
                 if mode == 0o120000:
                     raise UpdateSecurityError(f"更新压缩包包含符号链接 '{info.filename}'，已拦截。")
@@ -830,7 +952,7 @@ def _safe_extract_zip(
                         f"更新压缩包包含非法绝对路径 '{info.filename}'，已拦截。"
                     )
                 try:
-                    dest = ensure_within_root(target_dir, info.filename)
+                    dest = ensure_within_root(safe_target, info.filename)
                 except PathSecurityError as exc:
                     raise UpdateSecurityError(f"更新压缩包存在目录穿越风险：{exc}") from exc
 
@@ -881,9 +1003,9 @@ def _safe_extract_zip(
                             )
                         dst_fp.write(chunk)
     except Exception:
-        shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.rmtree(safe_target, ignore_errors=True)
         raise
-    return target_dir
+    return safe_target
 
 
 def stage_portable_zip_update(
@@ -897,7 +1019,7 @@ def stage_portable_zip_update(
     max_total_bytes: int = MAX_PORTABLE_TOTAL_BYTES,
     max_compression_ratio: float = MAX_PORTABLE_COMPRESSION_RATIO,
 ) -> UpdateApplyResult:
-    """安全解压便携 ZIP 并准备脱离进程的自替换脚本（绝不触碰用户数据库目录）。"""
+    """安全解压便携 ZIP 并启动零插值环境变量传参的自替换守护脚本（绝不触碰用户数据库目录）。"""
     safe_install = reject_unsafe_path(install_root, allow_missing=False).resolve()
     safe_temp = reject_unsafe_path(temp_root, allow_missing=True).resolve()
     stage_dir = safe_temp / "portable_update_stage"
@@ -919,30 +1041,40 @@ def stage_portable_zip_update(
         raise UpdateSecurityError("便携更新包结构异常：缺少 app/ 目录。")
 
     if launch_swapper and sys.platform == "win32":
-        swap_bat = safe_temp / "apply_silverpalace_update.cmd"
-        launcher_exe = safe_install / f"{APP_NAME}.exe"
-        script_lines = [
-            "@echo off",
-            "chcp 65001 >nul",
-            f'set "SRC={payload_root}"',
-            f'set "DST={safe_install}"',
-            "timeout /t 2 /nobreak >nul",
-            'robocopy "%SRC%\\app" "%DST%\\app" /MIR /R:5 /W:1 >nul',
-            (
-                f'if exist "%SRC%\\{APP_NAME}.exe" '
-                f'copy /Y "%SRC%\\{APP_NAME}.exe" "%DST%\\{APP_NAME}.exe" >nul'
-            ),
-            f'if exist "{launcher_exe}" start "" "{launcher_exe}"',
-            'rmdir /S /Q "%SRC%" >nul 2>&1',
-            'del "%~f0" >nul 2>&1',
-        ]
-        swap_bat.write_text("\r\n".join(script_lines) + "\r\n", encoding="utf-8")
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        comspec = os.environ.get("COMSPEC") or shutil.which("cmd")
-        if not comspec:
-            raise UpdateError("未找到 Windows 命令解释器，无法启动便携替换脚本。")
+        swap_ps1 = reject_unsafe_path(
+            safe_temp / "apply_silverpalace_update.ps1", allow_missing=True
+        ).resolve()
+        # 写入完全静态常量脚本（UTF-8 with BOM 兼容 Windows PowerShell 5.1），零路径内插免疫注入
+        swap_ps1.write_text(_PORTABLE_SWAP_PS1_SCRIPT, encoding="utf-8-sig")
+
+        sys32 = get_windows_system32_dir()
+        ps_exe = sys32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if not ps_exe.is_file():
+            raise UpdateError(f"未在系统目录找到受信任的 Windows PowerShell：{ps_exe}")
+        ps_bin = str(ps_exe)
+
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        swap_env = dict(os.environ)
+        swap_env["SP_UPDATE_STAGE"] = str(stage_dir)
+        swap_env["SP_UPDATE_SRC"] = str(payload_root)
+        swap_env["SP_UPDATE_DST"] = str(safe_install)
+        swap_env["SP_UPDATE_EXE_NAME"] = f"{APP_NAME}.exe"
+        swap_env["SP_UPDATE_WAIT_PID"] = str(os.getpid())
         subprocess.Popen(  # noqa: S603
-            [comspec, "/c", str(swap_bat)],
+            [
+                ps_bin,
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(swap_ps1),
+            ],
+            env=swap_env,
             creationflags=creationflags,
             close_fds=True,
         )
@@ -970,6 +1102,35 @@ def launch_verified_installer(installer_path: Path) -> UpdateApplyResult:
     )
 
 
+def is_portable_install(
+    install_root: Path,
+    *,
+    current_executable: Path | None = None,
+) -> bool:
+    """判断程序根目录是否为合法便携解压版（含 app/、无 unins*.exe，冻结态 exe 须位于 app/）。"""
+    try:
+        safe_root = reject_unsafe_path(install_root, allow_missing=False).resolve()
+    except PathSecurityError:
+        return False
+    app_dir = safe_root / "app"
+    if not app_dir.is_dir():
+        return False
+    if any(safe_root.glob("unins*.exe")):
+        return False
+    exe_to_check = (
+        current_executable
+        if current_executable is not None
+        else (Path(sys.executable) if getattr(sys, "frozen", False) else None)
+    )
+    if exe_to_check is not None:
+        try:
+            exe_resolved = reject_unsafe_path(exe_to_check, allow_missing=False).resolve()
+            exe_resolved.relative_to(app_dir.resolve())
+        except (PathSecurityError, ValueError):
+            return False
+    return True
+
+
 def apply_update_result(
     check_result: UpdateCheckResult,
     *,
@@ -979,8 +1140,9 @@ def apply_update_result(
     on_progress: ProgressFn | None = None,
     cancel_check: CancelFn | None = None,
     launch_external: bool = True,
+    prefer_portable: bool | None = None,
 ) -> UpdateApplyResult:
-    """根据检查结果执行对应通道的一键更新（Release 安装包 / 便携包 / Git 源码快进）。"""
+    """根据检查结果执行对应通道的一键更新（便携原地替换 / 安装包向导 / Git 源码快进）。"""
     if not check_result.has_update:
         raise UpdateError("当前已是最新版本，无需更新。")
 
@@ -988,6 +1150,37 @@ def apply_update_result(
         return sync_git_workspace(paths.project_root)
 
     updates_dir = paths.temp_dir / "updates"
+    frozen_mode = bool(getattr(sys, "frozen", False))
+    install_root = (
+        Path(sys.executable).resolve().parent.parent if frozen_mode else paths.project_root
+    )
+    use_portable = (
+        prefer_portable
+        if prefer_portable is not None
+        else (frozen_mode and is_portable_install(install_root))
+    )
+
+    # 便携解压版优先下载 portable.zip 原地替换，避免 Setup.exe 装到新目录导致旧快捷方式仍开旧版
+    if use_portable and check_result.portable_asset is not None:
+        verified_zip = download_and_verify_release_asset(
+            asset=check_result.portable_asset,
+            checksums_asset=check_result.checksums_asset,
+            signature_asset=check_result.signature_asset,
+            trust_policy=trust_policy,
+            dest_dir=updates_dir,
+            transport=transport,
+            on_progress=on_progress,
+            cancel_check=cancel_check,
+            expected_version=check_result.latest_version,
+            current_version=check_result.current_version,
+        )
+        return stage_portable_zip_update(
+            verified_zip,
+            install_root=install_root,
+            temp_root=updates_dir,
+            launch_swapper=launch_external,
+        )
+
     if check_result.installer_asset is not None:
         verified_exe = download_and_verify_release_asset(
             asset=check_result.installer_asset,
@@ -998,6 +1191,8 @@ def apply_update_result(
             transport=transport,
             on_progress=on_progress,
             cancel_check=cancel_check,
+            expected_version=check_result.latest_version,
+            current_version=check_result.current_version,
         )
         if launch_external:
             return launch_verified_installer(verified_exe)
@@ -1009,6 +1204,11 @@ def apply_update_result(
         )
 
     if check_result.portable_asset is not None:
+        if not use_portable:
+            raise UpdateError(
+                "当前并非便携解压版安装且该 Release 缺少 Windows Setup.exe 安装包，"
+                "为保护您的安装目录已拒绝原地覆盖，请前往 GitHub 页面手动下载。"
+            )
         verified_zip = download_and_verify_release_asset(
             asset=check_result.portable_asset,
             checksums_asset=check_result.checksums_asset,
@@ -1018,11 +1218,8 @@ def apply_update_result(
             transport=transport,
             on_progress=on_progress,
             cancel_check=cancel_check,
-        )
-        install_root = (
-            Path(sys.executable).resolve().parent.parent
-            if getattr(sys, "frozen", False)
-            else paths.project_root
+            expected_version=check_result.latest_version,
+            current_version=check_result.current_version,
         )
         return stage_portable_zip_update(
             verified_zip,

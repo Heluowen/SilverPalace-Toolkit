@@ -87,7 +87,6 @@ def apply_fluent_theme(mode: ThemeMode) -> VictoriaPalette:
 def build_page_qss(palette: VictoriaPalette) -> str:
     """生成《白银之城》雾都侦探档案风格页面与微透明浮层卡片 QSS（透出底层液银动态背景）。"""
     card_rgba = "rgba(18, 28, 45, 218)" if palette.mode == "dark" else "rgba(255, 255, 255, 226)"
-    banner_rgba = "rgba(20, 35, 56, 208)" if palette.mode == "dark" else "rgba(231, 240, 250, 220)"
     hero_start_rgba = (
         "rgba(20, 34, 56, 226)" if palette.mode == "dark" else "rgba(255, 255, 255, 234)"
     )
@@ -117,12 +116,6 @@ def build_page_qss(palette: VictoriaPalette) -> str:
             background-color: {card_rgba};
             border: 1px solid {palette.border};
             border-radius: 12px;
-        }}
-        QFrame#PreviewBanner {{
-            background-color: {banner_rgba};
-            border: 1px solid {palette.border};
-            border-left: 3px solid {palette.accent};
-            border-radius: 10px;
         }}
         QLabel#WaxSealBadge {{
             background-color: {palette.crimson};

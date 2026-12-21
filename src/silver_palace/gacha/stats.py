@@ -8,7 +8,7 @@ from typing import Final
 
 import numpy as np
 
-from silver_palace.config_loader import BannersConfig, PoolRule, RulesConfig
+from silver_palace.config_loader import BannersConfig, ItemsConfig, PoolRule, RulesConfig
 from silver_palace.gacha.collectors.dedup import sort_records_chronologically
 from silver_palace.models.database import Database
 from silver_palace.models.schema import (
@@ -203,8 +203,10 @@ def compute_pool_stats(
             count_5 += 1
             pity_4 = 0
 
-            # 检测明显超过硬保底的间隔（说明中间缺失记录）
-            if pulls_since_any_5 > rule.hard_pity:
+            # 检测明显超过硬保底的间隔（说明中间缺失记录，兼顾 rate_up_5star 累计大保底）
+            if pulls_since_any_5 > rule.hard_pity or (
+                rule.hard_pity_resets_on == "rate_up_5star" and pity_5_reset > rule.hard_pity
+            ):
                 detected_incomplete = True
 
             # 判定是否 UP：若卡池本身 rate_up_share_5star == 1.0 且记录未显式标 False，视为 UP
@@ -248,6 +250,8 @@ def compute_pool_stats(
                         guaranteed_up_next = True
                     elif effective_rate_up is True:
                         guaranteed_up_next = False
+                    else:
+                        guaranteed_up_next = False
             else:
                 # hard_pity_resets_on == "rate_up_5star"
                 if effective_rate_up is True:
@@ -258,9 +262,10 @@ def compute_pool_stats(
                     if has_partial_up:
                         guaranteed_up_next = True
                 else:
-                    # 未知是否 UP 时保守重置并标注提示，避免虚高超硬保底
+                    # 未知是否 UP 时保守重置并清理大保底残留，避免虚高超硬保底或陈旧状态
                     detected_incomplete = True
                     pity_5_reset = 0
+                    guaranteed_up_next = False
                     notes.append("存在未标注 UP 状态的五星记录，定向保底计数按保守策略估算。")
         elif rec.rarity == 4:
             count_4 += 1
@@ -268,8 +273,11 @@ def compute_pool_stats(
         else:
             count_3 += 1
 
-    # 尾段抽数超出硬保底说明历史不完整或缺少出金记录
-    if pulls_since_any_5 >= rule.hard_pity and total_pulls > 0:
+    # 尾段抽数达到或超出硬保底说明历史不完整或缺少出金记录（含 rate_up_5star 累计进度）
+    if total_pulls > 0 and (
+        pulls_since_any_5 >= rule.hard_pity
+        or (rule.hard_pity_resets_on == "rate_up_5star" and pity_5_reset >= rule.hard_pity)
+    ):
         detected_incomplete = True
 
     remaining_max_pulls: int | None = None
@@ -476,6 +484,52 @@ def _exact_hit_probability_dp(
     return float(min(1.0, max(0.0, dp[target_copies].sum())))
 
 
+def _expected_pulls_non_resetting_dp(
+    rule: PoolRule,
+    *,
+    current_pity: int,
+    guaranteed_up_next: bool,
+) -> float:
+    """以 O(H^2) 单遍生存函数 DP 计算 rate_up_5star 不重置机制下获取 1 个 UP 的期望抽数。"""
+    h = rule.hard_pity
+    safe_pity = max(0, min(current_pity, h - 1))
+    up_prob = (
+        float(rule.rate_up_share_5star)
+        if (rule.rate_up_share_5star is not None and 0.0 < rule.rate_up_share_5star < 1.0)
+        else 1.0
+    )
+    p_table = np.array([single_pull_5star_prob(rule, k) for k in range(1, h + 1)], dtype=np.float64)
+
+    # state[g_flag, pity] = 尚未获得目标 UP 的概率质量（g_flag=0 未大保底, g_flag=1 已大保底）
+    state = np.zeros((2, h), dtype=np.float64)
+    state[1 if guaranteed_up_next else 0, safe_pity] = 1.0
+
+    # E[T] = sum_{t=0}^{h - safe_pity - 1} P(T > t)
+    expected = 0.0
+    max_steps = h - safe_pity
+    for _ in range(max_steps):
+        survival = float(state.sum())
+        if survival <= 1e-15:
+            break
+        expected += survival
+
+        next_state = np.zeros_like(state)
+        for g_flag in (0, 1):
+            vec = state[g_flag]
+            if not np.any(vec):
+                continue
+            hit_vec = vec * p_table
+            miss_vec = vec - hit_vec
+            if h > 1:
+                next_state[g_flag, 1:] += miss_vec[:-1]
+            # 仅未大保底且在硬保底前（pity < h-1）歪常驻时继续留在未达成状态，且保底计数递增不归零
+            if g_flag == 0 and h > 1:
+                next_state[1, 1:] += hit_vec[:-1] * (1.0 - up_prob)
+        state = next_state
+
+    return expected
+
+
 def plan_pulls(
     pool_type: PoolType,
     rules_config: RulesConfig,
@@ -486,12 +540,19 @@ def plan_pulls(
     target_copies: int = 1,
     guaranteed_up_next: bool = False,
     extra_currency_budget: int = 0,
+    already_pulled: int = 0,
 ) -> PullPlanResult:
     """离线反应釜晶体抽数规划器：结合规则与真实已垫保底计算缺口与精确出货概率。"""
     if pool_type not in rules_config.pools:
         raise ValueError(f"未知卡池类型：'{pool_type}'")
-    if current_currency < 0 or tickets < 0 or current_pity < 0 or extra_currency_budget < 0:
-        raise ValueError("规划器输入数值（晶体、票券、已垫保底、预计预算）不得为负数。")
+    if (
+        current_currency < 0
+        or tickets < 0
+        or current_pity < 0
+        or extra_currency_budget < 0
+        or already_pulled < 0
+    ):
+        raise ValueError("规划器输入数值（晶体、票券、已垫保底、预计预算、已抽数）不得为负数。")
     if target_copies < 1 or target_copies > 20:
         raise ValueError("target_copies 必须在 1..20 之间。")
 
@@ -507,7 +568,6 @@ def plan_pulls(
         # 不歪池 / 无 UP 池 / 定向硬保底不因歪常驻重置：每个目标至多吃 1 次硬保底
         worst_first = rule.hard_pity - safe_pity
         worst_case = worst_first + (target_copies - 1) * rule.hard_pity
-        # 从 safe_pity 开始的精确期望剩余抽数（定向不重置时可通过 DP 生存函数求和得出精确期望）
         if not has_5050:
             pmf = build_pity_pmf(rule)
             cond_weights = pmf[safe_pity:]
@@ -517,28 +577,15 @@ def plan_pulls(
             exp_full = expected_pulls_for_one_5star(rule)
             expected_needed = exp_first + (target_copies - 1) * exp_full
         else:
-            # E[T] = sum_{t=0}^{worst-1} P(T > t) = sum (1 - hit_prob(t))
-            exp_first = sum(
-                1.0
-                - _exact_hit_probability_dp(
-                    rule,
-                    available_pulls=t,
-                    current_pity=safe_pity,
-                    target_copies=1,
-                    guaranteed_up_next=guaranteed_up_next,
-                )
-                for t in range(worst_first)
+            exp_first = _expected_pulls_non_resetting_dp(
+                rule,
+                current_pity=safe_pity,
+                guaranteed_up_next=guaranteed_up_next,
             )
-            exp_full = sum(
-                1.0
-                - _exact_hit_probability_dp(
-                    rule,
-                    available_pulls=t,
-                    current_pity=0,
-                    target_copies=1,
-                    guaranteed_up_next=False,
-                )
-                for t in range(rule.hard_pity)
+            exp_full = (
+                _expected_pulls_non_resetting_dp(rule, current_pity=0, guaranteed_up_next=False)
+                if target_copies > 1
+                else 0.0
             )
             expected_needed = exp_first + (target_copies - 1) * exp_full
     else:
@@ -565,18 +612,22 @@ def plan_pulls(
         exp_subsequent_target = (2.0 - up_prob) * exp_full_gold
         expected_needed = exp_first_target + (target_copies - 1) * exp_subsequent_target
 
-    # 若属于新手上限池且总可用抽数受 max_pulls 约束
+    # 若属于新手上限池且总可用抽数受 max_pulls - already_pulled 剩余上限约束
     effective_available = total_available
     if rule.max_pulls is not None:
-        effective_available = min(total_available, rule.max_pulls)
+        remaining_cap = max(0, rule.max_pulls - already_pulled)
+        effective_available = min(total_available, remaining_cap)
 
-    hit_prob = _exact_hit_probability_dp(
-        rule,
-        available_pulls=effective_available,
-        current_pity=safe_pity,
-        target_copies=target_copies,
-        guaranteed_up_next=guaranteed_up_next,
-    )
+    if effective_available >= worst_case:
+        hit_prob = 1.0
+    else:
+        hit_prob = _exact_hit_probability_dp(
+            rule,
+            available_pulls=effective_available,
+            current_pity=safe_pity,
+            target_copies=target_copies,
+            guaranteed_up_next=guaranteed_up_next,
+        )
 
     shortfall_pulls = max(0, worst_case - total_available)
     shortfall_currency = shortfall_pulls * per_pull
@@ -604,6 +655,8 @@ def recalculate_account_banners(
     db: Database,
     account_id: int,
     banners_config: BannersConfig,
+    *,
+    items_config: ItemsConfig | None = None,
 ) -> int:
-    """幂等重算账号破幕记录的 banner_id 与 is_rate_up（严格保护手工修正项）。"""
-    return db.recalculate_banners(account_id, banners_config)
+    """幂等重算账号破幕记录的 item_id / banner_id / is_rate_up（严格保护手工修正项）。"""
+    return db.recalculate_banners(account_id, banners_config, items_config=items_config)

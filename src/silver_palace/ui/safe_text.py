@@ -71,9 +71,14 @@ def show_safe_infobar(
     bar.content = content
     bar.titleLabel.setText(title)
     bar.contentLabel.setText(content)
+    # C4：qfluentwidgets.InfoBar 以空串构造时会隐藏 titleLabel/contentLabel，
+    # 必须按真实文本显式恢复可见性并重新计算尺寸，避免所有弹窗沦为空白胶囊。
+    bar.titleLabel.setVisible(bool(title))
+    bar.contentLabel.setVisible(bool(content))
     adjust = getattr(bar, "_adjustText", None)
     if callable(adjust):
         adjust()
+    bar.adjustSize()
     bar.show()
     return bar
 

@@ -9,29 +9,55 @@ on:
 permissions: {}
 
 jobs:
+  # Job 1：纯构建、依赖安全审计、全量单测与冻结版冒烟（零发布密钥、仅 contents: read）
   build-windows:
     runs-on: windows-latest
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify Git tag matches project version across all manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $pyproj = (Select-String -Path pyproject.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $initVer = (Select-String -Path src/silver_palace/__init__.py -Pattern '^__version__.*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $csVer = (Select-String -Path scripts/launcher/Launcher.cs -Pattern 'AssemblyVersion\("([0-9]+\.[0-9]+\.[0-9]+)\.0"\)').Matches[0].Groups[1].Value
+          $issVer = (Select-String -Path scripts/installer.iss -Pattern 'MyAppVersion "([^"]+)"').Matches[0].Groups[1].Value
+          if ($tagVer -ne $pyproj -or $tagVer -ne $initVer -or $tagVer -ne $csVer -or $tagVer -ne $issVer) {
+            Write-Error "版本不一致门禁拦截：tag=$tagVer pyproject=$pyproj __init__=$initVer Launcher.cs=$csVer installer.iss=$issVer"
+            exit 1
+          }
+          Write-Host "Version consistency verified: v$tagVer"
 
       - name: Install uv
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
-          enable-cache: true
+          enable-cache: false
 
       - name: Set up Python 3.11
         run: uv python install 3.11
 
       - name: Sync dependencies from uv.lock
         run: uv sync --frozen --all-groups
+
+      - name: Verify uv.lock integrity & audit runtime dependencies
+        shell: pwsh
+        run: |
+          uv lock --check
+          uv export --frozen --no-dev --no-emit-project --quiet --output-file requirements-audit.txt
+          uv run --no-project --with pip-audit pip-audit --disable-pip --require-hashes -r requirements-audit.txt --progress-spinner off
+          $auditCode = $LASTEXITCODE
+          Remove-Item -Path requirements-audit.txt -Force -ErrorAction SilentlyContinue
+          if ($auditCode -ne 0) { exit $auditCode }
 
       - name: Run quality gates before packaging
         env:
@@ -42,7 +68,7 @@ jobs:
           uv run mypy --strict src tests scripts
           uv run pytest -v
 
-      - name: Ensure Inno Setup 6 (ISCC.exe) is installed
+      - name: Verify pre-installed Inno Setup 6 (ISCC.exe)
         shell: pwsh
         run: |
           $iscc = @(
@@ -50,26 +76,14 @@ jobs:
             "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
           ) | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc -and -not (Get-Command ISCC -ErrorAction SilentlyContinue)) {
-            choco install innosetup -y --no-progress
+            Write-Error "未在构建镜像中检测到预装 Inno Setup 6（拒绝运行未校验哈希的第三方在线安装包）。"
+            exit 1
           }
 
       - name: Build SilverPalace-Toolkit.exe, portable ZIP, Setup.exe and SHA256SUMS.txt
         run: uv run python -m scripts.build_exe --require-installer
 
-      - name: Sign SHA256SUMS.txt with offline Ed25519 secret and verify against pinned public key
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          RELEASE_ED25519_SEED: ${{ secrets.RELEASE_ED25519_SEED }}
-        run: |
-          if (-not $env:RELEASE_ED25519_SEED) {
-            Write-Error "缺少 GitHub Secret RELEASE_ED25519_SEED，无法为 SHA256SUMS.txt 签发独立 Ed25519 签名（R2 强制门禁）。"
-            exit 1
-          }
-          uv run python -m scripts.sign_release sign dist/SHA256SUMS.txt --key-env RELEASE_ED25519_SEED
-          uv run python -m scripts.sign_release verify dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey-from-updater
-
-      - name: Smoke test frozen SilverPalace.exe & SilverPalace-Toolkit.exe
+      - name: Smoke test frozen SilverPalace.exe & SilverPalace-Toolkit.exe (before signing)
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
@@ -79,12 +93,60 @@ jobs:
           if ($pSelf.ExitCode -ne 0) { exit 1 }
           $pUnc = Start-Process -FilePath "$portableDir\SilverPalace-Toolkit.exe" -ArgumentList "\\evil\share\x" -Wait -PassThru
           if ($pUnc.ExitCode -ne 2) { exit 1 }
+          $pOptUnc = Start-Process -FilePath "$portableDir\SilverPalace-Toolkit.exe" -ArgumentList "--opt=\\evil\share\x" -Wait -PassThru
+          if ($pOptUnc.ExitCode -ne 2) { exit 1 }
           $env:SILVER_PALACE_DATA_DIR = "$env:RUNNER_TEMP\sp_frozen_smoke"
           $pApp = Start-Process -FilePath "$portableDir\app\SilverPalace.exe" -ArgumentList "--smoke-test" -Wait -PassThru
           if ($pApp.ExitCode -ne 0) { exit $pApp.ExitCode }
 
+      - name: Upload verified build artifacts for isolated signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: |
+            dist/*-win64-portable.zip
+            dist/*-win64-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  # Job 2：隔离签发作业（仅接触已过冒烟测试的构建产物，最小化 Ed25519 密钥暴露面）
+  sign-and-release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository (signing scripts only)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download verified build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Sign SHA256SUMS.txt with offline Ed25519 secret and verify against pinned public key
+        shell: pwsh
+        env:
+          RELEASE_ED25519_SEED: ${{ secrets.RELEASE_ED25519_SEED }}
+        run: |
+          if (-not $env:RELEASE_ED25519_SEED) {
+            Write-Error "缺少 GitHub Secret RELEASE_ED25519_SEED，无法为 SHA256SUMS.txt 签发独立 Ed25519 签名（R2 强制门禁）。"
+            exit 1
+          }
+          python -m scripts.sign_release sign dist/SHA256SUMS.txt --key-env RELEASE_ED25519_SEED
+          python -m scripts.sign_release verify dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey-from-updater
+
       - name: Generate build provenance attestation (Sigstore)
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
           subject-path: |
@@ -94,7 +156,6 @@ jobs:
             dist/SHA256SUMS.txt.sig
 
       - name: Upload release assets
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |

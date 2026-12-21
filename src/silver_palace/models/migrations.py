@@ -92,7 +92,8 @@ V1_DDL_STATEMENTS: Final[tuple[str, ...]] = (
         banner_id          TEXT,
         item_id            TEXT,
         raw_item_id        TEXT,
-        item_name          TEXT NOT NULL,
+        item_name          TEXT NOT NULL
+            CHECK(length(trim(item_name)) > 0 AND length(item_name) <= 128),
         item_type          TEXT NOT NULL CHECK(item_type IN ('character', 'motive', 'unknown')),
         rarity             INTEGER NOT NULL CHECK(rarity IN (3, 4, 5)),
         is_rate_up         INTEGER CHECK(is_rate_up IN (0, 1)),

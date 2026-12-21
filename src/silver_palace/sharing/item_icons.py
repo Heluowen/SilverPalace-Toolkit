@@ -10,8 +10,15 @@ from typing import Final
 
 from PIL import Image, ImageDraw, UnidentifiedImageError
 
-from silver_palace.paths import AppPaths, PathSecurityError, ensure_within_root
+from silver_palace.paths import (
+    AppPaths,
+    PathSecurityError,
+    ensure_within_root,
+    has_windows_reserved_device_name,
+    reject_unsafe_path,
+)
 
+MAX_ICON_FILE_BYTES: Final[int] = 4 * 1024 * 1024
 MAX_ICON_PIXELS: Final[int] = 4_000_000
 MAX_ICON_WIDTH: Final[int] = 2048
 MAX_ICON_HEIGHT: Final[int] = 2048
@@ -26,27 +33,55 @@ class IconSecurityError(ValueError):
 
 
 def is_safe_icon_filename(icon_id: str) -> bool:
-    """校验 icon_id 必须为单段合法文件名，禁止路径分隔符与目录穿越。"""
+    """校验 icon_id 必须为单段合法文件名，禁止路径分隔符、目录穿越与 Windows 保留设备名。"""
     if not icon_id or "\x00" in icon_id:
         return False
+    if icon_id != icon_id.strip() or icon_id.endswith((" ", ".")):
+        return False
     if "/" in icon_id or "\\" in icon_id or ".." in icon_id or ":" in icon_id:
+        return False
+    if has_windows_reserved_device_name(icon_id):
         return False
     ext = Path(icon_id).suffix.lower()
     return ext in ALLOWED_ICON_EXTENSIONS and Path(icon_id).name == icon_id
 
 
-def validate_icon_image(
+def _read_bounded_icon_bytes(source: Path | bytes) -> bytes:
+    """流式有界读取图标字节（先检查大小上限再读入内存，杜绝超大文件 OOM）。"""
+    if isinstance(source, bytes):
+        if len(source) > MAX_ICON_FILE_BYTES:
+            raise IconSecurityError(
+                f"图标体积超出安全上限（{len(source)} > {MAX_ICON_FILE_BYTES} 字节）。"
+            )
+        return source
+
+    try:
+        safe_path = reject_unsafe_path(source, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise IconSecurityError(f"图标路径安全校验失败：{exc}") from exc
+
+    try:
+        with safe_path.open("rb") as fh:
+            data = fh.read(MAX_ICON_FILE_BYTES + 1)
+    except OSError as exc:
+        raise IconSecurityError(f"无法读取图标文件：{exc}") from exc
+
+    if len(data) > MAX_ICON_FILE_BYTES:
+        raise IconSecurityError(f"图标文件体积超出安全上限（> {MAX_ICON_FILE_BYTES} 字节）。")
+    return data
+
+
+def load_validated_rgba_image(
     source: Path | bytes,
     *,
     expected_extension: str | None = None,
-) -> tuple[int, int, str]:
-    """校验外部图标文件合法性，防止解压炸弹（像素总数、宽高上限、伪造格式与畸形数据）。
-
-    返回 `(width, height, format_name)`。
-    """
+) -> tuple[Image.Image, int, int, str]:
+    """单次读取、校验并安全解码 RGBA 图像（防解压炸弹、无双次解码与 TOCTOU）。"""
     ext_expected = expected_extension.lower() if expected_extension else None
     if ext_expected is not None and ext_expected not in ALLOWED_ICON_EXTENSIONS:
         raise IconSecurityError(f"不支持的图标扩展名：{expected_extension}")
+
+    raw_bytes = _read_bounded_icon_bytes(source)
 
     with _PILLOW_LIMIT_LOCK:
         previous_limit = Image.MAX_IMAGE_PIXELS
@@ -54,9 +89,8 @@ def validate_icon_image(
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", Image.DecompressionBombWarning)
-                fp: Path | io.BytesIO = io.BytesIO(source) if isinstance(source, bytes) else source
                 try:
-                    with Image.open(fp) as img:
+                    with Image.open(io.BytesIO(raw_bytes)) as img:
                         fmt = (img.format or "").upper()
                         if fmt not in ALLOWED_ICON_FORMATS:
                             raise IconSecurityError(
@@ -80,9 +114,9 @@ def validate_icon_image(
                                 f"图标总像素超出安全上限（{width * height} > {MAX_ICON_PIXELS}）。"
                             )
 
-                        # 触发完整解码以拦截伪造或截断图像流
-                        img.load()
-                        return width, height, fmt
+                        # 单次完整解码并转为独立 RGBA 图像
+                        rgba = img.convert("RGBA")
+                        return rgba, width, height, fmt
                 except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
                     raise IconSecurityError(
                         f"已拦截疑似大图解压炸弹（超出像素上限 {MAX_ICON_PIXELS}）。"
@@ -93,6 +127,23 @@ def validate_icon_image(
                     raise IconSecurityError(f"图标文件损坏或无法安全解码：{exc}") from exc
         finally:
             Image.MAX_IMAGE_PIXELS = previous_limit
+
+
+def validate_icon_image(
+    source: Path | bytes,
+    *,
+    expected_extension: str | None = None,
+) -> tuple[int, int, str]:
+    """校验外部图标文件合法性，防止解压炸弹（体积、像素总数、宽高上限、伪造格式与畸形数据）。
+
+    返回 `(width, height, format_name)`。
+    """
+    rgba, width, height, fmt = load_validated_rgba_image(
+        source,
+        expected_extension=expected_extension,
+    )
+    rgba.close()
+    return width, height, fmt
 
 
 def generate_placeholder_icon(
@@ -181,21 +232,15 @@ class IconRegistry:
             return generate_placeholder_icon(label, rarity=rarity, size=safe_size), True
 
         try:
-            raw_bytes = icon_path.read_bytes()
-            validate_icon_image(raw_bytes, expected_extension=icon_path.suffix.lower())
-            with _PILLOW_LIMIT_LOCK:
-                previous_limit = Image.MAX_IMAGE_PIXELS
-                Image.MAX_IMAGE_PIXELS = MAX_ICON_PIXELS
-                try:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("error", Image.DecompressionBombWarning)
-                        with Image.open(io.BytesIO(raw_bytes)) as loaded:
-                            rgba = loaded.convert("RGBA")
-                            if rgba.size != (safe_size, safe_size):
-                                rgba = rgba.resize((safe_size, safe_size), Image.Resampling.LANCZOS)
-                            return rgba, False
-                finally:
-                    Image.MAX_IMAGE_PIXELS = previous_limit
+            rgba, _, _, _ = load_validated_rgba_image(
+                icon_path,
+                expected_extension=icon_path.suffix.lower(),
+            )
+            if rgba.size != (safe_size, safe_size):
+                resized = rgba.resize((safe_size, safe_size), Image.Resampling.LANCZOS)
+                rgba.close()
+                rgba = resized
+            return rgba, False
         except (
             IconSecurityError,
             Image.DecompressionBombError,

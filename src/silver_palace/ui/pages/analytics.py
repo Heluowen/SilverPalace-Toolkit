@@ -21,7 +21,6 @@ from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
 from silver_palace.ui.widgets.cards import (
     PoolProgressCard,
-    PreviewNoticeBanner,
     PullSequenceBar,
     RosterWallWidget,
 )
@@ -47,9 +46,6 @@ class GachaAnalyticsInterface(QScrollArea):
         root = QVBoxLayout(self._container)
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
-
-        self._preview_banner = PreviewNoticeBanner()
-        root.addWidget(self._preview_banner)
 
         # 五大卡池 Pivot 导航栏
         self.pool_pivot = Pivot()
@@ -173,9 +169,8 @@ class GachaAnalyticsInterface(QScrollArea):
         root.addWidget(planner_card)
         root.addStretch(1)
 
-        # 绑定全局状态信号
+        # 绑定全局状态信号（reload_config_bundle 会紧接发射 data_refreshed，避免双重重建，L10）
         self._state.data_refreshed.connect(self._refresh_view)
-        self._state.config_reloaded.connect(self._refresh_view)
         self._state.theme_changed.connect(self._apply_theme)
 
         self._apply_theme()
@@ -193,7 +188,6 @@ class GachaAnalyticsInterface(QScrollArea):
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self.pie_chart.set_palette(pal)
         self.hist_chart.set_palette(pal)
         self._refresh_view()
@@ -201,7 +195,6 @@ class GachaAnalyticsInterface(QScrollArea):
     def _refresh_view(self, *_: object) -> None:
         pal = self._state.palette
         self.currency_spin.setSingleStep(self._state.bundle.rules.currency.per_pull)
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         stats = self._state.current_summary.pools[self._selected_pool]
 
         self._pool_card.update_stats(stats, pal)
@@ -270,6 +263,7 @@ class GachaAnalyticsInterface(QScrollArea):
             current_pity=stats.pity_5star_current,
             target_copies=int(self.target_spin.value()),
             guaranteed_up_next=self.guaranteed_chk.isChecked(),
+            already_pulled=stats.total_pulls,
         )
         self.plan_result_label.setText(
             f"【{plan.display_name}】已垫 {plan.current_pity} 抽 · "

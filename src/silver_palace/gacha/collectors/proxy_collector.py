@@ -14,7 +14,6 @@ import atexit
 import contextlib
 import ctypes
 import datetime
-import gzip
 import hashlib
 import json
 import logging
@@ -27,8 +26,10 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -50,15 +51,33 @@ from silver_palace.models.schema import (
     local_time_to_utc_iso8601,
     redact_sensitive_text,
 )
-from silver_palace.paths import reject_unsafe_path
+from silver_palace.paths import get_windows_system32_dir, reject_unsafe_path
 
 logger = logging.getLogger(__name__)
 
 CA_COMMON_NAME: Final[str] = "SilverPalace-Toolkit Local Proxy CA"
+CA_VALIDITY_HOURS: Final[int] = 4
+LEAF_VALIDITY_HOURS: Final[int] = 2
 PROXY_BACKUP_FILENAME: Final[str] = "proxy_backup.json"
+PROXY_GUARD_MUTEX_NAME: Final[str] = "Local\\SilverPalaceToolkit_SystemProxyGuard"
 INET_REG_PATH: Final[str] = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 INTERNET_OPTION_SETTINGS_CHANGED: Final[int] = 39
 INTERNET_OPTION_REFRESH: Final[int] = 37
+MAX_PROXY_HTTP_HEADER_BYTES: Final[int] = 256 * 1024
+MAX_PROXY_HTTP_BODY_BYTES: Final[int] = 16 * 1024 * 1024
+MAX_PROXY_DECOMPRESSED_BYTES: Final[int] = 8 * 1024 * 1024
+MAX_PROXY_CONCURRENT_CLIENTS: Final[int] = 64
+MAX_PROXY_SESSION_FETCH_TASKS: Final[int] = 32
+MAX_PROXY_CAPTURED_BATCHES: Final[int] = 32
+_PROXY_TUNNEL_IDLE_TIMEOUT_S: Final[float] = 120.0
+_CREATE_NO_WINDOW: Final[int] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_DEFAULT_CA_PERMITTED_HOSTS: Final[tuple[str, ...]] = (
+    "pd-release-cn-gacha.happyelement.com.cn",
+    "pd-release-asia-gacha.silverpalacegame.com",
+    "pd-release-na-gacha.silverpalacegame.com",
+    "pd-release-eu-gacha.silverpalacegame.com",
+    "pd-release-hmt-gacha.silverpalacegame.com",
+)
 
 _TOKEN_HTML_RE = re.compile(r'window\.GACHA_ACCESS_TOKEN\s*=\s*"([^"]+)"')
 _LIST_URL_HTML_RE = re.compile(r'window\.GACHA_LIST_URL\s*=\s*"([^"]+)"')
@@ -481,6 +500,9 @@ def fetch_all_pages_with_bearer_token(
     total_pages = 1
     cursor = ""
     page = 1
+    seen_cursors: set[str] = set()
+    started_at = time.monotonic()
+    total_timeout_s = max(10.0, float(api_profile.pagination.total_timeout_s))
 
     # trust_env=False 强制绕过本机系统代理，防止自身请求回环打进本地监听端口；
     # 若启动前用户原本启用了外部 HTTP 系统代理（如国际服 Clash/v2rayN），则显式链式转发至上游代理。
@@ -495,6 +517,10 @@ def fetch_all_pages_with_bearer_token(
         while page <= total_pages and page <= max_pages and len(all_rows) < max_records:
             if cancel_event is not None and cancel_event.is_set():
                 break
+            if (time.monotonic() - started_at) > total_timeout_s:
+                raise ProxyCollectorError(
+                    f"记录拉取总耗时超出上限（{total_timeout_s:.0f} 秒），已安全中止。"
+                )
 
             payload: dict[str, Any] | None = None
             rate_limit_attempts = 0
@@ -503,14 +529,32 @@ def fetch_all_pages_with_bearer_token(
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     return all_rows, total_pages
+                if (time.monotonic() - started_at) > total_timeout_s:
+                    raise ProxyCollectorError(
+                        f"记录拉取总耗时超出上限（{total_timeout_s:.0f} 秒），已安全中止。"
+                    )
 
                 params = {
                     "page": str(page),
                     "cursor": cursor,
                     "t": str(int(time.time() * 1000)),
                 }
+                status_code = 0
+                retry_after_hdr: str | None = None
+                raw_body = bytearray()
                 try:
-                    resp = client.get(base_url, params=params, headers=req_headers)
+                    # 严格流式读取并在达到 max_bytes+1 时立即中止，杜绝后验体积校验 OOM
+                    with client.stream("GET", base_url, params=params, headers=req_headers) as resp:
+                        status_code = resp.status_code
+                        retry_after_hdr = resp.headers.get("Retry-After")
+                        for chunk in resp.iter_bytes():
+                            raw_body.extend(chunk)
+                            if len(raw_body) > max_bytes:
+                                raise ProxyCollectorError(
+                                    f"响应体积超过安全上限（{max_bytes} 字节）。"
+                                )
+                except ProxyCollectorError:
+                    raise
                 except (httpx.TimeoutException, httpx.NetworkError) as exc:
                     transient_attempts += 1
                     if transient_attempts > max_transient_retries:
@@ -526,10 +570,7 @@ def fetch_all_pages_with_bearer_token(
                         return all_rows, total_pages
                     continue
 
-                if len(resp.content) > max_bytes:
-                    raise ProxyCollectorError(f"响应体积超过安全上限（{max_bytes} 字节）。")
-
-                if resp.status_code == 429:
+                if status_code == 429:
                     rate_limit_attempts += 1
                     # 一旦命中官方频控，后续分页自动自适应降速，避免连续撞墙
                     current_interval_s = min(2.0, max(current_interval_s * 1.5, 1.1))
@@ -539,7 +580,7 @@ def fetch_all_pages_with_bearer_token(
                             f"{max_rate_limit_retries} 次仍受限；"
                             "请稍等 15～30 秒后重新点开该卡池的「破幕历史」再试。"
                         )
-                    retry_after = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
+                    retry_after = _parse_retry_after_seconds(retry_after_hdr)
                     sched_idx = min(rate_limit_attempts - 1, len(_RATE_LIMIT_BACKOFF_SCHEDULE) - 1)
                     wait_s = (
                         retry_after
@@ -557,16 +598,16 @@ def fetch_all_pages_with_bearer_token(
                         return all_rows, total_pages
                     continue
 
-                if resp.status_code in _RETRYABLE_HTTP_STATUS:
+                if status_code in _RETRYABLE_HTTP_STATUS:
                     transient_attempts += 1
                     if transient_attempts > max_transient_retries:
                         raise ProxyCollectorError(
-                            f"官方记录接口返回异常状态码 HTTP {resp.status_code}（已重试）。"
+                            f"官方记录接口返回异常状态码 HTTP {status_code}（已重试）。"
                         )
                     wait_s = min(8.0, 1.2 * transient_attempts)
                     if on_progress is not None:
                         on_progress(
-                            f"官方接口临时繁忙（HTTP {resp.status_code}），"
+                            f"官方接口临时繁忙（HTTP {status_code}），"
                             f"{wait_s:.1f} 秒后自动重试第 {page} 页..."
                         )
                     if not _interruptible_sleep(
@@ -575,12 +616,13 @@ def fetch_all_pages_with_bearer_token(
                         return all_rows, total_pages
                     continue
 
-                if resp.status_code != 200:
-                    raise ProxyCollectorError(
-                        f"官方记录接口返回异常状态码 HTTP {resp.status_code}。"
-                    )
+                if status_code != 200:
+                    raise ProxyCollectorError(f"官方记录接口返回异常状态码 HTTP {status_code}。")
 
-                parsed_json = resp.json()
+                try:
+                    parsed_json = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ProxyCollectorError(f"官方记录接口返回了无法解析的 JSON：{exc}") from exc
                 if not isinstance(parsed_json, dict):
                     raise ProxyCollectorError("官方记录接口返回了非法的 JSON 结构。")
 
@@ -634,9 +676,11 @@ def fetch_all_pages_with_bearer_token(
                 on_progress(f"第 {page}/{total_pages} 页已拉取（累计 {len(all_rows)} 条）...")
 
             next_cursor = data.get("next_cursor")
-            if next_cursor is None or str(next_cursor) == "":
+            next_cursor_str = "" if next_cursor is None else str(next_cursor)
+            if not next_cursor_str or next_cursor_str in seen_cursors:
                 break
-            cursor = str(next_cursor)
+            seen_cursors.add(next_cursor_str)
+            cursor = next_cursor_str
             page += 1
             if page <= total_pages and current_interval_s > 0:
                 if not _interruptible_sleep(
@@ -659,6 +703,69 @@ def _refresh_wininet_proxy() -> None:
         wininet.InternetSetOptionW(0, INTERNET_OPTION_REFRESH, 0, 0)
 
 
+_INET_PROXY_KEYS: Final[tuple[str, ...]] = (
+    "ProxyEnable",
+    "ProxyServer",
+    "ProxyOverride",
+    "AutoConfigURL",
+)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """检测指定 PID 进程当前是否仍存活（用于防止双开互相覆盖或误抢活跃代理）。"""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if sys.platform != "win32":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    th32cs_snapprocess = 0x00000002
+    invalid_handle = ctypes.c_void_p(-1).value
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if not snap or snap == invalid_handle:
+        return False
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        ok = bool(kernel32.Process32FirstW(snap, ctypes.byref(entry)))
+        while ok:
+            if int(entry.th32ProcessID) == pid:
+                return True
+            ok = bool(kernel32.Process32NextW(snap, ctypes.byref(entry)))
+        return False
+    finally:
+        kernel32.CloseHandle(snap)
+
+
 def _read_windows_proxy_state() -> dict[str, Any]:
     if sys.platform != "win32":
         return {}
@@ -666,7 +773,7 @@ def _read_windows_proxy_state() -> dict[str, Any]:
 
     state: dict[str, Any] = {}
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INET_REG_PATH, 0, winreg.KEY_READ) as key:
-        for name in ("ProxyEnable", "ProxyServer", "ProxyOverride"):
+        for name in _INET_PROXY_KEYS:
             try:
                 val, rtype = winreg.QueryValueEx(key, name)
                 state[name] = {"value": val, "type": int(rtype)}
@@ -681,7 +788,9 @@ def _apply_windows_proxy_state(state: dict[str, Any]) -> None:
     import winreg
 
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INET_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-        for name in ("ProxyEnable", "ProxyServer", "ProxyOverride"):
+        for name in _INET_PROXY_KEYS:
+            if name not in state:
+                continue
             entry = state.get(name)
             if entry is None:
                 with contextlib.suppress(FileNotFoundError):
@@ -691,16 +800,34 @@ def _apply_windows_proxy_state(state: dict[str, Any]) -> None:
     _refresh_wininet_proxy()
 
 
+def _unwrap_proxy_backup_payload(raw_obj: Any) -> tuple[int | None, dict[str, Any] | None]:
+    """解析 proxy_backup.json（兼容新版带 owner_pid 封装与旧版扁平字典）。"""
+    if not isinstance(raw_obj, dict):
+        return None, None
+    if "state" in raw_obj and isinstance(raw_obj["state"], dict):
+        raw_pid = raw_obj.get("owner_pid")
+        owner_pid = int(raw_pid) if isinstance(raw_pid, int) else None
+        return owner_pid, raw_obj["state"]
+    return None, raw_obj
+
+
 def restore_stale_proxy_if_needed(data_dir: Path) -> bool:
-    """启动自检：若上次代理捕获异常退出遗留了 proxy_backup.json，则自动恢复系统原始代理。"""
+    """启动自检：仅当遗留 proxy_backup.json 所属进程已退出时，自动恢复系统原始代理。"""
     backup_path = data_dir / PROXY_BACKUP_FILENAME
     if not backup_path.is_file():
         return False
     try:
         safe_backup = reject_unsafe_path(backup_path, allow_missing=False).resolve()
-        saved = json.loads(safe_backup.read_text(encoding="utf-8"))
-        if isinstance(saved, dict):
-            _apply_windows_proxy_state(saved)
+        raw_obj = json.loads(safe_backup.read_text(encoding="utf-8"))
+        owner_pid, saved_state = _unwrap_proxy_backup_payload(raw_obj)
+        if owner_pid is not None and owner_pid != os.getpid() and _is_pid_alive(owner_pid):
+            logger.info(
+                "检测到另一活跃实例（PID=%d）正在使用本机代理，跳过启动代理恢复。",
+                owner_pid,
+            )
+            return False
+        if saved_state is not None:
+            _apply_windows_proxy_state(saved_state)
         safe_backup.unlink(missing_ok=True)
         logger.info("已自动恢复上次未正常关闭遗留的系统代理配置。")
         return True
@@ -766,16 +893,17 @@ def _open_upstream_tcp(
     upstream_proxy: tuple[str, int] | None,
     timeout: float = 12.0,
 ) -> socket.socket:
-    """建立到上游目标的 TCP 连接；若配置了链式 HTTP 上游代理则优先经由 CONNECT 隧道转发。"""
+    """建立到上游目标的 TCP 连接；配置了链式上游代理时经由 CONNECT 转发（失败不静默 Fail-Open）。"""
     if upstream_proxy is not None:
         phost, pport = upstream_proxy
         sock: socket.socket | None = None
+        formatted_host = f"[{target_host}]" if ":" in target_host else target_host
         try:
             sock = socket.create_connection((phost, pport), timeout=timeout)
             sock.settimeout(timeout)
             connect_req = (
-                f"CONNECT {target_host}:{target_port} HTTP/1.1\r\n"
-                f"Host: {target_host}:{target_port}\r\n"
+                f"CONNECT {formatted_host}:{target_port} HTTP/1.1\r\n"
+                f"Host: {formatted_host}:{target_port}\r\n"
                 "Proxy-Connection: keep-alive\r\n\r\n"
             ).encode("ascii")
             sock.sendall(connect_req)
@@ -796,11 +924,12 @@ def _open_upstream_tcp(
             if sock is not None:
                 with contextlib.suppress(Exception):
                     sock.close()
+            raise
     return socket.create_connection((target_host, target_port), timeout=timeout)
 
 
 class SystemProxyGuard:
-    """带磁盘快照兜底的 Windows 当前用户系统代理守护器（退出必还原）。"""
+    """带命名互斥锁、PID 归属检测与原子磁盘快照兜底的 Windows 系统代理守护器（退出必还原）。"""
 
     def __init__(self, data_dir: Path) -> None:
         self._backup_path = reject_unsafe_path(
@@ -808,10 +937,52 @@ class SystemProxyGuard:
         ).resolve()
         self._active = False
         self._saved_state: dict[str, Any] | None = None
+        self._mutex_handle: int | None = None
 
     @property
     def saved_state(self) -> dict[str, Any] | None:
         return self._saved_state
+
+    def _acquire_mutex(self) -> None:
+        if sys.platform != "win32" or self._mutex_handle is not None:
+            return
+        error_already_exists = 183
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(None, False, PROXY_GUARD_MUTEX_NAME)
+        last_err = ctypes.get_last_error()
+        if not handle:
+            raise ProxyCollectorError("无法创建系统代理互斥锁。")
+        if last_err == error_already_exists:
+            kernel32.CloseHandle(handle)
+            raise ProxyCollectorError(
+                "检测到另一个 SilverPalace-Toolkit 实例正在占用本机代理，请先停止该实例后再试。"
+            )
+        self._mutex_handle = int(handle)
+
+    def _release_mutex(self) -> None:
+        if sys.platform != "win32" or self._mutex_handle is None:
+            return
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        with contextlib.suppress(Exception):
+            kernel32.CloseHandle(self._mutex_handle)
+        self._mutex_handle = None
+
+    def _write_backup_atomically(self, saved: dict[str, Any]) -> None:
+        self._backup_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"owner_pid": os.getpid(), "state": saved}
+        tmp_path = self._backup_path.with_name(f".{self._backup_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._backup_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def enable(self, host: str, port: int) -> None:
         if sys.platform != "win32":
@@ -820,67 +991,262 @@ class SystemProxyGuard:
             return
         import winreg
 
-        saved = _read_windows_proxy_state()
-        self._saved_state = saved
-        self._backup_path.parent.mkdir(parents=True, exist_ok=True)
-        self._backup_path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        self._acquire_mutex()
+        try:
+            # 若存在遗留备份：属活跃其他进程则拒绝抢占；属已死进程则先复用其保存的原始系统代理
+            if self._backup_path.is_file():
+                try:
+                    raw_existing = json.loads(self._backup_path.read_text(encoding="utf-8"))
+                    owner_pid, stale_state = _unwrap_proxy_backup_payload(raw_existing)
+                except (OSError, json.JSONDecodeError):
+                    owner_pid, stale_state = None, None
+                if owner_pid is not None and owner_pid != os.getpid() and _is_pid_alive(owner_pid):
+                    raise ProxyCollectorError(
+                        f"另一运行实例（PID={owner_pid}）正在占用系统代理，已阻止覆盖您的原始网络设置。"
+                    )
+                saved = stale_state if stale_state is not None else _read_windows_proxy_state()
+            else:
+                saved = _read_windows_proxy_state()
 
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER, INET_REG_PATH, 0, winreg.KEY_SET_VALUE
-        ) as key:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
-            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, "localhost;127.*;<local>")
-        _refresh_wininet_proxy()
-        self._active = True
+            self._saved_state = saved
+            self._write_backup_atomically(saved)
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, INET_REG_PATH, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}")
+                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, "localhost;127.*;<local>")
+                # 临时暂停 PAC AutoConfigURL 防止分流冲突，退出时完整还原
+                with contextlib.suppress(FileNotFoundError):
+                    winreg.DeleteValue(key, "AutoConfigURL")
+            _refresh_wininet_proxy()
+            self._active = True
+        except Exception:
+            self._release_mutex()
+            raise
 
     def restore(self) -> None:
         if not self._active and not self._backup_path.is_file():
+            self._release_mutex()
             return
+        restored_ok = False
         try:
-            if self._saved_state is not None:
-                _apply_windows_proxy_state(self._saved_state)
-            elif self._backup_path.is_file():
+            state_to_apply: dict[str, Any] | None = self._saved_state
+            if state_to_apply is None and self._backup_path.is_file():
                 loaded = json.loads(self._backup_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    _apply_windows_proxy_state(loaded)
+                owner_pid, unwrapped = _unwrap_proxy_backup_payload(loaded)
+                if owner_pid is not None and owner_pid != os.getpid() and _is_pid_alive(owner_pid):
+                    return
+                state_to_apply = unwrapped
+            if state_to_apply is not None:
+                _apply_windows_proxy_state(state_to_apply)
+            restored_ok = True
+        except Exception as exc:
+            logger.warning("恢复系统代理失败（已保留备份文件以供下次启动自愈）：%s", exc)
         finally:
             self._active = False
-            self._saved_state = None
-            self._backup_path.unlink(missing_ok=True)
+            if restored_ok:
+                self._saved_state = None
+                self._backup_path.unlink(missing_ok=True)
+            self._release_mutex()
+
+
+def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | None:
+    """在 Windows 下经 iphlpapi.GetExtendedTcpTable 查询回环连接发起进程 PID（零 OpenProcess）。"""
+    if sys.platform != "win32":
+        return None
+    af_inet = 2
+    tcp_table_owner_pid_connections = 4
+
+    class _MibTcpRowOwnerPid(ctypes.Structure):
+        _fields_ = [
+            ("dwState", wintypes.DWORD),
+            ("dwLocalAddr", wintypes.DWORD),
+            ("dwLocalPort", wintypes.DWORD),
+            ("dwRemoteAddr", wintypes.DWORD),
+            ("dwRemotePort", wintypes.DWORD),
+            ("dwOwningPid", wintypes.DWORD),
+        ]
+
+    try:
+        iphlpapi = ctypes.windll.iphlpapi
+        size = wintypes.DWORD(0)
+        iphlpapi.GetExtendedTcpTable(
+            None, ctypes.byref(size), False, af_inet, tcp_table_owner_pid_connections, 0
+        )
+        if size.value <= 0:
+            return None
+        buf_size = int(size.value) + 4096
+        raw = (ctypes.c_byte * buf_size)()
+        size.value = buf_size
+        rc = int(
+            iphlpapi.GetExtendedTcpTable(
+                raw, ctypes.byref(size), False, af_inet, tcp_table_owner_pid_connections, 0
+            )
+        )
+        if rc != 0:
+            return None
+        count = int(ctypes.cast(raw, ctypes.POINTER(wintypes.DWORD)).contents.value)
+        rows = (_MibTcpRowOwnerPid * count).from_buffer(raw, ctypes.sizeof(wintypes.DWORD))
+        target_local_port = socket.htons(peer_port)
+        target_remote_port = socket.htons(server_port)
+        loopback_addr = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
+        for row in rows:
+            if (
+                int(row.dwLocalAddr) == loopback_addr
+                and int(row.dwRemoteAddr) == loopback_addr
+                and int(row.dwLocalPort) == target_local_port
+                and int(row.dwRemotePort) == target_remote_port
+            ):
+                return int(row.dwOwningPid)
+    except Exception:
+        return None
+    return None
+
+
+def _lookup_pid_user_sid_win32(pid: int) -> str | None:
+    """通过 wtsapi32.WTSEnumerateProcessesExW 读取指定 PID 的用户 SID（零 OpenProcess）。"""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+
+    class _WtsProcessInfoExW(ctypes.Structure):
+        _fields_ = [
+            ("SessionId", wintypes.DWORD),
+            ("ProcessId", wintypes.DWORD),
+            ("pProcessName", wintypes.LPWSTR),
+            ("pUserSid", ctypes.c_void_p),
+            ("NumberOfThreads", wintypes.DWORD),
+            ("HandleCount", wintypes.DWORD),
+            ("PagefileUsage", wintypes.DWORD),
+            ("PeakPagefileUsage", wintypes.DWORD),
+            ("WorkingSetSize", wintypes.DWORD),
+            ("PeakWorkingSetSize", wintypes.DWORD),
+            ("UserTime", wintypes.LARGE_INTEGER),
+            ("KernelTime", wintypes.LARGE_INTEGER),
+        ]
+
+    try:
+        wts = ctypes.windll.wtsapi32
+        adv = ctypes.windll.advapi32
+        kernel32 = ctypes.windll.kernel32
+        wts.WTSEnumerateProcessesExW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        wts.WTSEnumerateProcessesExW.restype = wintypes.BOOL
+        wts.WTSFreeMemoryExW.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        wts.WTSFreeMemoryExW.restype = wintypes.BOOL
+        adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        adv.ConvertSidToStringSidW.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        level = wintypes.DWORD(1)
+        p_info = ctypes.c_void_p(0)
+        p_cnt = wintypes.DWORD(0)
+        # WTS_CURRENT_SESSION = 0xFFFFFFFE
+        ok = bool(
+            wts.WTSEnumerateProcessesExW(
+                0, ctypes.byref(level), 0xFFFFFFFE, ctypes.byref(p_info), ctypes.byref(p_cnt)
+            )
+        )
+        if not ok or not p_info.value:
+            return None
+        try:
+            arr = ctypes.cast(p_info, ctypes.POINTER(_WtsProcessInfoExW))
+            for idx in range(int(p_cnt.value)):
+                item = arr[idx]
+                if int(item.ProcessId) == pid and item.pUserSid:
+                    sid_ptr = wintypes.LPWSTR()
+                    if adv.ConvertSidToStringSidW(item.pUserSid, ctypes.byref(sid_ptr)):
+                        try:
+                            return str(sid_ptr.value) if sid_ptr.value else None
+                        finally:
+                            kernel32.LocalFree(sid_ptr)
+                    return None
+        finally:
+            wts.WTSFreeMemoryExW(1, p_info, p_cnt.value)
+    except Exception:
+        return None
+    return None
+
+
+def _verify_same_user_loopback_peer(
+    peer_ip: str,
+    peer_port: int,
+    server_port: int,
+    expected_sid: str | None,
+) -> bool:
+    """A2：仅放行来自 127.0.0.1 且归属当前 Windows 用户 SID 的本机连接，阻断跨用户共享代理。"""
+    if peer_ip != "127.0.0.1":
+        return False
+    if sys.platform != "win32" or not expected_sid:
+        return True
+    peer_pid = _lookup_loopback_peer_pid_win32(peer_port, server_port)
+    if peer_pid is None:
+        return False
+    peer_sid = _lookup_pid_user_sid_win32(peer_pid)
+    return peer_sid is not None and peer_sid == expected_sid
 
 
 class ProxyCAManager:
-    """按机本地随机生成并管理私有代理 CA（绝不内置共享私钥，仅向当前用户根证书库注册）。"""
+    """会话级临时代理 CA（A1）：私钥纯内存驻留不落盘、4 小时有效、NameConstraints 严格限域。"""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        permitted_hosts: Sequence[str] = _DEFAULT_CA_PERMITTED_HOSTS,
+    ) -> None:
         self.ca_dir = reject_unsafe_path(data_dir / "proxy_ca", allow_missing=True).resolve()
         self.ca_cer_path = self.ca_dir / "silverpalace_proxy_ca.cer"
         self.ca_pem_path = self.ca_dir / "silverpalace_proxy_ca.pem"
         self.ca_key_path = self.ca_dir / "silverpalace_proxy_ca.key"
+        self.ca_key_dpapi_path = self.ca_dir / "silverpalace_proxy_ca.key.dpapi"
+        norm_hosts = sorted({h.strip().lower() for h in permitted_hosts if h.strip()})
+        self._permitted_hosts: tuple[str, ...] = tuple(norm_hosts or _DEFAULT_CA_PERMITTED_HOSTS)
+        self._ephemeral_ca: tuple[x509.Certificate, rsa.RSAPrivateKey, str] | None = None
+
+    def _cert_matches_name_constraints(self, cert: x509.Certificate) -> bool:
+        try:
+            nc = cert.extensions.get_extension_for_class(x509.NameConstraints)
+        except x509.ExtensionNotFound:
+            return False
+        if not nc.critical or not nc.value.permitted_subtrees:
+            return False
+        permitted_dns = {
+            sub.value.lower()
+            for sub in nc.value.permitted_subtrees
+            if isinstance(sub, x509.DNSName)
+        }
+        return set(self._permitted_hosts).issubset(permitted_dns)
+
+    def _purge_legacy_ca_key_files(self) -> None:
+        """清除任何旧版本残留的磁盘 CA 私钥文件（含明文 .key 与旧版 .key.dpapi）。"""
+        for path in (self.ca_key_path, self.ca_key_dpapi_path):
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
 
     def ensure_ca(self) -> tuple[x509.Certificate, rsa.RSAPrivateKey, str]:
-        """加载或首次生成本机独占的本地代理 CA 证书与私钥，返回 (cert, key, sha1_thumbprint)。"""
+        """在内存中生成或复用当前会话的 4 小时短期 CA（私钥永不写盘，仅写出公钥 .cer 供注册）。"""
         self.ca_dir.mkdir(parents=True, exist_ok=True)
-        if self.ca_pem_path.is_file() and self.ca_key_path.is_file():
-            try:
-                cert = x509.load_pem_x509_certificate(self.ca_pem_path.read_bytes())
-                key_obj = serialization.load_pem_private_key(
-                    self.ca_key_path.read_bytes(), password=None
-                )
-                now = datetime.datetime.now(datetime.UTC)
-                if isinstance(key_obj, rsa.RSAPrivateKey) and cert.not_valid_after_utc > now:
-                    der = cert.public_bytes(serialization.Encoding.DER)
-                    if not self.ca_cer_path.is_file():
-                        self.ca_cer_path.write_bytes(der)
-                    thumb = hashlib.sha1(der).hexdigest()  # noqa: S324
-                    return cert, key_obj, thumb
-            except Exception:
-                logger.warning("现有本地代理 CA 损坏或过期，将重新生成。")
+        self._purge_legacy_ca_key_files()
 
         now = datetime.datetime.now(datetime.UTC)
+        if self._ephemeral_ca is not None:
+            cert, key_obj, thumb = self._ephemeral_ca
+            if cert.not_valid_after_utc > now and self._cert_matches_name_constraints(cert):
+                if not self.ca_cer_path.is_file():
+                    self.ca_cer_path.write_bytes(cert.public_bytes(serialization.Encoding.DER))
+                return cert, key_obj, thumb
+
         ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CA_COMMON_NAME)])
+        permitted_subtrees = [x509.DNSName(h) for h in self._permitted_hosts]
         ca_cert = (
             x509.CertificateBuilder()
             .subject_name(subject)
@@ -888,8 +1254,12 @@ class ProxyCAManager:
             .public_key(ca_key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(days=365))
+            .not_valid_after(now + datetime.timedelta(hours=CA_VALIDITY_HOURS))
             .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.NameConstraints(permitted_subtrees=permitted_subtrees, excluded_subtrees=None),
+                critical=True,
+            )
             .add_extension(
                 x509.KeyUsage(
                     digital_signature=True,
@@ -909,18 +1279,12 @@ class ProxyCAManager:
         der = ca_cert.public_bytes(serialization.Encoding.DER)
         self.ca_cer_path.write_bytes(der)
         self.ca_pem_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-        self.ca_key_path.write_bytes(
-            ca_key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.TraditionalOpenSSL,
-                serialization.NoEncryption(),
-            )
-        )
         thumb = hashlib.sha1(der).hexdigest()  # noqa: S324
+        self._ephemeral_ca = (ca_cert, ca_key, thumb)
         return ca_cert, ca_key, thumb
 
     def build_leaf_cert_files(self, hostname: str) -> tuple[Path, Path]:
-        """为白名单内的目标主机签发临时叶子证书（SAN 精确锁定单域名）。"""
+        """为白名单内的目标主机签发 2 小时短期叶子证书（SAN 锁定单域名，载入内存后立即销毁）。"""
         ca_cert, ca_key, _ = self.ensure_ca()
         safe_name = re.sub(r"[^A-Za-z0-9.-]+", "_", hostname.lower())
         leaf_pem = self.ca_dir / f"leaf_{safe_name}.pem"
@@ -936,7 +1300,7 @@ class ProxyCAManager:
             .public_key(leaf_key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(days=30))
+            .not_valid_after(now + datetime.timedelta(hours=LEAF_VALIDITY_HOURS))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False)
             .add_extension(
@@ -958,25 +1322,62 @@ class ProxyCAManager:
         )
         return leaf_pem, leaf_key_path
 
+    def cleanup_leaf_files(self) -> None:
+        """清除所有会话期临时叶子证书与私钥，最小化落盘暴露面。"""
+        if not self.ca_dir.is_dir():
+            return
+        for child in self.ca_dir.glob("leaf_*"):
+            if child.is_file():
+                with contextlib.suppress(OSError):
+                    child.unlink(missing_ok=True)
+
+    def discard_ephemeral_ca(self) -> None:
+        """立即销毁内存中的临时 CA 私钥并清理本地 CA 公钥与任何旧版残留私钥文件。"""
+        self._ephemeral_ca = None
+        self.cleanup_leaf_files()
+        self._purge_legacy_ca_key_files()
+        for path in (self.ca_cer_path, self.ca_pem_path):
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
     @staticmethod
     def _certutil_exe() -> str:
-        system_root = os.environ.get("SystemRoot") or r"C:\Windows"
-        candidate = Path(system_root) / "System32" / "certutil.exe"
-        return str(candidate)
+        # A3：通过 kernel32.GetSystemDirectoryW 定位可信 System32\certutil.exe，不信任 %SystemRoot%
+        return str(get_windows_system32_dir() / "certutil.exe")
+
+    def has_any_installed_ca_current_user(self) -> bool:
+        """静默探测当前用户根证书库是否存在本工具的代理 CA（零弹窗）。"""
+        if sys.platform != "win32":
+            return False
+        proc = subprocess.run(  # noqa: S603
+            [self._certutil_exe(), "-user", "-verifystore", "Root", CA_COMMON_NAME],
+            capture_output=True,
+            check=False,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
+        )
+        return proc.returncode == 0
 
     def is_ca_trusted_current_user(self) -> bool:
-        if sys.platform != "win32" or not self.ca_cer_path.is_file():
+        if sys.platform != "win32":
             return False
-        _, _, thumb = self.ensure_ca()
+        if self._ephemeral_ca is not None:
+            thumb = self._ephemeral_ca[2]
+        elif self.ca_cer_path.is_file():
+            thumb = hashlib.sha1(self.ca_cer_path.read_bytes()).hexdigest()  # noqa: S324
+        else:
+            return False
         proc = subprocess.run(  # noqa: S603
             [self._certutil_exe(), "-user", "-verifystore", "Root", thumb],
             capture_output=True,
             check=False,
+            timeout=15,
+            creationflags=_CREATE_NO_WINDOW,
         )
         return proc.returncode == 0
 
     def install_ca_current_user(self) -> None:
-        """向当前用户受信任根证书颁发机构注册本机 CA（无需管理员权限，会弹出系统确认框）。"""
+        """向当前用户受信任根证书颁发机构注册本会话临时 CA（无需管理员权限，会弹出系统确认框）。"""
         if sys.platform != "win32":
             return
         self.ensure_ca()
@@ -986,6 +1387,8 @@ class ProxyCAManager:
             [self._certutil_exe(), "-user", "-addstore", "Root", str(self.ca_cer_path)],
             capture_output=True,
             check=False,
+            timeout=60,
+            creationflags=_CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
             raise ProxyCollectorError(
@@ -993,52 +1396,139 @@ class ProxyCAManager:
             )
 
     def uninstall_ca_current_user(self, *, remove_files: bool = True) -> bool:
-        """从当前用户根证书库卸载本机代理 CA，并可选清除本地证书文件。"""
+        """从当前用户根库卸载全部同名本机代理 CA，并清除本地证书/私钥（保留 proxy_backup）。"""
         removed = False
-        if sys.platform == "win32":
+        if sys.platform == "win32" and self.has_any_installed_ca_current_user():
             certutil = self._certutil_exe()
-            if self.ca_cer_path.is_file():
-                thumb = hashlib.sha1(self.ca_cer_path.read_bytes()).hexdigest()  # noqa: S324
-                proc = subprocess.run(  # noqa: S603
-                    [certutil, "-user", "-delstore", "Root", thumb],
-                    capture_output=True,
-                    check=False,
-                )
-                removed = proc.returncode == 0
-            else:
-                proc = subprocess.run(  # noqa: S603
-                    [certutil, "-user", "-delstore", "Root", CA_COMMON_NAME],
-                    capture_output=True,
-                    check=False,
-                )
-                removed = proc.returncode == 0
+            proc_cn = subprocess.run(  # noqa: S603
+                [certutil, "-user", "-delstore", "Root", CA_COMMON_NAME],
+                capture_output=True,
+                check=False,
+                timeout=30,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            removed = proc_cn.returncode == 0
 
-        if remove_files and self.ca_dir.is_dir():
-            for child in self.ca_dir.iterdir():
-                if child.is_file():
-                    child.unlink(missing_ok=True)
+        if remove_files:
+            self.discard_ephemeral_ca()
+        else:
+            self._ephemeral_ca = None
         return removed
 
 
 # ---------------------------------------------------------------------------
 # Selective Localhost HTTPS Proxy Session
 # ---------------------------------------------------------------------------
-def _read_http_message(sock: socket.socket) -> tuple[bytes, dict[str, str], bytes] | None:
+def _parse_connect_host_port(target: str) -> tuple[str, int] | None:
+    """安全解析 CONNECT 目标（兼容 IPv4、域名与 IPv6 字面量如 [::1]:443）。"""
+    cleaned = target.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("["):
+        end_bracket = cleaned.find("]")
+        if end_bracket <= 1:
+            return None
+        host = cleaned[1:end_bracket]
+        rest = cleaned[end_bracket + 1 :]
+        if rest and not rest.startswith(":"):
+            return None
+        port_s = rest[1:] if rest.startswith(":") else "443"
+    else:
+        host, sep, port_s = cleaned.rpartition(":")
+        if not sep:
+            host, port_s = cleaned, "443"
+    if not host or any(ch.isspace() for ch in host):
+        return None
+    try:
+        port = int(port_s)
+    except ValueError:
+        return None
+    if not (1 <= port <= 65_535):
+        return None
+    return host, port
+
+
+def _safe_decompress_body(
+    body: bytes,
+    encoding: str,
+    *,
+    max_bytes: int = MAX_PROXY_DECOMPRESSED_BYTES,
+) -> bytes:
+    """有界解压 gzip / deflate 响应体，杜绝百 KB 级压缩炸弹导致 OOM。"""
+    enc = encoding.strip().lower()
+    if enc not in ("gzip", "deflate"):
+        return body
+    wbits = (16 + zlib.MAX_WBITS) if enc == "gzip" else zlib.MAX_WBITS
+    try:
+        decomp = zlib.decompressobj(wbits)
+        out = decomp.decompress(body, max_bytes + 1)
+        if len(out) > max_bytes or decomp.unconsumed_tail:
+            logger.warning("已拦截疑似 gzip/deflate 解压炸弹（超出 %d 字节上限）。", max_bytes)
+            return b""
+        tail = decomp.flush(max_bytes - len(out) + 1)
+        if len(out) + len(tail) > max_bytes:
+            return b""
+        return out + tail
+    except (zlib.error, OSError, EOFError):
+        return body
+
+
+def _read_http_message(
+    sock: socket.socket,
+    *,
+    is_response: bool = False,
+    request_method: str = "",
+    max_body_bytes: int = MAX_PROXY_HTTP_BODY_BYTES,
+) -> tuple[bytes, dict[str, str], bytes] | None:
+    """带完整字节上限、分块边界与 HEAD/204/304/EOF 处理的安全 HTTP/1.1 报文读取器。"""
     buf = b""
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(8192)
         if not chunk:
             return None
         buf += chunk
-        if len(buf) > 256 * 1024:
+        if len(buf) > MAX_PROXY_HTTP_HEADER_BYTES:
             return None
     head, rest = buf.split(b"\r\n\r\n", 1)
     lines = head.split(b"\r\n")
+    if not lines:
+        return None
+
     headers: dict[str, str] = {}
+    content_lengths: list[int] = []
     for line in lines[1:]:
-        if b":" in line:
-            k, v = line.split(b":", 1)
-            headers[k.decode("latin1").strip().lower()] = v.decode("latin1").strip()
+        if b":" not in line:
+            continue
+        k, v = line.split(b":", 1)
+        key_low = k.decode("latin1").strip().lower()
+        val_str = v.decode("latin1").strip()
+        if key_low == "content-length":
+            try:
+                parsed_cl = int(val_str)
+            except ValueError:
+                return None
+            if parsed_cl < 0 or parsed_cl > max_body_bytes:
+                return None
+            content_lengths.append(parsed_cl)
+        headers[key_low] = val_str
+
+    # 拒绝多个冲突 Content-Length（防 HTTP 走私）
+    if len(set(content_lengths)) > 1:
+        return None
+
+    # 对 HEAD 或 1xx / 204 / 304 响应无正文，直接返回避免挂死
+    if is_response:
+        first_parts = lines[0].decode("latin1", "ignore").split(" ")
+        try:
+            status_num = int(first_parts[1]) if len(first_parts) >= 2 else 200
+        except ValueError:
+            status_num = 200
+        if (
+            request_method.upper() == "HEAD"
+            or (100 <= status_num < 200)
+            or status_num in (204, 304)
+        ):
+            return head, headers, b""
 
     body = rest
     if "transfer-encoding" in headers and "chunked" in headers["transfer-encoding"].lower():
@@ -1046,51 +1536,100 @@ def _read_http_message(sock: socket.socket) -> tuple[bytes, dict[str, str], byte
         decoded = bytearray()
         while True:
             while b"\r\n" not in raw_chunked:
+                if len(raw_chunked) > 4096:
+                    return None
                 c = sock.recv(8192)
                 if not c:
-                    break
+                    return None
                 raw_chunked += c
-            if b"\r\n" not in raw_chunked:
-                break
             sz_line, raw_chunked = raw_chunked.split(b"\r\n", 1)
-            sz = int(sz_line.split(b";", 1)[0].strip() or b"0", 16)
+            sz_token = sz_line.split(b";", 1)[0].strip()
+            if not sz_token or len(sz_token) > 16:
+                return None
+            try:
+                sz = int(sz_token, 16)
+            except ValueError:
+                return None
+            if sz < 0 or len(decoded) + sz > max_body_bytes:
+                return None
             if sz == 0:
                 while b"\r\n" not in raw_chunked:
+                    if len(raw_chunked) > 16_384:
+                        return None
                     c = sock.recv(4096)
                     if not c:
                         break
                     raw_chunked += c
                 break
             while len(raw_chunked) < sz + 2:
-                c = sock.recv(8192)
+                c = sock.recv(min(16_384, sz + 2 - len(raw_chunked)))
                 if not c:
-                    break
+                    return None
                 raw_chunked += c
             decoded.extend(raw_chunked[:sz])
             raw_chunked = raw_chunked[sz + 2 :]
         body = bytes(decoded)
-    elif "content-length" in headers:
-        cl = int(headers["content-length"])
-        while len(body) < cl:
-            c = sock.recv(min(16384, cl - len(body)))
+    elif content_lengths:
+        cl = content_lengths[0]
+        if len(body) > cl:
+            body = body[:cl]
+        else:
+            chunks = [body]
+            total = len(body)
+            while total < cl:
+                c = sock.recv(min(16_384, cl - total))
+                if not c:
+                    break
+                chunks.append(c)
+                total += len(c)
+            body = b"".join(chunks)[:cl]
+    elif is_response:
+        # Close-delimited HTTP/1.1 响应：读至上游 EOF（带硬字节上限防 OOM）
+        chunks = [body]
+        total = len(body)
+        if total > max_body_bytes:
+            return None
+        while True:
+            c = sock.recv(16_384)
             if not c:
                 break
-            body += c
-        body = body[:cl]
+            total += len(c)
+            if total > max_body_bytes:
+                return None
+            chunks.append(c)
+        body = b"".join(chunks)
     return head, headers, body
 
 
-def _blind_tcp_tunnel(a: socket.socket, b: socket.socket) -> None:
+def _blind_tcp_tunnel(
+    a: socket.socket,
+    b: socket.socket,
+    *,
+    stop_event: threading.Event | None = None,
+    idle_timeout_s: float = _PROXY_TUNNEL_IDLE_TIMEOUT_S,
+) -> None:
+    """双向 TCP 盲透传：支持 TCP 半关闭（SHUT_WR）与合理空闲超时，及时响应停止事件。"""
+    open_readers: list[socket.socket] = [a, b]
+    last_activity = time.monotonic()
     try:
-        while True:
-            ready, _, _ = select.select([a, b], [], [], 15.0)
-            if not ready:
+        while open_readers:
+            if stop_event is not None and stop_event.is_set():
                 break
+            if (time.monotonic() - last_activity) > idle_timeout_s:
+                break
+            ready, _, _ = select.select(open_readers, [], [], 1.0)
+            if not ready:
+                continue
+            last_activity = time.monotonic()
             for sock in ready:
-                data = sock.recv(16384)
+                peer = b if sock is a else a
+                data = sock.recv(16_384)
                 if not data:
-                    return
-                (b if sock is a else a).sendall(data)
+                    open_readers.remove(sock)
+                    with contextlib.suppress(OSError):
+                        peer.shutdown(socket.SHUT_WR)
+                    continue
+                peer.sendall(data)
     except OSError:
         pass
 
@@ -1106,18 +1645,29 @@ class SilverPalaceProxySession:
         items_config: ItemsConfig | None = None,
         on_snapshot: Callable[[ProxyCaptureSnapshot], None] | None = None,
         configure_system_proxy: bool = True,
+        auto_uninstall_ca_on_stop: bool | None = None,
+        enforce_same_user_peer: bool = True,
     ) -> None:
         self._data_dir = data_dir
         self._api_profile = api_profile
         self._items_config = items_config
         self._on_snapshot = on_snapshot
         self._configure_system_proxy = configure_system_proxy
+        self._auto_uninstall_ca_on_stop = (
+            configure_system_proxy
+            if auto_uninstall_ca_on_stop is None
+            else auto_uninstall_ca_on_stop
+        )
+        self._enforce_same_user_peer = enforce_same_user_peer
+        self._owner_user_sid: str | None = None
 
         self._allowed_hosts: frozenset[str] = frozenset(
             h.lower() for h in api_profile.allowed_hosts if h.strip()
         )
-        self._ca_manager = ProxyCAManager(data_dir)
+        self._ca_manager = ProxyCAManager(data_dir, permitted_hosts=sorted(self._allowed_hosts))
         self._proxy_guard = SystemProxyGuard(data_dir)
+        self._client_semaphore = threading.BoundedSemaphore(MAX_PROXY_CONCURRENT_CLIENTS)
+        self._atexit_registered = False
 
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -1132,6 +1682,8 @@ class SilverPalaceProxySession:
         self._upstream_proxy: tuple[str, int] | None = None
         self._batches: dict[tuple[str, str, str], CapturedPoolBatch] = {}
         self._fetch_threads: list[threading.Thread] = []
+        self._seen_token_hashes: set[str] = set()
+        self._total_fetch_tasks: int = 0
         self._last_role_id: str = ""
         self._status_message: str = "代理未启动"
 
@@ -1143,15 +1695,22 @@ class SilverPalaceProxySession:
         if not self._allowed_hosts:
             raise ProxyCollectorError("api_profile.json 未配置任何官方白名单域名。")
 
+        if self._enforce_same_user_peer and sys.platform == "win32":
+            self._owner_user_sid = _lookup_pid_user_sid_win32(os.getpid())
+
         if self._configure_system_proxy and sys.platform == "win32":
             self._ca_manager.install_ca_current_user()
 
         self._ssl_contexts.clear()
-        for host in sorted(self._allowed_hosts):
-            leaf_pem, leaf_key = self._ca_manager.build_leaf_cert_files(host)
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(certfile=str(leaf_pem), keyfile=str(leaf_key))
-            self._ssl_contexts[host] = ctx
+        try:
+            for host in sorted(self._allowed_hosts):
+                leaf_pem, leaf_key = self._ca_manager.build_leaf_cert_files(host)
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=str(leaf_pem), keyfile=str(leaf_key))
+                self._ssl_contexts[host] = ctx
+        finally:
+            # A1：叶子证书载入 OpenSSL 内存后立即销毁磁盘临时文件，实现会话期间私钥零落盘
+            self._ca_manager.cleanup_leaf_files()
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1171,6 +1730,7 @@ class SilverPalaceProxySession:
                 own_port=self._listening_port,
             )
             atexit.register(self._proxy_guard.restore)
+            self._atexit_registered = True
 
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
@@ -1201,6 +1761,9 @@ class SilverPalaceProxySession:
             self._fetch_cancel_event.set()
         if self._configure_system_proxy:
             self._proxy_guard.restore()
+            if self._atexit_registered:
+                atexit.unregister(self._proxy_guard.restore)
+                self._atexit_registered = False
         if self._server_sock is not None:
             with contextlib.suppress(OSError):
                 self._server_sock.close()
@@ -1215,6 +1778,14 @@ class SilverPalaceProxySession:
             if th.is_alive():
                 rem = max(0.05, deadline - time.monotonic())
                 th.join(timeout=rem)
+
+        # A1：会话结束即刻清空内存 TLS 上下文、销毁临时 CA 私钥并自动从用户根库卸载临时 CA
+        self._ssl_contexts.clear()
+        if self._auto_uninstall_ca_on_stop and sys.platform == "win32":
+            with contextlib.suppress(Exception):
+                self._ca_manager.uninstall_ca_current_user(remove_files=True)
+        else:
+            self._ca_manager.discard_ephemeral_ca()
 
         with self._lock:
             return list(self._batches.values())
@@ -1250,11 +1821,23 @@ class SilverPalaceProxySession:
             return
         while not self._stop_event.is_set():
             try:
-                client_sock, _ = srv.accept()
+                client_sock, peer_addr = srv.accept()
             except TimeoutError:
                 continue
             except OSError:
                 break
+            peer_ip, peer_port = str(peer_addr[0]), int(peer_addr[1])
+            if self._enforce_same_user_peer and not _verify_same_user_loopback_peer(
+                peer_ip, peer_port, self._listening_port, self._owner_user_sid
+            ):
+                logger.warning("已拒绝非同用户回环代理连接：%s:%d", peer_ip, peer_port)
+                with contextlib.suppress(OSError):
+                    client_sock.close()
+                continue
+            if not self._client_semaphore.acquire(blocking=False):
+                with contextlib.suppress(OSError):
+                    client_sock.close()
+                continue
             threading.Thread(
                 target=self._handle_client,
                 args=(client_sock,),
@@ -1279,9 +1862,13 @@ class SilverPalaceProxySession:
                 return
             method, target = parts[0].upper(), parts[1]
             if method == "CONNECT":
-                host, _, port_s = target.partition(":")
-                port = int(port_s or "443")
+                parsed_hp = _parse_connect_host_port(target)
+                if parsed_hp is None:
+                    return
+                host, port = parsed_hp
                 host_lower = host.lower()
+                if host_lower in ("127.0.0.1", "localhost", "::1") and port == self._listening_port:
+                    return
                 if host_lower in self._allowed_hosts and port == 443:
                     self._handle_allowlisted_mitm(client_sock, host_lower)
                     return
@@ -1290,28 +1877,37 @@ class SilverPalaceProxySession:
                 )
                 try:
                     client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    _blind_tcp_tunnel(client_sock, up)
+                    _blind_tcp_tunnel(client_sock, up, stop_event=self._stop_event)
                 finally:
                     up.close()
             else:
-                sp = urlsplit(target)
-                host = sp.hostname or ""
-                port = sp.port or 80
-                if not host:
+                try:
+                    sp = urlsplit(target)
+                    host = (sp.hostname or "").strip()
+                    port = int(sp.port) if sp.port is not None else 80
+                except ValueError:
+                    return
+                if not host or not (1 <= port <= 65535):
+                    return
+                if (
+                    host.lower() in ("127.0.0.1", "localhost", "::1")
+                    and port == self._listening_port
+                ):
                     return
                 up = _open_upstream_tcp(
                     host, port, upstream_proxy=self._upstream_proxy, timeout=10.0
                 )
                 try:
                     up.sendall(buf)
-                    _blind_tcp_tunnel(client_sock, up)
+                    _blind_tcp_tunnel(client_sock, up, stop_event=self._stop_event)
                 finally:
                     up.close()
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
             with contextlib.suppress(OSError):
                 client_sock.close()
+            self._client_semaphore.release()
 
     def _handle_allowlisted_mitm(self, client_sock: socket.socket, host: str) -> None:
         ssl_ctx = self._ssl_contexts.get(host)
@@ -1326,36 +1922,54 @@ class SilverPalaceProxySession:
         tls_client.settimeout(15.0)
         try:
             while not self._stop_event.is_set():
-                req = _read_http_message(tls_client)
+                req = _read_http_message(tls_client, is_response=False)
                 if req is None:
                     break
                 req_head, _req_hdrs, req_body = req
                 first_line = req_head.split(b"\r\n", 1)[0].decode("latin1", "ignore")
                 parts = first_line.split(" ")
+                req_method = parts[0].upper() if parts else "GET"
                 target_path = parts[1] if len(parts) >= 2 else "/"
                 sp = urlsplit(target_path)
 
                 raw_up = _open_upstream_tcp(
                     host, 443, upstream_proxy=self._upstream_proxy, timeout=15.0
                 )
-                tls_up = self._client_ssl_ctx.wrap_socket(raw_up, server_hostname=host)
-                tls_up.settimeout(15.0)
+                tls_up: ssl.SSLSocket | None = None
                 try:
+                    tls_up = self._client_ssl_ctx.wrap_socket(raw_up, server_hostname=host)
+                    tls_up.settimeout(15.0)
                     out_lines = [req_head.split(b"\r\n", 1)[0]]
                     for line in req_head.split(b"\r\n")[1:]:
                         low = line.lower()
                         if low.startswith(
-                            (b"proxy-connection:", b"connection:", b"accept-encoding:")
+                            (
+                                b"proxy-connection:",
+                                b"connection:",
+                                b"accept-encoding:",
+                                b"transfer-encoding:",
+                                b"content-length:",
+                            )
                         ):
                             continue
                         out_lines.append(line)
+                    if req_body or req_method in ("POST", "PUT", "PATCH"):
+                        out_lines.append(f"Content-Length: {len(req_body)}".encode("ascii"))
                     out_lines.append(b"Accept-Encoding: gzip, identity")
                     out_lines.append(b"Connection: close")
                     tls_up.sendall(b"\r\n".join(out_lines) + b"\r\n\r\n" + req_body)
-                    resp = _read_http_message(tls_up)
+                    resp = _read_http_message(
+                        tls_up,
+                        is_response=True,
+                        request_method=req_method,
+                    )
                 finally:
-                    with contextlib.suppress(OSError):
-                        tls_up.close()
+                    if tls_up is not None:
+                        with contextlib.suppress(OSError):
+                            tls_up.close()
+                    else:
+                        with contextlib.suppress(OSError):
+                            raw_up.close()
 
                 if resp is None:
                     break
@@ -1388,14 +2002,8 @@ class SilverPalaceProxySession:
         resp_hdrs: dict[str, str],
         resp_body: bytes,
     ) -> None:
-        plain = resp_body
         ce = resp_hdrs.get("content-encoding", "").lower()
-        if ce == "gzip":
-            with contextlib.suppress(OSError, EOFError):
-                plain = gzip.decompress(resp_body)
-        elif ce == "deflate":
-            with contextlib.suppress(zlib.error):
-                plain = zlib.decompress(resp_body)
+        plain = _safe_decompress_body(resp_body, ce)
 
         html_text = plain.decode("utf-8", errors="ignore")
         token_m = _TOKEN_HTML_RE.search(html_text)
@@ -1419,6 +2027,7 @@ class SilverPalaceProxySession:
             offset_sec = 28800
         server_tz = timeoffset_seconds_to_iana_tz(offset_sec)
 
+        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
         worker = threading.Thread(
             target=self._fetch_pool_in_background,
             args=(host, list_path, access_token, role_id, region, server_tag, server_tz, pool_id),
@@ -1427,6 +2036,18 @@ class SilverPalaceProxySession:
         with self._lock:
             if role_id:
                 self._last_role_id = role_id
+            # A3：去重相同 Token、清理已结束线程对象并强制单会话任务数上限，防止内存与线程无限增长
+            self._fetch_threads = [t for t in self._fetch_threads if t.is_alive()]
+            if token_digest in self._seen_token_hashes:
+                return
+            if self._total_fetch_tasks >= MAX_PROXY_SESSION_FETCH_TASKS:
+                logger.warning(
+                    "单次代理会话捕获任务数已达安全上限（%d），跳过额外拉取。",
+                    MAX_PROXY_SESSION_FETCH_TASKS,
+                )
+                return
+            self._seen_token_hashes.add(token_digest)
+            self._total_fetch_tasks += 1
             self._fetch_threads.append(worker)
         worker.start()
 
@@ -1473,6 +2094,9 @@ class SilverPalaceProxySession:
                         f"{srv_prefix}「{pool_label}」{msg}"
                     ),
                 )
+                # 严禁在拉取被取消后继续解析提交半截分页数据
+                if self._fetch_cancel_event.is_set():
+                    return
                 pool_type, display_name, parsed_records = parse_silver_palace_gacha_rows(
                     raw_rows,
                     pool_id=pool_id,
@@ -1494,7 +2118,10 @@ class SilverPalaceProxySession:
                 batch_key = (batch.region, batch.role_id, batch.pool_id or batch.pool_type)
                 with self._lock:
                     existing = self._batches.get(batch_key)
-                    if existing is None or batch.records or not existing.records:
+                    if existing is not None:
+                        if batch.records or not existing.records:
+                            self._batches[batch_key] = batch
+                    elif len(self._batches) < MAX_PROXY_CAPTURED_BATCHES:
                         self._batches[batch_key] = batch
                 self._emit_snapshot(
                     f"{srv_prefix}已完成「{display_name}」拉取：{len(parsed_records)} 条记录"

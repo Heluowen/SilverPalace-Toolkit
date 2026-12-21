@@ -1,4 +1,4 @@
-"""httpx 破幕记录分页采集器（默认关闭，具备 HTTPS 白名单、重定向重检、限流与早停，P2-SEC-03）。"""
+"""httpx 破幕记录分页采集器（用户主动触发，具备 HTTPS 白名单、重定向重检、限流与早停）。"""
 
 from __future__ import annotations
 
@@ -398,32 +398,37 @@ class HttpGachaCollector(BaseCollector):
                 if matched is not None:
                     mapped_id = matched.item_id
                     item_type = matched.item_type
-                mapping_ver = self._items_config.schema_version
+                mapping_ver = self._items_config.content_hash
 
             # 精简单条脱敏负载（严禁包含授权参数）
             clean_entry = redact_sensitive_mapping(
                 entry, extra_keys=self._profile.url_extraction.redact_query_keys
             )
 
-            parsed_records.append(
-                GachaRecordInput(
-                    remote_id=remote_id,
-                    pool_type=effective_pool,
-                    item_id=mapped_id,
-                    raw_item_id=raw_item_id,
-                    item_name=item_name,
-                    item_type=item_type,
-                    rarity=rarity,
-                    pulled_at=pulled_utc,
-                    source_order=source_order,
-                    seq_in_batch=idx,
-                    source_batch_id=batch_id,
-                    source_row_index=idx,
-                    mapping_version=mapping_ver,
-                    source=self._source,
-                    raw_payload=clean_entry if isinstance(clean_entry, dict) else None,
+            try:
+                parsed_records.append(
+                    GachaRecordInput(
+                        remote_id=remote_id,
+                        pool_type=effective_pool,
+                        item_id=mapped_id,
+                        raw_item_id=raw_item_id,
+                        item_name=item_name,
+                        item_type=item_type,
+                        rarity=rarity,
+                        pulled_at=pulled_utc,
+                        source_order=source_order,
+                        seq_in_batch=idx,
+                        source_batch_id=batch_id,
+                        source_row_index=idx,
+                        mapping_version=mapping_ver,
+                        source=self._source,
+                        raw_payload=clean_entry if isinstance(clean_entry, dict) else None,
+                    )
                 )
-            )
+            except Exception as exc:
+                raise HttpCollectorError(
+                    f"解析第 {idx + 1} 条记录字段失败：{self._redact(str(exc))}"
+                ) from exc
         return parsed_records
 
     def _is_known_record(self, rec: GachaRecordInput) -> bool:
@@ -597,11 +602,31 @@ class HttpGachaCollector(BaseCollector):
                     seen_remote_ids_in_pool.update(page_remotes)
                     seen_page_signatures.add(page_sig)
 
-                    # 增量早停检测：保留本页未见过的新记录；若命中本地已有记录，则完成本页后停止翻页
+                    # 增量早停检测：按页内正序同秒编号计算候选哈希（消除倒序索引算哈希不命中问题）
+                    chrono_seq_map: dict[int, int] = {}
+                    if self._existing_hashes and self._uid:
+                        chrono_indices = (
+                            list(reversed(range(len(page_records))))
+                            if self._response_order == "desc"
+                            else list(range(len(page_records)))
+                        )
+                        sec_counter: dict[tuple[str, str], int] = {}
+                        for orig_idx in chrono_indices:
+                            r = page_records[orig_idx]
+                            sk = (r.pool_type, r.pulled_at)
+                            s = sec_counter.get(sk, 0)
+                            sec_counter[sk] = s + 1
+                            chrono_seq_map[orig_idx] = s
+
                     hit_existing = False
                     fresh_in_page: list[GachaRecordInput] = []
-                    for rec in page_records:
-                        if self._is_known_record(rec):
+                    for orig_idx, rec in enumerate(page_records):
+                        check_rec = (
+                            rec.model_copy(update={"seq_in_batch": chrono_seq_map[orig_idx]})
+                            if orig_idx in chrono_seq_map
+                            else rec
+                        )
+                        if self._is_known_record(check_rec):
                             hit_existing = True
                             continue
                         fresh_in_page.append(rec)
@@ -628,7 +653,8 @@ class HttpGachaCollector(BaseCollector):
 
                     if pagination.mode == "single":
                         break
-                    if hit_existing:
+                    # 仅倒序分页（最新在前）命中已知记录时可安全早停；正序分页新记录在后续页
+                    if hit_existing and self._response_order == "desc":
                         break
                     if len(page_records) < pagination.page_size:
                         break

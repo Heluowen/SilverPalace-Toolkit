@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QColor, QResizeEvent, QShowEvent
 from PySide6.QtWidgets import QScrollArea, QWidget
 from qfluentwidgets import FluentIcon, FluentWindow, NavigationItemPosition
@@ -37,6 +37,7 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         self.resize(1160, 760)
         self.setMinimumSize(900, 620)
         self._win32_icon_handles: tuple[int, int] = (0, 0)
+        self._closing: bool = False
 
         # 加载多尺寸《白银之城》液银火漆应用图标（.ico + .png 双重覆盖）
         app_icon = load_app_qicon(state.paths)
@@ -138,9 +139,19 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
             self.switchTo(page)
 
     def _sync_windows_taskbar_icon(self) -> None:
+        # L9：窗口已进入关闭流程或尚未显示时不再分配新的 Win32 HICON，杜绝竞态句柄泄漏
+        if self._closing or not self.isVisible():
+            return
         if self._win32_icon_handles != (0, 0):
             destroy_windows_icons(self._win32_icon_handles)
         self._win32_icon_handles = apply_windows_taskbar_icon(int(self.winId()), self.state.paths)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        super().changeEvent(event)
+        # L10：顶层窗口最小化状态主动转发给底层动态背景，真正停止后台 30 FPS 定时器
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "ambient_bg"):
+            is_minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized)
+            self.ambient_bg.set_window_minimized(is_minimized)
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
@@ -153,13 +164,15 @@ class MainWindow(FluentWindow):  # type: ignore[misc]
         if hasattr(self, "ambient_bg"):
             self.ambient_bg.setGeometry(self.rect())
             self.ambient_bg.lower()
-        if self._win32_icon_handles == (0, 0):
+        if not self._closing and self._win32_icon_handles == (0, 0):
             self._sync_windows_taskbar_icon()
             # 下一事件循环帧补稳一次，防止无边框窗口初始化覆盖任务栏 HICON
             QTimer.singleShot(0, self._sync_windows_taskbar_icon)
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._closing = True
         self.ambient_bg.stop_animation()
+        self.luck_page.shutdown_workers()
         self.collector_page.shutdown_workers()
         self.settings_page.shutdown_workers()
         destroy_windows_icons(self._win32_icon_handles)

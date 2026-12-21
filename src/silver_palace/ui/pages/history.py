@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
+import sqlite3
 from collections.abc import Sequence
 from typing import Any, cast
 
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -46,7 +48,7 @@ from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
 from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import PreviewNoticeBanner, pil_to_qpixmap
+from silver_palace.ui.widgets.cards import pil_to_qpixmap
 
 
 class _BatchEditDialog(QDialog):
@@ -91,6 +93,7 @@ class _BatchEditDialog(QDialog):
         self.banner_combo.addItem("清除期数标注 (null)", userData=None)
 
         self.item_name_edit = LineEdit()
+        self.item_name_edit.setMaxLength(128)
         self.item_name_edit.setPlaceholderText("留空保持原名称")
         suggestions: list[str] = []
         for item in state.bundle.items.items:
@@ -173,15 +176,24 @@ class HistoryInterface(QScrollArea):
     _COL_UP = 7
     _COL_OVERRIDE = 8
     _COL_SOURCE = 9
+    _PAGE_SIZE = 200
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("history_interface")
         self._state = state
+        self._all_filtered_records: list[GachaRecord] = []
         self._visible_records: list[GachaRecord] = []
+        self._checked_ids: set[int] = set()
+        self._current_page: int = 1
         self._populating_table = False
+        self._pending_user_search_edit = False
         self._icon_registry = IconRegistry(state.paths)
         self._icon_cache: dict[tuple[str | None, int], QIcon] = {}
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(180)
+        self._search_timer.timeout.connect(self.refresh_table)
 
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -193,9 +205,6 @@ class HistoryInterface(QScrollArea):
         root = QVBoxLayout(self._container)
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(12)
-
-        self._preview_banner = PreviewNoticeBanner()
-        root.addWidget(self._preview_banner)
 
         # 1. 多维筛选与关键词搜索栏卡片
         filter_card = QFrame()
@@ -230,9 +239,11 @@ class HistoryInterface(QScrollArea):
         self.source_filter.currentIndexChanged.connect(self.refresh_table)
 
         self.search_edit = LineEdit()
+        self.search_edit.setMaxLength(128)
         self.search_edit.setPlaceholderText("搜索角色、武器或卡池…")
         self.search_edit.setMinimumWidth(180)
-        self.search_edit.textChanged.connect(self.refresh_table)
+        self.search_edit.textEdited.connect(self._on_search_text_edited)
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
 
         self.unknown_only_chk = CheckBox("仅看未识别")
         self.unknown_only_chk.stateChanged.connect(self.refresh_table)
@@ -325,14 +336,39 @@ class HistoryInterface(QScrollArea):
         self.table.verticalHeader().setDefaultSectionSize(44)
         self.table.setMinimumHeight(420)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        # H16：禁用全表 O(N) ResizeToContents 布局扫描，改用固定/交互列宽 + 分页视图
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(self._COL_CHECK, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(self._COL_CHECK, 48)
+        self.table.setColumnWidth(self._COL_ID, 68)
+        self.table.setColumnWidth(self._COL_TIME, 156)
+        self.table.setColumnWidth(self._COL_POOL, 96)
+        self.table.setColumnWidth(self._COL_ITEM_ID, 136)
+        self.table.setColumnWidth(self._COL_RARITY, 58)
+        self.table.setColumnWidth(self._COL_UP, 64)
+        self.table.setColumnWidth(self._COL_OVERRIDE, 76)
+        self.table.setColumnWidth(self._COL_SOURCE, 102)
         header.setSectionResizeMode(self._COL_NAME, QHeaderView.ResizeMode.Stretch)
 
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.itemSelectionChanged.connect(self._update_selection_indicators)
         root.addWidget(self.table, 1)
+
+        # 4. 分页导航栏（每页最多渲染 200 行，5 万+ 记录亦毫秒响应，H16）
+        pager_row = QHBoxLayout()
+        pager_row.setSpacing(10)
+        self.prev_page_btn = PushButton("上一页")
+        self.prev_page_btn.clicked.connect(self._on_prev_page)
+        self.page_info_lbl = QLabel("第 1 / 1 页")
+        self.page_info_lbl.setObjectName("MutedText")
+        self.next_page_btn = PushButton("下一页")
+        self.next_page_btn.clicked.connect(self._on_next_page)
+        pager_row.addStretch(1)
+        pager_row.addWidget(self.prev_page_btn)
+        pager_row.addWidget(self.page_info_lbl)
+        pager_row.addWidget(self.next_page_btn)
+        pager_row.addStretch(1)
+        root.addLayout(pager_row)
 
         self._state.data_refreshed.connect(self.refresh_table)
         self._state.config_reloaded.connect(self._on_config_reloaded)
@@ -342,8 +378,32 @@ class HistoryInterface(QScrollArea):
         enforce_plain_text_labels(self)
 
     def _on_config_reloaded(self, *_: object) -> None:
+        # reload_config_bundle 会紧接发射 data_refreshed，这里仅清空图标缓存避免双重刷表（L10）
         self._icon_cache.clear()
+
+    def _on_search_text_edited(self, _text: str) -> None:
+        self._pending_user_search_edit = True
+        self._current_page = 1
+        self._search_timer.start()
+
+    def _on_search_text_changed(self, _text: str) -> None:
+        if self._pending_user_search_edit:
+            self._pending_user_search_edit = False
+            return
+        self._search_timer.stop()
+        self._current_page = 1
         self.refresh_table()
+
+    def _on_prev_page(self) -> None:
+        if self._current_page > 1:
+            self._current_page -= 1
+            self._render_current_page()
+
+    def _on_next_page(self) -> None:
+        total_pages = max(1, math.ceil(len(self._all_filtered_records) / self._PAGE_SIZE))
+        if self._current_page < total_pages:
+            self._current_page += 1
+            self._render_current_page()
 
     def _get_record_icon(self, rec: GachaRecord) -> QIcon:
         """解析并缓存记录对应的角色/武器圆角缩略图标（含星级描边与缺失优雅占位降级）。"""
@@ -387,7 +447,6 @@ class HistoryInterface(QScrollArea):
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self._update_selection_indicators()
         self.refresh_table()
 
@@ -395,37 +454,56 @@ class HistoryInterface(QScrollArea):
         if self._populating_table:
             return
         if item.column() == self._COL_CHECK:
+            row = item.row()
+            if 0 <= row < len(self._visible_records):
+                rec_id = self._visible_records[row].id
+                if item.checkState() == Qt.CheckState.Checked:
+                    self._checked_ids.add(rec_id)
+                else:
+                    self._checked_ids.discard(rec_id)
             self._update_selection_indicators()
 
     def set_row_checked(self, row: int, checked: bool) -> None:
-        """勾选或取消勾选指定表格行。"""
+        """勾选或取消勾选指定表格行（同步维护跨页勾选集合）。"""
         if not (0 <= row < self.table.rowCount()):
             return
+        if 0 <= row < len(self._visible_records):
+            rec_id = self._visible_records[row].id
+            if checked:
+                self._checked_ids.add(rec_id)
+            else:
+                self._checked_ids.discard(rec_id)
         chk_item = self.table.item(row, self._COL_CHECK)
         if chk_item is not None:
             chk_item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
 
     def select_all_visible(self) -> int:
-        """一键勾选当前筛选出的全部记录，返回勾选数量。"""
+        """一键勾选当前筛选出的全部记录（含分页外条目），返回勾选数量。"""
+        self._checked_ids = {rec.id for rec in self._all_filtered_records}
         self._populating_table = True
         try:
             for row in range(self.table.rowCount()):
-                self.set_row_checked(row, True)
+                chk_item = self.table.item(row, self._COL_CHECK)
+                if chk_item is not None:
+                    chk_item.setCheckState(Qt.CheckState.Checked)
         finally:
             self._populating_table = False
         self._update_selection_indicators()
         return len(self.checked_record_ids())
 
     def invert_visible_selection(self) -> int:
-        """一键反选当前筛选出的全部记录，返回反选后勾选数量。"""
+        """一键反选当前筛选出的全部记录（含分页外条目），返回反选后勾选数量。"""
+        all_ids = {rec.id for rec in self._all_filtered_records}
+        self._checked_ids = all_ids - self._checked_ids
         self._populating_table = True
         try:
-            for row in range(self.table.rowCount()):
+            for row, rec in enumerate(self._visible_records):
                 chk_item = self.table.item(row, self._COL_CHECK)
                 if chk_item is not None:
-                    is_checked = chk_item.checkState() == Qt.CheckState.Checked
                     chk_item.setCheckState(
-                        Qt.CheckState.Unchecked if is_checked else Qt.CheckState.Checked
+                        Qt.CheckState.Checked
+                        if rec.id in self._checked_ids
+                        else Qt.CheckState.Unchecked
                     )
         finally:
             self._populating_table = False
@@ -434,23 +512,21 @@ class HistoryInterface(QScrollArea):
 
     def clear_selection(self) -> None:
         """清空所有复选框勾选与行高亮选中状态。"""
+        self._checked_ids.clear()
         self._populating_table = True
         try:
             for row in range(self.table.rowCount()):
-                self.set_row_checked(row, False)
+                chk_item = self.table.item(row, self._COL_CHECK)
+                if chk_item is not None:
+                    chk_item.setCheckState(Qt.CheckState.Unchecked)
             self.table.clearSelection()
         finally:
             self._populating_table = False
         self._update_selection_indicators()
 
     def checked_record_ids(self) -> list[int]:
-        """返回所有已勾选复选框对应的记录 ID 列表。"""
-        ids: list[int] = []
-        for row in range(min(self.table.rowCount(), len(self._visible_records))):
-            chk_item = self.table.item(row, self._COL_CHECK)
-            if chk_item is not None and chk_item.checkState() == Qt.CheckState.Checked:
-                ids.append(self._visible_records[row].id)
-        return ids
+        """返回所有已勾选复选框对应的记录 ID 列表（跨页稳定顺序）。"""
+        return [rec.id for rec in self._all_filtered_records if rec.id in self._checked_ids]
 
     def _selected_record_ids(self) -> list[int]:
         """优先返回复选框勾选的记录 ID；若未勾选复选框则回退兼容 Ctrl/Shift 高亮多选行。"""
@@ -499,18 +575,21 @@ class HistoryInterface(QScrollArea):
             )
 
     def refresh_table(self, *_: object) -> None:
-        self._preview_banner.set_preview_visible(
-            self._state.bundle.has_preview_data, self._state.palette
-        )
         acct = self._state.current_account
         if acct is None or acct.id is None:
+            self._all_filtered_records = []
             self._visible_records = []
+            self._checked_ids.clear()
+            self._current_page = 1
             self._populating_table = True
             try:
                 self.table.setRowCount(0)
             finally:
                 self._populating_table = False
             self.count_lbl.setText("暂无选中账号")
+            self.page_info_lbl.setText("第 1 / 1 页")
+            self.prev_page_btn.setEnabled(False)
+            self.next_page_btn.setEnabled(False)
             self._update_selection_indicators()
             return
 
@@ -536,17 +615,41 @@ class HistoryInterface(QScrollArea):
                 or (r.banner_id is not None and keyword in r.banner_id.lower())
             ]
 
-        # 刷新时保留当前仍然可见的已勾选 ID，不打断用户连续多选筛选
-        previously_checked = set(self.checked_record_ids())
+        # 页面最新记录排最前便于查阅；保留仍在结果集中的已勾选 ID
+        self._all_filtered_records = list(reversed(records))
+        valid_ids = {rec.id for rec in self._all_filtered_records}
+        self._checked_ids.intersection_update(valid_ids)
+        self._render_current_page()
 
-        # 页面最新记录排最前便于查阅
-        self._visible_records = list(reversed(records))
+    def _render_current_page(self) -> None:
+        acct = self._state.current_account
+        if acct is None:
+            return
+        total_count = len(self._all_filtered_records)
+        total_pages = max(1, math.ceil(total_count / self._PAGE_SIZE))
+        self._current_page = max(1, min(self._current_page, total_pages))
+        start_idx = (self._current_page - 1) * self._PAGE_SIZE
+        end_idx = start_idx + self._PAGE_SIZE
+        self._visible_records = self._all_filtered_records[start_idx:end_idx]
+
+        self.count_lbl.setText(f"共 {total_count} 条")
+        self.page_info_lbl.setText(
+            f"第 {self._current_page} / {total_pages} 页（每页 {self._PAGE_SIZE} 条）"
+        )
+        self.prev_page_btn.setEnabled(self._current_page > 1)
+        self.next_page_btn.setEnabled(self._current_page < total_pages)
+
         self._populating_table = True
+        self.table.setUpdatesEnabled(False)
         try:
             self.table.setRowCount(len(self._visible_records))
-            self.count_lbl.setText(f"共 {len(self._visible_records)} 条")
-
             pal = self._state.palette
+            gold_brush = QBrush(QColor(pal.gold))
+            purple_brush = QBrush(QColor(pal.purple))
+            pool_names = {
+                pt: rule.display_name for pt, rule in self._state.bundle.rules.pools.items()
+            }
+
             for row_idx, rec in enumerate(self._visible_records):
                 self.table.setRowHeight(row_idx, 44)
                 chk_item = QTableWidgetItem()
@@ -557,12 +660,12 @@ class HistoryInterface(QScrollArea):
                 )
                 chk_item.setCheckState(
                     Qt.CheckState.Checked
-                    if rec.id in previously_checked
+                    if rec.id in self._checked_ids
                     else Qt.CheckState.Unchecked
                 )
                 self.table.setItem(row_idx, self._COL_CHECK, chk_item)
 
-                pool_label = self._state.bundle.rules.pools[rec.pool_type].display_name
+                pool_label = pool_names[rec.pool_type]
                 display_time = format_in_server_timezone(rec.pulled_at, acct.server_timezone)
                 up_str = "--" if rec.is_rate_up is None else ("UP" if rec.is_rate_up else "常驻")
                 values = [
@@ -576,11 +679,9 @@ class HistoryInterface(QScrollArea):
                     "已锁定" if rec.is_manual_override else "-",
                     rec.source,
                 ]
-                rarity_brush: QBrush | None = None
-                if rec.rarity == 5:
-                    rarity_brush = QBrush(QColor(pal.gold))
-                elif rec.rarity == 4:
-                    rarity_brush = QBrush(QColor(pal.purple))
+                rarity_brush: QBrush | None = (
+                    gold_brush if rec.rarity == 5 else (purple_brush if rec.rarity == 4 else None)
+                )
 
                 for offset, txt in enumerate(values, start=1):
                     cell = QTableWidgetItem(txt)
@@ -592,6 +693,7 @@ class HistoryInterface(QScrollArea):
                         cell.setForeground(rarity_brush)
                     self.table.setItem(row_idx, offset, cell)
         finally:
+            self.table.setUpdatesEnabled(True)
             self._populating_table = False
 
         self._update_selection_indicators()
@@ -680,7 +782,7 @@ class HistoryInterface(QScrollArea):
             return
 
         id_set = set(ids)
-        preview_names = [r.item_name for r in self._visible_records if r.id in id_set][:3]
+        preview_names = [r.item_name for r in self._all_filtered_records if r.id in id_set][:3]
         preview_str = "、".join(preview_names)
         if len(ids) > 3:
             preview_str += f" 等 {len(ids)} 条"
@@ -700,7 +802,16 @@ class HistoryInterface(QScrollArea):
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return 0
-        changed = recalculate_account_banners(self._state.db, acct.id, self._state.bundle.banners)
+        try:
+            changed = recalculate_account_banners(
+                self._state.db,
+                acct.id,
+                self._state.bundle.banners,
+                items_config=self._state.bundle.items,
+            )
+        except (DatabaseError, sqlite3.Error, ValueError) as exc:
+            InfoBar.error(title="期数重算失败", content=str(exc), parent=self, duration=4500)
+            return 0
         self._state.refresh_current_data()
         InfoBar.success(
             title="卡池期数重算完成",
@@ -714,7 +825,31 @@ class HistoryInterface(QScrollArea):
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return False
-        undone = self._state.db.undo_last_edit(acct.id)
+        try:
+            undone = self._state.db.undo_last_edit(acct.id)
+        except (DatabaseError, sqlite3.Error, ValueError) as exc:
+            # H10：撤销快照若因后续同步新增同 ID/指纹记录冲突，提供跳过该条失效日志的逃生出口
+            should_discard = ask_plain_question(
+                self,
+                "撤销记录存在数据冲突",
+                (
+                    f"无法回滚最近一次编辑记录：{exc}\n\n"
+                    "这通常发生在删除记录后又通过同步重新拉回了同一条记录。\n"
+                    "是否跳过并清除这条冲突的撤销日志，以便继续撤销更早的操作？"
+                ),
+                default_yes=False,
+            )
+            if should_discard:
+                self._state.db.discard_last_edit(acct.id)
+                InfoBar.warning(
+                    title="已跳过冲突撤销记录",
+                    content="已移除该条失效的撤销日志，您的当前数据库记录保持完整。",
+                    parent=self,
+                    duration=3500,
+                )
+            else:
+                InfoBar.error(title="撤销失败", content=str(exc), parent=self, duration=4500)
+            return False
         if undone is None:
             InfoBar.info(
                 title="无可撤销操作", content="当前账号没有可撤销的最近编辑记录。", parent=self

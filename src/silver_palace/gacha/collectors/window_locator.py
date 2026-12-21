@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -175,7 +176,18 @@ def enumerate_visible_windows() -> list[VisibleWindowInfo]:
 
     user32 = ctypes.windll.user32
     raw_windows: list[tuple[int, int, str]] = []
-    enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if not user32.IsWindowVisible(hwnd):
@@ -189,7 +201,7 @@ def enumerate_visible_windows() -> list[VisibleWindowInfo]:
         if not title:
             return True
 
-        pid = ctypes.c_uint32(0)
+        pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         raw_windows.append((int(hwnd), int(pid.value), title))
         return True
@@ -259,7 +271,11 @@ def _score_game_window(
 
 
 def _is_safe_game_dir(directory: Path) -> bool:
-    """判断目录是否为合法的游戏安装/数据目录（排除盘符根目录与系统通用父目录）。"""
+    """判断目录是否为合法的游戏安装/数据目录（先做字符串级 UNC/设备名拦截，再触碰文件系统）。"""
+    try:
+        reject_unsafe_path(directory, allow_missing=True)
+    except PathSecurityError:
+        return False
     if len(directory.parts) <= 1:
         return False
     if directory.name.casefold() in _GENERIC_CONTAINER_NAMES:
@@ -306,9 +322,11 @@ def _infer_game_root_and_search_dirs(
             candidates.append(exe_dir.resolve())
     # 3. 扁平目录结构（.../SilverPalace/SilverPalace.exe）：严格锁定在 exe_dir 内，不向上越界
     else:
-        game_root = exe_dir.resolve() if exe_dir.is_dir() else exe_dir
         if _is_safe_game_dir(exe_dir):
+            game_root = exe_dir.resolve()
             candidates.append(game_root)
+        else:
+            game_root = exe_dir
 
     search_dirs: list[Path] = []
     seen: set[Path] = set()
@@ -356,8 +374,16 @@ def _infer_game_root_and_search_dirs(
             appdata_bases.append(Path(user_profile) / "AppData" / "LocalLow" / "Elementa")
 
     for base in appdata_bases:
+        try:
+            reject_unsafe_path(base, allow_missing=True)
+        except PathSecurityError:
+            continue
         for hint in folder_hints:
             cand = base / hint
+            try:
+                reject_unsafe_path(cand, allow_missing=True)
+            except PathSecurityError:
+                continue
             if cand.is_dir() and not is_link_or_junction(cand):
                 _push(cand)
 
@@ -471,9 +497,13 @@ def _discover_install_roots_from_launcher_binding(
     roots: list[Path] = []
     seen: set[Path] = set()
     for base in bases:
-        if not base.is_dir() or is_link_or_junction(base):
+        try:
+            safe_base = reject_unsafe_path(base, allow_missing=True)
+        except PathSecurityError:
             continue
-        for launcher_dir in sorted(base.glob("SilverPalaceLauncher*")):
+        if not safe_base.is_dir() or is_link_or_junction(safe_base):
+            continue
+        for launcher_dir in sorted(safe_base.glob("SilverPalaceLauncher*")):
             if not launcher_dir.is_dir() or is_link_or_junction(launcher_dir):
                 continue
             binding = launcher_dir / "game_install_binding.conf.dat"

@@ -15,7 +15,9 @@ from PySide6.QtWidgets import (
 )
 from qfluentwidgets import ComboBox, PrimaryPushButton, PushButton
 
+from silver_palace.gacha.collectors.file_io import FileIOError
 from silver_palace.gacha.debut_backfill import build_debut_pool_notice
+from silver_palace.models.database import DatabaseError
 from silver_palace.models.schema import ALL_POOL_TYPES, PoolType
 from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
 from silver_palace.ui.safe_text import enforce_plain_text_labels
@@ -25,7 +27,6 @@ from silver_palace.ui.widgets.cards import (
     DebutPoolNoticeBanner,
     KpiCard,
     PoolProgressCard,
-    PreviewNoticeBanner,
 )
 
 
@@ -49,9 +50,7 @@ class DashboardInterface(QScrollArea):
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(16)
 
-        # 顶部预览提示横幅（P0-05）与新手池抽满隐藏预警横幅
-        self._preview_banner = PreviewNoticeBanner()
-        root.addWidget(self._preview_banner)
+        # 顶部新手池抽满隐藏预警横幅
         self._debut_notice_banner = DebutPoolNoticeBanner()
         root.addWidget(self._debut_notice_banner)
 
@@ -160,13 +159,13 @@ class DashboardInterface(QScrollArea):
         root.addLayout(pools_grid)
         root.addStretch(1)
 
-        # 绑定信号（账号列表变化同步下拉项；数据/欧非刷新更新 KPI 与五池卡片）
+        # reload_config_bundle 会紧接触发 data_refreshed，无需重复绑定 config_reloaded（L10）
         self._state.accounts_changed.connect(self._refresh_accounts)
         self._state.current_account_changed.connect(self._sync_account_combo_selection)
         self._state.data_refreshed.connect(self._refresh_view)
         self._state.luck_updated.connect(self._refresh_luck_kpi)
-        self._state.config_reloaded.connect(self._refresh_view)
         self._state.theme_changed.connect(self._apply_theme)
+        self._state.sync_busy_changed.connect(self._on_sync_busy_changed)
 
         self._apply_theme()
         enforce_plain_text_labels(self)
@@ -176,7 +175,6 @@ class DashboardInterface(QScrollArea):
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         for card in (
             self._kpi_pulls,
             self._kpi_five,
@@ -224,15 +222,39 @@ class DashboardInterface(QScrollArea):
         if luck is not None:
             self._kpi_luck.set_content(f"{luck.grade} · {luck.composite_score:.1f}", luck.title)
 
+    def _on_sync_busy_changed(self, busy: bool) -> None:
+        # M16：数据同步进行期间暂时锁定账号切换与演示导入，防止跨账号写库竞态
+        self.account_combo.setEnabled(not busy)
+        self.demo_btn.setEnabled(not busy)
+
     def _on_account_combo_changed(self, index: int) -> None:
         if self._syncing_combo or index < 0:
+            return
+        if self._state.is_sync_busy:
+            self._sync_account_combo_selection()
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前记录同步完成后再切换账号。",
+                parent=self,
+            )
             return
         acct_id = self.account_combo.itemData(index)
         if isinstance(acct_id, int):
             self._state.select_account(acct_id)
 
     def _on_import_demo(self) -> None:
-        res = self._state.import_demo_records()
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再导入演示数据。",
+                parent=self,
+            )
+            return
+        try:
+            res = self._state.import_demo_records()
+        except (FileIOError, DatabaseError, ValueError, OSError) as exc:
+            InfoBar.error(title="导入演示数据失败", content=str(exc), parent=self, duration=4500)
+            return
         InfoBar.success(
             title="演示数据已就绪",
             content=f"新增 {res.inserted_count} 条记录（跳过重复 {res.skipped_count} 条）。",
@@ -242,7 +264,6 @@ class DashboardInterface(QScrollArea):
 
     def _refresh_view(self, *_: object) -> None:
         pal = self._state.palette
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         summary = self._state.current_summary
         debut_rule = self._state.bundle.rules.pools["debut_drama"]
         debut_max = debut_rule.max_pulls or debut_rule.hard_pity
@@ -271,9 +292,8 @@ class DashboardInterface(QScrollArea):
         if luck is not None:
             self._kpi_luck.set_content(f"{luck.grade} · {luck.composite_score:.1f}", luck.title)
         elif summary.total_pulls > 0:
-            rep = self._state.ensure_luck_report(simulations=2_000)
-            if rep is not None:
-                self._kpi_luck.set_content(f"{rep.grade} · {rep.composite_score:.1f}", rep.title)
+            # H17：由欧非页后台 LuckWorker 异步评估后经 luck_updated 信号回填，杜绝主线程同步阻塞
+            self._kpi_luck.set_content("评估中…", "后台计算血统评级")
         else:
             self._kpi_luck.set_content("--", "导入记录后自动评定")
 

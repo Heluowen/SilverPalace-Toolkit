@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QThread, Signal
 from PySide6.QtGui import QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QCompleter,
@@ -70,8 +70,13 @@ from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
 from silver_palace.ui.safe_text import ask_plain_question, enforce_plain_text_labels
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import DebutPoolNoticeBanner, PreviewNoticeBanner
-from silver_palace.ui.workers import CacheSyncWorker, HttpCollectWorker
+from silver_palace.ui.widgets.cards import DebutPoolNoticeBanner
+from silver_palace.ui.workers import (
+    CacheSyncWorker,
+    HttpCollectWorker,
+    ProxyStopWorker,
+    safe_shutdown_qthread,
+)
 
 
 class DebutBackfillDialog(QDialog):
@@ -121,10 +126,11 @@ class DebutBackfillDialog(QDialog):
         grid = QGridLayout()
         grid.setSpacing(10)
 
-        default_pulls = remaining if 0 < remaining <= max_pulls else max_pulls
+        default_pulls = remaining if 0 < remaining <= max_pulls else 1
         self.pulls_spin = QSpinBox()
-        self.pulls_spin.setRange(1, max_pulls)
+        self.pulls_spin.setRange(1, max(1, remaining))
         self.pulls_spin.setValue(default_pulls)
+        self.pulls_spin.setEnabled(remaining > 0)
 
         self.has_five_check = CheckBox("本次补录包含 5★ 角色出货")
         self.has_five_check.setChecked(existing_five_star == 0)
@@ -133,6 +139,7 @@ class DebutBackfillDialog(QDialog):
         for name in list_debut_five_star_candidates(state.bundle.items):
             self.five_combo.addItem(name)
         self.five_custom_edit = LineEdit()
+        self.five_custom_edit.setMaxLength(128)
         self.five_custom_edit.setPlaceholderText("或手填未收录的新 5★ 角色名（留空用左侧选项）")
 
         self.five_index_spin = QSpinBox()
@@ -172,6 +179,7 @@ class DebutBackfillDialog(QDialog):
         cancel_btn = PushButton("取消")
         cancel_btn.clicked.connect(self.reject)
         ok_btn = PrimaryPushButton("一键补录至当前账号")
+        ok_btn.setEnabled(remaining > 0)
         ok_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(ok_btn)
@@ -222,7 +230,10 @@ class CollectorInterface(QScrollArea):
         self._state = state
         self._http_worker: HttpCollectWorker | None = None
         self._cache_worker: CacheSyncWorker | None = None
+        self._proxy_stop_worker: ProxyStopWorker | None = None
+        self._active_workers: list[QThread] = []
         self._proxy_session: SilverPalaceProxySession | None = None
+        self._sync_busy_local: bool = False
         self._last_clipboard_digest: str | None = None
         self._window_filter_installed = False
 
@@ -237,8 +248,6 @@ class CollectorInterface(QScrollArea):
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
 
-        self._preview_banner = PreviewNoticeBanner()
-        root.addWidget(self._preview_banner)
         self._debut_notice_banner = DebutPoolNoticeBanner()
         root.addWidget(self._debut_notice_banner)
 
@@ -373,6 +382,7 @@ class CollectorInterface(QScrollArea):
             self.pool_combo.addItem(self._state.bundle.rules.pools[pt].display_name, userData=pt)
 
         self.item_name_edit = LineEdit()
+        self.item_name_edit.setMaxLength(128)
         self.item_name_edit.setPlaceholderText("输入角色或武器名称")
         self._refresh_completer()
 
@@ -514,7 +524,6 @@ class CollectorInterface(QScrollArea):
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self._refresh_config_state()
         self._refresh_debut_notice()
 
@@ -542,11 +551,13 @@ class CollectorInterface(QScrollArea):
         api_cfg = self._state.bundle.api_profile
         enabled = api_cfg.enabled
         proxy_running = self._proxy_session is not None
-        self.proxy_start_btn.setEnabled(enabled and not proxy_running)
-        self.proxy_stop_import_btn.setEnabled(proxy_running)
-        self.sync_cache_btn.setEnabled(enabled and not proxy_running)
-        self.auth_url_edit.setEnabled(enabled and not proxy_running)
-        self.fetch_url_btn.setEnabled(enabled and not proxy_running)
+        any_busy = self._is_any_sync_running()
+        self.proxy_start_btn.setEnabled(enabled and not any_busy)
+        self.proxy_stop_import_btn.setEnabled(proxy_running and self._proxy_stop_worker is None)
+        self.proxy_uninstall_ca_btn.setEnabled(not any_busy)
+        self.sync_cache_btn.setEnabled(enabled and not any_busy)
+        self.auth_url_edit.setEnabled(enabled and not any_busy)
+        self.fetch_url_btn.setEnabled(enabled and not any_busy)
         pal = self._state.palette
         if enabled:
             self.reserved_status_lbl.setText(
@@ -561,7 +572,18 @@ class CollectorInterface(QScrollArea):
             self.reserved_status_lbl.setStyleSheet(f"color: {pal.muted}; font-size: 12px;")
 
     def _on_import_demo(self) -> None:
-        summary = self._state.import_demo_records()
+        if self._is_any_sync_running():
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再导入演示数据。",
+                parent=self,
+            )
+            return
+        try:
+            summary = self._state.import_demo_records()
+        except (FileIOError, DatabaseError, ValueError, OSError) as exc:
+            InfoBar.error(title="演示数据导入失败", content=str(exc), parent=self, duration=4500)
+            return
         InfoBar.success(
             title="演示数据导入完成",
             content=f"新增 {summary.inserted_count} 条，跳过重复 {summary.skipped_count} 条。",
@@ -745,7 +767,25 @@ class CollectorInterface(QScrollArea):
 
         debut_rule = self._state.bundle.rules.pools["debut_drama"]
         debut_max = debut_rule.max_pulls or debut_rule.hard_pity
+        # M12：强制按「已有首演抽数」扣减剩余额度，并按同秒已有 seq_in_batch 偏移避免同秒碰撞
+        existing_debut_pulls = self._state.current_summary.pools["debut_drama"].total_pulls
+        remaining_quota = max(0, debut_max - existing_debut_pulls)
+        if total_pulls > remaining_quota:
+            InfoBar.error(
+                title="新手池补录超出上限",
+                content=(
+                    f"首演剧目上限为 {debut_max} 抽，当前账号已记录 {existing_debut_pulls} 抽，"
+                    f"最多还可补录 {remaining_quota} 抽。"
+                ),
+                parent=self,
+                duration=4500,
+            )
+            return 0
         try:
+            seq_offset = max(
+                0,
+                self._state.db.get_next_seq_in_batch(acct.id, "debut_drama", pulled_utc) - 1,
+            )
             records = build_debut_pool_backfill_records(
                 total_pulls=total_pulls,
                 pulled_at_utc=pulled_utc,
@@ -755,6 +795,7 @@ class CollectorInterface(QScrollArea):
                 is_estimated_pity=is_estimated_pity,
                 items_config=self._state.bundle.items,
                 max_pulls=debut_max,
+                seq_offset=seq_offset,
             )
             res = self._state.db.insert_records(acct.id, records, record_edit_log=True)
         except (DatabaseError, ValueError) as exc:
@@ -798,22 +839,31 @@ class CollectorInterface(QScrollArea):
         )
 
     def shutdown_workers(self) -> None:
-        """窗口关闭前安全停止代理（强制还原系统网络代理）并等待后台线程结束。"""
+        """窗口关闭前安全停止代理（强制还原系统网络代理）并安全回收全部后台线程（C3 / M17）。"""
+        self.auth_url_edit.clear()
         if self._proxy_session is not None:
             try:
                 self._proxy_session.stop(wait_for_fetches=False)
             finally:
                 self._proxy_session = None
-        for worker in (self._http_worker, self._cache_worker):
-            if worker is not None and worker.isRunning():
-                worker.requestInterruption()
-                worker.wait(3000)
+        workers = list(self._active_workers)
+        self._active_workers.clear()
         self._http_worker = None
         self._cache_worker = None
+        self._proxy_stop_worker = None
+        self._set_sync_busy(False)
+        for worker in workers:
+            safe_shutdown_qthread(worker)
+
+    def _set_sync_busy(self, busy: bool) -> None:
+        self._sync_busy_local = busy
+        self._state.set_sync_busy(busy)
 
     def _is_any_sync_running(self) -> bool:
         return (
-            self._proxy_session is not None
+            self._sync_busy_local
+            or self._proxy_session is not None
+            or (self._proxy_stop_worker is not None and self._proxy_stop_worker.isRunning())
             or (self._http_worker is not None and self._http_worker.isRunning())
             or (self._cache_worker is not None and self._cache_worker.isRunning())
         )
@@ -835,21 +885,20 @@ class CollectorInterface(QScrollArea):
             )
             return
 
-        ca_mgr = ProxyCAManager(self._state.paths.data_dir)
-        if not ca_mgr.is_ca_trusted_current_user():
-            confirmed = ask_plain_question(
-                self,
-                "开启本机定向代理捕获",
-                "首次开启需向当前用户受信任根证书库安装一张本机随机生成的临时本地证书"
-                "（无需管理员权限，稍后 Windows 会弹出确认窗口，请点「是」）。\n\n"
-                "安全承诺：\n"
-                "• 仅旁路《白银之城》官方抽卡记录域名，其他所有流量原样透传；\n"
-                "• 绝不修改游戏文件、绝不读取游戏内存；\n"
-                "• 停止或关闭软件时立即自动还原系统代理，随时可点「卸载本机代理证书」清除。\n\n"
-                "是否立即开启？",
-            )
-            if not confirmed:
-                return
+        confirmed = ask_plain_question(
+            self,
+            "开启本机定向代理捕获",
+            "本次捕获将在内存中随机生成一张短期临时本机证书（有效期 4 小时、仅限官方抽卡域名），"
+            "并向当前用户根证书库临时注册（无需管理员权限，稍后弹出确认窗口请点「是」）。\n\n"
+            "安全承诺：\n"
+            "• 证书私钥仅驻留内存、永不写入磁盘；\n"
+            "• 仅校验本机当前用户连接，仅旁路《白银之城》官方抽卡域名，其余流量不解密原样透传；\n"
+            "• 绝不修改游戏文件、绝不读取游戏内存；\n"
+            "• 停止或关闭软件时立即自动还原系统代理并卸载临时证书（弹出删除确认请点「是」）。\n\n"
+            "是否立即开启？",
+        )
+        if not confirmed:
+            return
 
         session = SilverPalaceProxySession(
             data_dir=self._state.paths.data_dir,
@@ -868,6 +917,7 @@ class CollectorInterface(QScrollArea):
             return
 
         self._proxy_session = session
+        self._set_sync_busy(True)
         self._refresh_config_state()
         InfoBar.success(
             title="本机定向代理已就绪",
@@ -926,16 +976,38 @@ class CollectorInterface(QScrollArea):
 
     def _on_stop_proxy_and_import(self) -> None:
         session = self._proxy_session
-        if session is None:
+        if session is None or self._proxy_stop_worker is not None:
             return
+        # H17：异步在后台线程还原系统代理并等待分页拉取收尾，避免主界面冻结长达 37 秒
+        self._proxy_session = None
         self.proxy_stop_import_btn.setEnabled(False)
-        self.proxy_status_lbl.setText("正在还原系统代理并等待分页拉取完成…")
-        try:
-            batches = session.stop()
-        finally:
-            self._proxy_session = None
-            self._refresh_config_state()
+        self.proxy_status_lbl.setText(
+            "正在后台还原系统代理、等待分页拉取收尾并卸载临时代理证书"
+            "（如弹出 Windows 证书删除确认请点「是」）…"
+        )
 
+        worker = ProxyStopWorker(session=session, parent=self)
+        worker.finished_batches.connect(self._on_proxy_stop_finished)
+        worker.failed.connect(self._on_proxy_stop_failed)
+        worker.finished.connect(lambda w=worker: self._on_proxy_stop_thread_done(w))
+        self._proxy_stop_worker = worker
+        self._active_workers.append(worker)
+        self._refresh_config_state()
+        worker.start()
+
+    def _on_proxy_stop_thread_done(self, worker: ProxyStopWorker) -> None:
+        if self._proxy_stop_worker is worker:
+            self._proxy_stop_worker = None
+        if worker in self._active_workers:
+            self._active_workers.remove(worker)
+        worker.deleteLater()
+        self._set_sync_busy(False)
+        self._refresh_config_state()
+
+    def _on_proxy_stop_finished(self, batches_obj: object) -> None:
+        batches = cast(list[CapturedPoolBatch], batches_obj)
+        self._set_sync_busy(False)
+        self._refresh_config_state()
         if not batches:
             self.proxy_status_lbl.setText(
                 "代理已关闭并还原网络设置，本次未捕获到新的破幕历史记录。"
@@ -967,6 +1039,12 @@ class CollectorInterface(QScrollArea):
             parent=self,
             duration=4500,
         )
+
+    def _on_proxy_stop_failed(self, reason: str) -> None:
+        self._set_sync_busy(False)
+        self._refresh_config_state()
+        self.proxy_status_lbl.setText(f"停止代理时出现异常：{reason}")
+        InfoBar.error(title="停止代理失败", content=reason, parent=self, duration=4500)
 
     def _on_uninstall_proxy_ca(self) -> None:
         if self._proxy_session is not None:
@@ -1147,8 +1225,8 @@ class CollectorInterface(QScrollArea):
         existing_remotes = [
             r.remote_id for r in self._state.db.list_records(acct.id) if r.remote_id is not None
         ]
-        self.sync_cache_btn.setEnabled(False)
-        self.fetch_url_btn.setEnabled(False)
+        self._set_sync_busy(True)
+        self._refresh_config_state()
         self.progress_lbl.setText("正在读取缓存并同步记录…")
         self.progress_lbl.setVisible(True)
 
@@ -1167,7 +1245,9 @@ class CollectorInterface(QScrollArea):
         worker.progress.connect(self._on_http_progress)
         worker.finished_records.connect(lambda recs, aid=acct.id: self._on_http_finished(aid, recs))
         worker.failed.connect(self._on_http_failed)
+        worker.finished.connect(lambda w=worker: self._on_sync_worker_thread_done(w))
         self._cache_worker = worker
+        self._active_workers.append(worker)
         worker.start()
 
     def _on_cache_source_matched(self, source_label: str, redacted_url: str) -> None:
@@ -1206,8 +1286,8 @@ class CollectorInterface(QScrollArea):
         existing_remotes = [
             r.remote_id for r in self._state.db.list_records(acct.id) if r.remote_id is not None
         ]
-        self.sync_cache_btn.setEnabled(False)
-        self.fetch_url_btn.setEnabled(False)
+        self._set_sync_busy(True)
+        self._refresh_config_state()
         self.progress_lbl.setText("正在同步抽卡记录，请稍候…")
         self.progress_lbl.setVisible(True)
         # 立即清空输入框，防止明文凭据长时间滞留控件内存
@@ -1226,20 +1306,35 @@ class CollectorInterface(QScrollArea):
         worker.progress.connect(self._on_http_progress)
         worker.finished_records.connect(lambda recs, aid=acct.id: self._on_http_finished(aid, recs))
         worker.failed.connect(self._on_http_failed)
+        worker.finished.connect(lambda w=worker: self._on_sync_worker_thread_done(w))
         self._http_worker = worker
+        self._active_workers.append(worker)
         worker.start()
+
+    def _on_sync_worker_thread_done(self, worker: QThread) -> None:
+        if self._http_worker is worker:
+            self._http_worker = None
+        if self._cache_worker is worker:
+            self._cache_worker = None
+        if worker in self._active_workers:
+            self._active_workers.remove(worker)
+        worker.deleteLater()
+        if not self._is_any_sync_running():
+            self._set_sync_busy(False)
+            self._refresh_config_state()
 
     def _on_http_progress(self, event: object) -> None:
         if isinstance(event, CollectorProgress):
             self.progress_lbl.setText(f"{event.message}（已获取 {event.fetched_count} 条）")
 
     def _on_http_finished(self, account_id: int, records_obj: object) -> None:
-        self._http_worker = None
-        self._cache_worker = None
-        enabled = self._state.bundle.api_profile.enabled
-        self.sync_cache_btn.setEnabled(enabled)
-        self.fetch_url_btn.setEnabled(enabled)
+        self._set_sync_busy(False)
+        self._refresh_config_state()
+        self.auth_url_edit.clear()
         records = cast(list[GachaRecordInput], records_obj)
+        if self._state.db.get_account(account_id) is None:
+            self.progress_lbl.setText("目标账号已不存在，已放弃写入。")
+            return
         try:
             res = self._state.db.insert_records(account_id, records)
         except (DatabaseError, ValueError) as exc:
@@ -1258,10 +1353,8 @@ class CollectorInterface(QScrollArea):
         )
 
     def _on_http_failed(self, reason: str) -> None:
-        self._http_worker = None
-        self._cache_worker = None
-        enabled = self._state.bundle.api_profile.enabled
-        self.sync_cache_btn.setEnabled(enabled)
-        self.fetch_url_btn.setEnabled(enabled)
+        self._set_sync_busy(False)
+        self._refresh_config_state()
+        self.auth_url_edit.clear()
         self.progress_lbl.setText(f"拉取失败（已脱敏）：{reason}")
         InfoBar.error(title="拉取失败", content=reason, parent=self, duration=4500)

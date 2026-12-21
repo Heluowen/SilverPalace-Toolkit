@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import uuid
 from collections.abc import Iterator, Sequence
@@ -12,7 +15,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeVar
 
 from silver_palace.config_loader import BannersConfig, ItemsConfig
 from silver_palace.gacha.collectors.dedup import sort_records_chronologically
@@ -29,6 +32,7 @@ from silver_palace.models.migrations import (
     run_migrations,
 )
 from silver_palace.models.schema import (
+    ALL_POOL_TYPES,
     DEFAULT_SERVER_TIMEZONE,
     HASH_VERSION_V1,
     Account,
@@ -49,6 +53,93 @@ from silver_palace.models.schema import (
 from silver_palace.paths import PathSecurityError, reject_unsafe_path
 
 logger = logging.getLogger(__name__)
+
+_TChunk = TypeVar("_TChunk")
+_SQLITE_IN_CHUNK_SIZE: Final[int] = 500
+_BACKUP_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_ITEM_TYPES: Final[frozenset[str]] = frozenset({"character", "motive", "unknown"})
+_REQUIRED_TABLE_COLUMNS: Final[dict[str, frozenset[str]]] = {
+    "accounts": frozenset({"id", "uid", "nickname", "region", "server_timezone", "created_at"}),
+    "gacha_records": frozenset(
+        {
+            "id",
+            "account_id",
+            "remote_id",
+            "pool_type",
+            "banner_id",
+            "item_id",
+            "raw_item_id",
+            "item_name",
+            "item_type",
+            "rarity",
+            "is_rate_up",
+            "is_manual_override",
+            "pulled_at",
+            "source_order",
+            "seq_in_batch",
+            "source_batch_id",
+            "source_row_index",
+            "mapping_version",
+            "hash_version",
+            "record_hash",
+            "source",
+            "raw_payload",
+            "created_at",
+        }
+    ),
+    "record_edit_history": frozenset(
+        {
+            "id",
+            "account_id",
+            "operation_type",
+            "affected_count",
+            "before_json",
+            "after_json",
+            "undone",
+            "created_at",
+        }
+    ),
+    "luck_snapshots": frozenset(
+        {
+            "id",
+            "account_id",
+            "total_pulls",
+            "composite_score",
+            "grade",
+            "title",
+            "seed_used",
+            "rules_hash",
+            "algorithm_version",
+            "snapshot_json",
+            "created_at",
+        }
+    ),
+    "app_settings": frozenset({"key", "value_json", "updated_at"}),
+}
+
+
+def _iter_chunks(
+    items: Sequence[_TChunk], chunk_size: int = _SQLITE_IN_CHUNK_SIZE
+) -> Iterator[Sequence[_TChunk]]:
+    """按安全块大小切片，防止 IN (...) 超出 SQLite SQLITE_MAX_VARIABLE_NUMBER（32,766）上限。"""
+    for start in range(0, len(items), chunk_size):
+        yield items[start : start + chunk_size]
+
+
+def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
+    """只读打开 SQLite 文件；若只读目录/介质上 WAL 无法建 -shm，则降级以 immutable=1 只读打开。"""
+    base_uri = path.as_uri()
+    try:
+        conn = sqlite3.connect(f"{base_uri}?mode=ro", uri=True, isolation_level=None)
+        conn.execute("PRAGMA schema_version").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        return sqlite3.connect(
+            f"{base_uri}?mode=ro&immutable=1",
+            uri=True,
+            isolation_level=None,
+        )
+
 
 UPDATABLE_RECORD_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -209,8 +300,7 @@ class Database:
 
         # 先以只读/零写副作用方式检测未来版本（严禁对未来版本执行 WAL 切换或任何写操作）
         if self._db_path.is_file() and self._db_path.stat().st_size > 0:
-            probe_uri = f"{self._db_path.as_uri()}?mode=ro"
-            probe_conn = sqlite3.connect(probe_uri, uri=True, isolation_level=None)
+            probe_conn = _open_sqlite_readonly(self._db_path)
             try:
                 existing_version = get_user_version(probe_conn)
             finally:
@@ -272,8 +362,14 @@ class Database:
         self.close()
 
     @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """对外暴露的受 RLock 保护统一事务上下文（供跨账号批量原子导入等组合操作使用）。"""
+        with self._transaction() as conn:
+            yield conn
+
+    @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """受 RLock 保护的统一事务入口（支持嵌套 SAVEPOINT）。"""
+        """受 RLock 保护的统一事务入口（支持 SAVEPOINT、BaseException 与 COMMIT 失败回滚）。"""
         with self._lock:
             self._ensure_open()
             is_outer = self._tx_depth == 0
@@ -285,20 +381,25 @@ class Database:
             self._tx_depth += 1
             try:
                 yield self._conn
-            except Exception:
+            except BaseException:
                 self._tx_depth -= 1
                 if is_outer:
                     if self._conn.in_transaction:
                         self._conn.execute("ROLLBACK")
-                else:
+                elif self._conn.in_transaction:
                     self._conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint_name}")
                     self._conn.execute(f"RELEASE SAVEPOINT {savepoint_name}")
                 raise
             else:
                 self._tx_depth -= 1
                 if is_outer:
-                    self._conn.execute("COMMIT")
-                else:
+                    try:
+                        self._conn.execute("COMMIT")
+                    except BaseException:
+                        if self._conn.in_transaction:
+                            self._conn.execute("ROLLBACK")
+                        raise
+                elif self._conn.in_transaction:
                     self._conn.execute(f"RELEASE SAVEPOINT {savepoint_name}")
 
     def get_pragma_status(self) -> dict[str, Any]:
@@ -449,43 +550,132 @@ class Database:
             uid = str(acct_row["uid"])
             region = str(acct_row["region"])
 
-            existing_hashes: set[str] = {
-                str(r["record_hash"])
-                for r in conn.execute(
-                    "SELECT record_hash FROM gacha_records WHERE account_id = ?",
-                    (account_id,),
-                ).fetchall()
-            }
-            existing_remotes: set[str] = {
-                str(r["remote_id"])
-                for r in conn.execute(
-                    """
-                    SELECT remote_id FROM gacha_records
-                    WHERE account_id = ? AND remote_id IS NOT NULL
-                    """,
-                    (account_id,),
-                ).fetchall()
-            }
+            existing_by_hash: dict[str, dict[str, Any]] = {}
+            existing_by_remote: dict[str, dict[str, Any]] = {}
+            for r in conn.execute(
+                """
+                SELECT id, record_hash, remote_id, item_id, item_type,
+                       is_rate_up, is_manual_override, mapping_version
+                FROM gacha_records
+                WHERE account_id = ?
+                """,
+                (account_id,),
+            ).fetchall():
+                meta = {
+                    "id": int(r["id"]),
+                    "remote_id": r["remote_id"],
+                    "item_id": r["item_id"],
+                    "item_type": str(r["item_type"]),
+                    "is_rate_up": r["is_rate_up"],
+                    "is_manual_override": int(r["is_manual_override"]),
+                    "mapping_version": str(r["mapping_version"]),
+                }
+                existing_by_hash[str(r["record_hash"])] = meta
+                if r["remote_id"] is not None:
+                    existing_by_remote[str(r["remote_id"])] = meta
 
             inserted_ids: list[int] = []
             skipped = 0
             now_utc = utc_now_iso8601()
 
             for rec in records:
+                effective_seq = rec.seq_in_batch
+                dup_meta: dict[str, Any] | None = None
+
+                # 优先按官方 remote_id 判重；若 remote_id 确系不同但 record_hash 碰撞，
+                # 递增 seq_in_batch 避免静默吞掉同秒同名记录
+                if rec.remote_id is not None:
+                    dup_meta = existing_by_remote.get(rec.remote_id)
+
                 record_hash = compute_record_hash(
                     uid=uid,
                     region=region,
                     pool_type=rec.pool_type,
                     pulled_at=rec.pulled_at,
-                    seq_in_batch=rec.seq_in_batch,
+                    seq_in_batch=effective_seq,
                     item_name=rec.item_name,
                     rarity=rec.rarity,
                     hash_version=HASH_VERSION_V1,
                 )
-                if record_hash in existing_hashes:
-                    skipped += 1
-                    continue
-                if rec.remote_id is not None and rec.remote_id in existing_remotes:
+
+                if dup_meta is None:
+                    hash_hit = existing_by_hash.get(record_hash)
+                    if hash_hit is not None:
+                        if rec.remote_id is not None and hash_hit["remote_id"] is not None:
+                            # 不同官方 remote_id 绝非重复，分配空闲 seq_in_batch 避免指纹撞车
+                            while record_hash in existing_by_hash:
+                                effective_seq += 1
+                                record_hash = compute_record_hash(
+                                    uid=uid,
+                                    region=region,
+                                    pool_type=rec.pool_type,
+                                    pulled_at=rec.pulled_at,
+                                    seq_in_batch=effective_seq,
+                                    item_name=rec.item_name,
+                                    rarity=rec.rarity,
+                                    hash_version=HASH_VERSION_V1,
+                                )
+                        else:
+                            dup_meta = hash_hit
+
+                if dup_meta is not None:
+                    # 旧版升级后重新同步/导入同记录时，无损回填之前缺失的规范字段
+                    if dup_meta["is_manual_override"] == 0:
+                        new_remote_id = (
+                            rec.remote_id
+                            if dup_meta["remote_id"] is None and rec.remote_id is not None
+                            else dup_meta["remote_id"]
+                        )
+                        new_item_id = (
+                            rec.item_id
+                            if dup_meta["item_id"] is None and rec.item_id is not None
+                            else dup_meta["item_id"]
+                        )
+                        new_item_type = (
+                            rec.item_type
+                            if dup_meta["item_type"] == "unknown" and rec.item_type != "unknown"
+                            else dup_meta["item_type"]
+                        )
+                        new_is_rate_up = (
+                            int(rec.is_rate_up)
+                            if dup_meta["is_rate_up"] is None and rec.is_rate_up is not None
+                            else dup_meta["is_rate_up"]
+                        )
+                        new_map_ver = (
+                            rec.mapping_version
+                            if new_item_id != dup_meta["item_id"]
+                            else dup_meta["mapping_version"]
+                        )
+                        if (
+                            new_remote_id != dup_meta["remote_id"]
+                            or new_item_id != dup_meta["item_id"]
+                            or new_item_type != dup_meta["item_type"]
+                            or new_is_rate_up != dup_meta["is_rate_up"]
+                        ):
+                            conn.execute(
+                                """
+                                UPDATE gacha_records
+                                SET remote_id = ?, item_id = ?, item_type = ?,
+                                    is_rate_up = ?, mapping_version = ?
+                                WHERE id = ? AND account_id = ?
+                                """,
+                                (
+                                    new_remote_id,
+                                    new_item_id,
+                                    new_item_type,
+                                    new_is_rate_up,
+                                    new_map_ver,
+                                    dup_meta["id"],
+                                    account_id,
+                                ),
+                            )
+                            dup_meta["remote_id"] = new_remote_id
+                            dup_meta["item_id"] = new_item_id
+                            dup_meta["item_type"] = new_item_type
+                            dup_meta["is_rate_up"] = new_is_rate_up
+                            dup_meta["mapping_version"] = new_map_ver
+                            if new_remote_id is not None:
+                                existing_by_remote[str(new_remote_id)] = dup_meta
                     skipped += 1
                     continue
 
@@ -514,7 +704,7 @@ class Database:
                         int(rec.is_manual_override),
                         rec.pulled_at,
                         rec.source_order,
-                        rec.seq_in_batch,
+                        effective_seq,
                         rec.source_batch_id,
                         rec.source_row_index,
                         rec.mapping_version,
@@ -527,19 +717,32 @@ class Database:
                 )
                 new_id = int(cur.lastrowid or 0)
                 inserted_ids.append(new_id)
-                existing_hashes.add(record_hash)
+                new_meta = {
+                    "id": new_id,
+                    "remote_id": rec.remote_id,
+                    "item_id": rec.item_id,
+                    "item_type": rec.item_type,
+                    "is_rate_up": is_rate_up_db,
+                    "is_manual_override": int(rec.is_manual_override),
+                    "mapping_version": rec.mapping_version,
+                }
+                existing_by_hash[record_hash] = new_meta
                 if rec.remote_id is not None:
-                    existing_remotes.add(rec.remote_id)
+                    existing_by_remote[rec.remote_id] = new_meta
 
             if record_edit_log and inserted_ids:
-                placeholders = ",".join("?" for _ in inserted_ids)
-                after_rows = [
-                    _row_to_record_dict(r)
-                    for r in conn.execute(
-                        f"SELECT * FROM gacha_records WHERE id IN ({placeholders}) ORDER BY id ASC",  # noqa: S608
-                        inserted_ids,
-                    ).fetchall()
-                ]
+                after_rows: list[dict[str, Any]] = []
+                for id_chunk in _iter_chunks(inserted_ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    after_rows.extend(
+                        _row_to_record_dict(r)
+                        for r in conn.execute(
+                            f"SELECT * FROM gacha_records WHERE id IN ({placeholders})"  # noqa: S608
+                            " ORDER BY id ASC",
+                            list(id_chunk),
+                        ).fetchall()
+                    )
+                after_rows.sort(key=lambda item: int(item["id"]))
                 conn.execute(
                     """
                     INSERT INTO record_edit_history (
@@ -561,6 +764,22 @@ class Database:
                 inserted_ids=tuple(inserted_ids),
             )
 
+    def get_next_seq_in_batch(self, account_id: int, pool_type: PoolType, pulled_at: str) -> int:
+        """查询同账号同卡池同秒已占用的最大 seq_in_batch + 1，用于手动/新手池补录防碰撞。"""
+        pulled_utc = normalize_utc_iso8601(pulled_at)
+        with self._lock:
+            self._ensure_open()
+            row = self._conn.execute(
+                """
+                SELECT MAX(seq_in_batch) FROM gacha_records
+                WHERE account_id = ? AND pool_type = ? AND pulled_at = ?
+                """,
+                (account_id, pool_type, pulled_utc),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return 0
+            return int(row[0]) + 1
+
     def add_manual_record(
         self,
         account_id: int,
@@ -572,21 +791,29 @@ class Database:
         items_config: ItemsConfig | None = None,
         banner_id: str | None = None,
         is_rate_up: bool | None = None,
-        seq_in_batch: int = 0,
+        seq_in_batch: int | None = None,
         remote_id: str | None = None,
     ) -> GachaRecord:
-        """手动补录单条破幕记录（自动尝试规范化 item_id，未知项标记 unknown，并记录可撤销日志）。"""
+        """手动补录单条破幕记录（自动分配同秒递增序号、规范化 item_id 并记录可撤销日志）。"""
         if rarity not in (3, 4, 5):
             raise DatabaseError(f"非法的稀有度：{rarity}（仅支持 3/4/5）")
 
         resolved_item_id: str | None = None
         resolved_item_type: str = "unknown"
+        mapping_version = "manual"
         if items_config is not None:
             matched = items_config.resolve_item(item_name=item_name)
             if matched is not None:
                 resolved_item_id = matched.item_id
                 resolved_item_type = matched.item_type
+                mapping_version = items_config.content_hash
 
+        pulled_utc = normalize_utc_iso8601(pulled_at)
+        effective_seq = (
+            self.get_next_seq_in_batch(account_id, pool_type, pulled_utc)
+            if seq_in_batch is None
+            else int(seq_in_batch)
+        )
         batch_id = f"manual_{uuid.uuid4().hex[:12]}"
         record_input = GachaRecordInput(
             remote_id=remote_id,
@@ -598,10 +825,11 @@ class Database:
             rarity=rarity,  # type: ignore[arg-type]
             is_rate_up=is_rate_up,
             is_manual_override=True,
-            pulled_at=normalize_utc_iso8601(pulled_at),
-            seq_in_batch=seq_in_batch,
+            pulled_at=pulled_utc,
+            seq_in_batch=effective_seq,
             source_batch_id=batch_id,
             source_row_index=0,
+            mapping_version=mapping_version,
             source="manual",
         )
         result = self.insert_records(account_id, [record_input], record_edit_log=True)
@@ -618,15 +846,20 @@ class Database:
             return []
         with self._lock:
             self._ensure_open()
-            placeholders = ",".join("?" for _ in record_ids)
-            rows = self._conn.execute(
-                f"""
-                SELECT * FROM gacha_records
-                WHERE account_id = ? AND id IN ({placeholders})
-                ORDER BY id ASC
-                """,  # noqa: S608
-                [account_id, *record_ids],
-            ).fetchall()
+            rows: list[sqlite3.Row] = []
+            for id_chunk in _iter_chunks(record_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                rows.extend(
+                    self._conn.execute(
+                        f"""
+                        SELECT * FROM gacha_records
+                        WHERE account_id = ? AND id IN ({placeholders})
+                        ORDER BY id ASC
+                        """,  # noqa: S608
+                        [account_id, *id_chunk],
+                    ).fetchall()
+                )
+            rows.sort(key=lambda r: int(r["id"]))
             return [_row_to_gacha_record(r) for r in rows]
 
     def list_records(
@@ -692,6 +925,43 @@ class Database:
         if illegal:
             raise DatabaseError(f"包含不允许批量修改的字段：{sorted(illegal)}")
 
+        # 写库前严格校验全部更新字段合法性，杜绝写入非法空/超长 item_name 锁死账号读取
+        normalized_updates: dict[str, Any] = {}
+        for key, val in updates.items():
+            if key == "item_name":
+                if not isinstance(val, str):
+                    raise DatabaseError("item_name 必须为非空字符串。")
+                cleaned_name = val.strip()
+                if not cleaned_name or len(cleaned_name) > 128:
+                    raise DatabaseError("item_name 不能为空且长度不可超过 128 个字符。")
+                normalized_updates[key] = cleaned_name
+            elif key == "pool_type":
+                if val not in ALL_POOL_TYPES:
+                    raise DatabaseError(f"非法的 pool_type：'{val}'")
+                normalized_updates[key] = val
+            elif key == "item_type":
+                if val not in _VALID_ITEM_TYPES:
+                    raise DatabaseError(f"非法的 item_type：'{val}'")
+                normalized_updates[key] = val
+            elif key == "rarity":
+                if isinstance(val, bool) or val not in (3, 4, 5):
+                    raise DatabaseError(f"非法的 rarity：'{val}'（仅支持 3/4/5）")
+                normalized_updates[key] = int(val)
+            elif key in ("banner_id", "item_id", "raw_item_id"):
+                if val is None:
+                    normalized_updates[key] = None
+                elif isinstance(val, str):
+                    cleaned_opt = val.strip()
+                    normalized_updates[key] = cleaned_opt or None
+                else:
+                    raise DatabaseError(f"字段 '{key}' 必须为字符串或 None。")
+            elif key == "is_rate_up":
+                normalized_updates[key] = None if val is None else int(bool(val))
+            elif key == "is_manual_override":
+                normalized_updates[key] = int(bool(val))
+
+        unique_ids = list(dict.fromkeys(int(rid) for rid in record_ids))
+
         with self._transaction() as conn:
             acct_row = conn.execute(
                 "SELECT uid, region FROM accounts WHERE id = ?",
@@ -702,32 +972,31 @@ class Database:
             uid = str(acct_row["uid"])
             region = str(acct_row["region"])
 
-            placeholders = ",".join("?" for _ in record_ids)
-            before_raw_rows = conn.execute(
-                f"""
-                SELECT * FROM gacha_records
-                WHERE account_id = ? AND id IN ({placeholders})
-                ORDER BY id ASC
-                """,  # noqa: S608
-                [account_id, *record_ids],
-            ).fetchall()
+            before_raw_rows: list[sqlite3.Row] = []
+            for id_chunk in _iter_chunks(unique_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                before_raw_rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT * FROM gacha_records
+                        WHERE account_id = ? AND id IN ({placeholders})
+                        ORDER BY id ASC
+                        """,  # noqa: S608
+                        [account_id, *id_chunk],
+                    ).fetchall()
+                )
             if not before_raw_rows:
                 return 0
+            before_raw_rows.sort(key=lambda r: int(r["id"]))
 
             before_snapshots = [_row_to_record_dict(r) for r in before_raw_rows]
-            recompute_hash = bool(set(updates) & HASH_AFFECTING_FIELDS)
+            recompute_hash = bool(set(normalized_updates) & HASH_AFFECTING_FIELDS)
 
             for row_dict in before_snapshots:
                 merged = dict(row_dict)
-                for key, val in updates.items():
-                    if key == "is_rate_up":
-                        merged[key] = None if val is None else int(bool(val))
-                    elif key == "is_manual_override":
-                        merged[key] = int(bool(val))
-                    else:
-                        merged[key] = val
+                merged.update(normalized_updates)
 
-                if mark_manual_override and "is_manual_override" not in updates:
+                if mark_manual_override and "is_manual_override" not in normalized_updates:
                     merged["is_manual_override"] = 1
 
                 if recompute_hash:
@@ -771,17 +1040,21 @@ class Database:
                         f"批量修改导致记录约束冲突（可能与同账号已有记录重复）：{exc}"
                     ) from exc
 
-            after_snapshots = [
-                _row_to_record_dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT * FROM gacha_records
-                    WHERE account_id = ? AND id IN ({placeholders})
-                    ORDER BY id ASC
-                    """,  # noqa: S608
-                    [account_id, *record_ids],
-                ).fetchall()
-            ]
+            after_snapshots: list[dict[str, Any]] = []
+            for id_chunk in _iter_chunks(unique_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                after_snapshots.extend(
+                    _row_to_record_dict(r)
+                    for r in conn.execute(
+                        f"""
+                        SELECT * FROM gacha_records
+                        WHERE account_id = ? AND id IN ({placeholders})
+                        ORDER BY id ASC
+                        """,  # noqa: S608
+                        [account_id, *id_chunk],
+                    ).fetchall()
+                )
+            after_snapshots.sort(key=lambda item: int(item["id"]))
             conn.execute(
                 """
                 INSERT INTO record_edit_history (
@@ -803,24 +1076,32 @@ class Database:
         """在单事务内批量删除记录并写入完整撤销快照，支持原子一步撤销。"""
         if not record_ids:
             return 0
+        unique_ids = list(dict.fromkeys(int(rid) for rid in record_ids))
         with self._transaction() as conn:
-            placeholders = ",".join("?" for _ in record_ids)
-            before_raw_rows = conn.execute(
-                f"""
-                SELECT * FROM gacha_records
-                WHERE account_id = ? AND id IN ({placeholders})
-                ORDER BY id ASC
-                """,  # noqa: S608
-                [account_id, *record_ids],
-            ).fetchall()
+            before_raw_rows: list[sqlite3.Row] = []
+            for id_chunk in _iter_chunks(unique_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                before_raw_rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT * FROM gacha_records
+                        WHERE account_id = ? AND id IN ({placeholders})
+                        ORDER BY id ASC
+                        """,  # noqa: S608
+                        [account_id, *id_chunk],
+                    ).fetchall()
+                )
             if not before_raw_rows:
                 return 0
+            before_raw_rows.sort(key=lambda r: int(r["id"]))
 
             before_snapshots = [_row_to_record_dict(r) for r in before_raw_rows]
-            conn.execute(
-                f"DELETE FROM gacha_records WHERE account_id = ? AND id IN ({placeholders})",  # noqa: S608
-                [account_id, *record_ids],
-            )
+            for id_chunk in _iter_chunks(unique_ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                conn.execute(
+                    f"DELETE FROM gacha_records WHERE account_id = ? AND id IN ({placeholders})",  # noqa: S608
+                    [account_id, *id_chunk],
+                )
             conn.execute(
                 """
                 INSERT INTO record_edit_history (
@@ -837,8 +1118,16 @@ class Database:
             )
             return len(before_snapshots)
 
-    def recalculate_banners(self, account_id: int, banners_config: BannersConfig) -> int:
-        """幂等重算指定账号记录的 banner_id 与 is_rate_up，严格跳过 is_manual_override=1 的记录。"""
+    def recalculate_banners(
+        self,
+        account_id: int,
+        banners_config: BannersConfig,
+        *,
+        items_config: ItemsConfig | None = None,
+        force_overwrite_rate_up: bool = False,
+    ) -> int:
+        """幂等重算账号记录的 item_id/banner_id/is_rate_up（保留未收录期数与官方 UP）。"""
+        banner_by_id = {b.banner_id: b for b in banners_config.banners}
         # 预解析卡池时间范围：优先匹配有明确结束时间的限时池，同池按开始时间降序匹配最新一期
         parsed_banners = sorted(
             [
@@ -870,52 +1159,91 @@ class Database:
                 pulled_dt = parse_utc_iso8601(str(row_dict["pulled_at"]))
                 pool_type = str(row_dict["pool_type"])
 
-                matched_banner = None
-                for banner, start_dt, end_dt in parsed_banners:
-                    if banner.pool_type != pool_type:
-                        continue
-                    if pulled_dt >= start_dt and (end_dt is None or pulled_dt <= end_dt):
-                        matched_banner = banner
-                        break
+                # 1. 若传入词典且旧记录尚未解析出规范 item_id，先按名称/别名回填
+                new_item_id = row_dict["item_id"]
+                new_item_type = str(row_dict["item_type"])
+                new_mapping_version = str(row_dict["mapping_version"])
+                if items_config is not None and (new_item_id is None or new_item_type == "unknown"):
+                    matched_item = items_config.resolve_item(
+                        item_id=new_item_id, item_name=str(row_dict["item_name"])
+                    )
+                    if matched_item is not None:
+                        new_item_id = matched_item.item_id
+                        new_item_type = matched_item.item_type
+                        new_mapping_version = items_config.content_hash
 
-                new_banner_id = matched_banner.banner_id if matched_banner else None
-                new_is_rate_up: int | None = None
-                if matched_banner is not None and (
-                    matched_banner.up_5star_ids or matched_banner.up_4star_ids
-                ):
+                # 2. 优先按记录已有 banner_id 精确匹配（防止双卡池并行串判），否则按时间窗口匹配
+                matched_banner = None
+                existing_bid = row_dict["banner_id"]
+                if isinstance(existing_bid, str) and existing_bid in banner_by_id:
+                    cand = banner_by_id[existing_bid]
+                    if cand.pool_type == pool_type:
+                        matched_banner = cand
+
+                if matched_banner is None:
+                    for banner, start_dt, end_dt in parsed_banners:
+                        if banner.pool_type != pool_type:
+                            continue
+                        if pulled_dt >= start_dt and (end_dt is None or pulled_dt <= end_dt):
+                            matched_banner = banner
+                            break
+
+                # 未收录未来/自定义期数时保留既有 banner_id，绝不无条件清空为 None
+                new_banner_id = (
+                    matched_banner.banner_id if matched_banner is not None else existing_bid
+                )
+
+                # 保留官方采集源已核验的 is_rate_up（0/1），仅在缺失、verified 配置或显式强制时重算
+                existing_rate_up: int | None = row_dict["is_rate_up"]
+                new_is_rate_up: int | None = existing_rate_up
+                is_server_verified_up = (
+                    existing_rate_up is not None
+                    and str(row_dict["source"]) in ("http_cache", "http_manual_url")
+                    and banners_config.data_status != "verified"
+                    and not force_overwrite_rate_up
+                )
+                if matched_banner is not None and not is_server_verified_up:
                     rarity = int(row_dict["rarity"])
-                    item_id = row_dict["item_id"]
                     if rarity == 5:
-                        new_is_rate_up = (
-                            None
-                            if item_id is None
-                            else (1 if item_id in matched_banner.up_5star_ids else 0)
-                        )
+                        if matched_banner.up_5star_ids and new_item_id is not None:
+                            new_is_rate_up = 1 if new_item_id in matched_banner.up_5star_ids else 0
                     elif rarity == 4:
-                        new_is_rate_up = (
-                            None
-                            if item_id is None
-                            else (1 if item_id in matched_banner.up_4star_ids else 0)
-                        )
-                    else:
+                        if matched_banner.up_4star_ids and new_item_id is not None:
+                            new_is_rate_up = 1 if new_item_id in matched_banner.up_4star_ids else 0
+                    elif matched_banner.up_5star_ids or matched_banner.up_4star_ids:
                         new_is_rate_up = 0
 
                 if (
-                    row_dict["banner_id"] != new_banner_id
+                    row_dict["item_id"] != new_item_id
+                    or row_dict["item_type"] != new_item_type
+                    or row_dict["mapping_version"] != new_mapping_version
+                    or row_dict["banner_id"] != new_banner_id
                     or row_dict["is_rate_up"] != new_is_rate_up
                 ):
                     before_changed.append(row_dict)
                     updated = dict(row_dict)
+                    updated["item_id"] = new_item_id
+                    updated["item_type"] = new_item_type
+                    updated["mapping_version"] = new_mapping_version
                     updated["banner_id"] = new_banner_id
                     updated["is_rate_up"] = new_is_rate_up
                     after_changed.append(updated)
                     conn.execute(
                         """
                         UPDATE gacha_records
-                        SET banner_id = ?, is_rate_up = ?
+                        SET item_id = ?, item_type = ?, mapping_version = ?,
+                            banner_id = ?, is_rate_up = ?
                         WHERE id = ? AND account_id = ?
                         """,
-                        (new_banner_id, new_is_rate_up, row_dict["id"], account_id),
+                        (
+                            new_item_id,
+                            new_item_type,
+                            new_mapping_version,
+                            new_banner_id,
+                            new_is_rate_up,
+                            row_dict["id"],
+                            account_id,
+                        ),
                     )
 
             if before_changed:
@@ -948,6 +1276,24 @@ class Database:
             rows = self._conn.execute(sql, (account_id,)).fetchall()
             return [_row_to_edit_entry(r) for r in rows]
 
+    def discard_last_edit(self, account_id: int) -> EditHistoryEntry | None:
+        """跳过并标记一条因后续重导/删除冲突而失效的撤销历史项，防止撤销栈永久卡死。"""
+        with self._transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM record_edit_history
+                WHERE account_id = ? AND undone = 0
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            entry = _row_to_edit_entry(row)
+            conn.execute("UPDATE record_edit_history SET undone = 1 WHERE id = ?", (entry.id,))
+            return entry.model_copy(update={"undone": True})
+
     def undo_last_edit(self, account_id: int) -> EditHistoryEntry | None:
         """原子一步撤销指定账号最近一次未撤销的历史操作（insert / update / delete / recalc）。"""
         with self._transaction() as conn:
@@ -967,94 +1313,103 @@ class Database:
             before_rows: list[dict[str, Any]] = json.loads(entry.before_json)
             after_rows: list[dict[str, Any]] = json.loads(entry.after_json)
 
-            if entry.operation_type == "insert":
-                ids_to_remove = [int(item["id"]) for item in after_rows]
-                if ids_to_remove:
-                    placeholders = ",".join("?" for _ in ids_to_remove)
-                    conn.execute(
-                        f"DELETE FROM gacha_records "  # noqa: S608
-                        f"WHERE account_id = ? AND id IN ({placeholders})",
-                        [account_id, *ids_to_remove],
-                    )
-            elif entry.operation_type == "delete":
-                for snap in before_rows:
-                    conn.execute(
-                        """
-                        INSERT INTO gacha_records (
-                            id, account_id, remote_id, pool_type, banner_id, item_id,
-                            raw_item_id, item_name, item_type, rarity, is_rate_up,
-                            is_manual_override, pulled_at, source_order, seq_in_batch,
-                            source_batch_id, source_row_index, mapping_version,
-                            hash_version, record_hash, source, raw_payload, created_at
-                        ) VALUES (
-                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            try:
+                if entry.operation_type == "insert":
+                    ids_to_remove = [int(item["id"]) for item in after_rows]
+                    for id_chunk in _iter_chunks(ids_to_remove):
+                        placeholders = ",".join("?" for _ in id_chunk)
+                        conn.execute(
+                            f"DELETE FROM gacha_records "  # noqa: S608
+                            f"WHERE account_id = ? AND id IN ({placeholders})",
+                            [account_id, *id_chunk],
                         )
-                        """,
-                        (
-                            snap["id"],
-                            snap["account_id"],
-                            snap["remote_id"],
-                            snap["pool_type"],
-                            snap["banner_id"],
-                            snap["item_id"],
-                            snap["raw_item_id"],
-                            snap["item_name"],
-                            snap["item_type"],
-                            snap["rarity"],
-                            snap["is_rate_up"],
-                            snap["is_manual_override"],
-                            snap["pulled_at"],
-                            snap["source_order"],
-                            snap["seq_in_batch"],
-                            snap["source_batch_id"],
-                            snap["source_row_index"],
-                            snap["mapping_version"],
-                            snap["hash_version"],
-                            snap["record_hash"],
-                            snap["source"],
-                            snap["raw_payload"],
-                            snap["created_at"],
-                        ),
-                    )
-            elif entry.operation_type in ("update", "recalc"):
-                for snap in before_rows:
-                    conn.execute(
-                        """
-                        UPDATE gacha_records
-                        SET remote_id = ?, pool_type = ?, banner_id = ?, item_id = ?,
-                            raw_item_id = ?, item_name = ?, item_type = ?, rarity = ?,
-                            is_rate_up = ?, is_manual_override = ?, pulled_at = ?,
-                            source_order = ?, seq_in_batch = ?, source_batch_id = ?,
-                            source_row_index = ?, mapping_version = ?, hash_version = ?,
-                            record_hash = ?, source = ?, raw_payload = ?, created_at = ?
-                        WHERE id = ? AND account_id = ?
-                        """,
-                        (
-                            snap["remote_id"],
-                            snap["pool_type"],
-                            snap["banner_id"],
-                            snap["item_id"],
-                            snap["raw_item_id"],
-                            snap["item_name"],
-                            snap["item_type"],
-                            snap["rarity"],
-                            snap["is_rate_up"],
-                            snap["is_manual_override"],
-                            snap["pulled_at"],
-                            snap["source_order"],
-                            snap["seq_in_batch"],
-                            snap["source_batch_id"],
-                            snap["source_row_index"],
-                            snap["mapping_version"],
-                            snap["hash_version"],
-                            snap["record_hash"],
-                            snap["source"],
-                            snap["raw_payload"],
-                            snap["created_at"],
-                            snap["id"],
-                            account_id,
-                        ),
-                    )
+                elif entry.operation_type == "delete":
+                    for snap in before_rows:
+                        conn.execute(
+                            """
+                            INSERT INTO gacha_records (
+                                id, account_id, remote_id, pool_type, banner_id, item_id,
+                                raw_item_id, item_name, item_type, rarity, is_rate_up,
+                                is_manual_override, pulled_at, source_order, seq_in_batch,
+                                source_batch_id, source_row_index, mapping_version,
+                                hash_version, record_hash, source, raw_payload, created_at
+                            ) VALUES (
+                                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                            )
+                            """,
+                            (
+                                snap["id"],
+                                account_id,
+                                snap["remote_id"],
+                                snap["pool_type"],
+                                snap["banner_id"],
+                                snap["item_id"],
+                                snap["raw_item_id"],
+                                snap["item_name"],
+                                snap["item_type"],
+                                snap["rarity"],
+                                snap["is_rate_up"],
+                                snap["is_manual_override"],
+                                snap["pulled_at"],
+                                snap["source_order"],
+                                snap["seq_in_batch"],
+                                snap["source_batch_id"],
+                                snap["source_row_index"],
+                                snap["mapping_version"],
+                                snap["hash_version"],
+                                snap["record_hash"],
+                                snap["source"],
+                                snap["raw_payload"],
+                                snap["created_at"],
+                            ),
+                        )
+                elif entry.operation_type in ("update", "recalc"):
+                    for snap in before_rows:
+                        cur = conn.execute(
+                            """
+                            UPDATE gacha_records
+                            SET remote_id = ?, pool_type = ?, banner_id = ?, item_id = ?,
+                                raw_item_id = ?, item_name = ?, item_type = ?, rarity = ?,
+                                is_rate_up = ?, is_manual_override = ?, pulled_at = ?,
+                                source_order = ?, seq_in_batch = ?, source_batch_id = ?,
+                                source_row_index = ?, mapping_version = ?, hash_version = ?,
+                                record_hash = ?, source = ?, raw_payload = ?, created_at = ?
+                            WHERE id = ? AND account_id = ?
+                            """,
+                            (
+                                snap["remote_id"],
+                                snap["pool_type"],
+                                snap["banner_id"],
+                                snap["item_id"],
+                                snap["raw_item_id"],
+                                snap["item_name"],
+                                snap["item_type"],
+                                snap["rarity"],
+                                snap["is_rate_up"],
+                                snap["is_manual_override"],
+                                snap["pulled_at"],
+                                snap["source_order"],
+                                snap["seq_in_batch"],
+                                snap["source_batch_id"],
+                                snap["source_row_index"],
+                                snap["mapping_version"],
+                                snap["hash_version"],
+                                snap["record_hash"],
+                                snap["source"],
+                                snap["raw_payload"],
+                                snap["created_at"],
+                                snap["id"],
+                                account_id,
+                            ),
+                        )
+                        if cur.rowcount != 1:
+                            raise DatabaseError(
+                                "无法撤销：部分目标记录已被后续操作删除，事务已完整回滚。"
+                            )
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError(
+                    "无法撤销：记录与后续重新导入的数据发生主键或唯一指纹冲突（已回滚，可选择跳过该条失效撤销项）。"
+                ) from exc
 
             conn.execute(
                 "UPDATE record_edit_history SET undone = 1 WHERE id = ?",
@@ -1165,6 +1520,10 @@ class Database:
             raise DatabaseError("未配置备份目录，请传入 backup_dir 或在初始化时提供 backups_dir。")
         if keep_last < 1:
             raise DatabaseError("keep_last 必须 >= 1。")
+        if not _BACKUP_PREFIX_RE.fullmatch(prefix):
+            raise DatabaseError(
+                f"非法的备份文件前缀：'{prefix}'（仅允许字母、数字、下划线与连字符）。"
+            )
 
         safe_dir = reject_unsafe_path(target_dir, allow_missing=True).resolve()
         safe_dir.mkdir(parents=True, exist_ok=True)
@@ -1176,19 +1535,24 @@ class Database:
             self._ensure_open()
             online_backup_sqlite(self._conn, dest_file)
 
-        # 清理超出保留数量的同前缀旧备份（显式保护刚刚生成的 dest_file 绝不被误删）
-        others = sorted(
-            (p for p in safe_dir.glob(f"{prefix}_*.db") if p.resolve() != dest_file.resolve()),
-            key=lambda p: (p.stat().st_mtime_ns, p.name),
-            reverse=True,
-        )
-        for stale in others[keep_last - 1 :]:
-            stale.unlink(missing_ok=True)
+            # 在锁内清理超出保留数量的同前缀旧备份（显式保护 dest_file，并容忍并发删除）
+            candidates_with_mtime: list[tuple[int, str, Path]] = []
+            dest_resolved = dest_file.resolve()
+            for p in safe_dir.glob(f"{prefix}_*.db"):
+                try:
+                    if p.resolve() == dest_resolved:
+                        continue
+                    candidates_with_mtime.append((p.stat().st_mtime_ns, p.name, p))
+                except FileNotFoundError:
+                    continue
+            candidates_with_mtime.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            for _, _, stale in candidates_with_mtime[keep_last - 1 :]:
+                stale.unlink(missing_ok=True)
 
         return dest_file
 
     def _validate_backup_file(self, backup_path: Path) -> int:
-        """只读校验备份文件：SQLite 完整性、Schema 版本与必需核心表。返回备份的 user_version。"""
+        """只读深度校验备份文件：完整性、外键、禁触发器/视图/虚表、版本与全部 5 张核心表列。"""
         try:
             safe_backup = reject_unsafe_path(backup_path, allow_missing=False).resolve()
         except PathSecurityError as exc:
@@ -1197,10 +1561,9 @@ class Database:
         if not safe_backup.is_file() or safe_backup.stat().st_size == 0:
             raise BackupValidationError("备份文件不存在或为空文件。")
 
-        uri = f"{safe_backup.as_uri()}?mode=ro"
         conn: sqlite3.Connection | None = None
         try:
-            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+            conn = _open_sqlite_readonly(safe_backup)
             integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
             if not integrity_rows or str(integrity_rows[0][0]).lower() != "ok":
                 details = "; ".join(str(r[0]) for r in integrity_rows)
@@ -1215,36 +1578,44 @@ class Database:
                     f"当前支持 {self._target_version}），拒绝恢复。"
                 )
 
-            tables = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                ).fetchall()
-            }
+            # 拒绝恶意 TRIGGER / VIEW / VIRTUAL TABLE，防止恢复后执行非预期 SQL
+            schema_objects = conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+            tables: set[str] = set()
+            for obj_type, obj_name, obj_sql in schema_objects:
+                t_low = str(obj_type or "").lower()
+                n_str = str(obj_name or "")
+                sql_up = str(obj_sql or "").upper()
+                if t_low in ("trigger", "view"):
+                    raise BackupValidationError(
+                        f"安全拦截：备份文件包含非预期的数据库对象 {t_low} '{n_str}'。"
+                    )
+                if t_low == "table":
+                    if "CREATE VIRTUAL TABLE" in sql_up:
+                        raise BackupValidationError(
+                            f"安全拦截：备份文件包含非预期的虚拟表 '{n_str}'。"
+                        )
+                    tables.add(n_str)
+
             missing_tables = sorted(REQUIRED_V1_TABLES - tables)
             if missing_tables:
                 raise BackupValidationError(f"备份文件缺少必需核心表：{', '.join(missing_tables)}")
 
-            acct_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(accounts)").fetchall()}
-            rec_cols = {
-                str(r[1]) for r in conn.execute("PRAGMA table_info(gacha_records)").fetchall()
-            }
-            required_acct_cols = {"id", "uid", "region", "server_timezone"}
-            required_rec_cols = {
-                "id",
-                "account_id",
-                "pool_type",
-                "item_id",
-                "item_name",
-                "rarity",
-                "is_manual_override",
-                "pulled_at",
-                "record_hash",
-            }
-            if not required_acct_cols.issubset(acct_cols) or not required_rec_cols.issubset(
-                rec_cols
-            ):
-                raise BackupValidationError("备份文件核心表结构残缺，缺少必需字段。")
+            for table_name, req_cols in _REQUIRED_TABLE_COLUMNS.items():
+                actual_cols = {
+                    str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+                }
+                missing_cols = sorted(req_cols - actual_cols)
+                if missing_cols:
+                    raise BackupValidationError(
+                        f"备份文件表 '{table_name}' 结构残缺，"
+                        f"缺少必需字段：{', '.join(missing_cols)}"
+                    )
+
+            fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_violations:
+                raise BackupValidationError(
+                    f"备份文件存在 {len(fk_violations)} 处外键约束断裂（孤儿记录），拒绝恢复。"
+                )
             return version
         except sqlite3.DatabaseError as exc:
             raise BackupValidationError(f"备份文件损坏或非合法 SQLite 数据库：{exc}") from exc
@@ -1259,68 +1630,94 @@ class Database:
         pre_restore_backup_dir: Path | None = None,
         _post_restore_hook: Any = None,
     ) -> Path:
-        """安全恢复数据库：先执行 integrity_check 与版本校验，再自动热备份当前库，失败自动回滚。
+        """安全恢复数据库：锁内隔离复制并执行深度校验，自动热备份当前库，失败自动回滚。
 
         返回恢复前自动创建的当前库快照路径。
         """
-        self._validate_backup_file(backup_path)
-        safe_backup = reject_unsafe_path(backup_path, allow_missing=False).resolve()
+        try:
+            safe_backup = reject_unsafe_path(backup_path, allow_missing=False).resolve()
+        except PathSecurityError as exc:
+            raise BackupValidationError(f"备份路径不安全：{exc}") from exc
         if safe_backup == self._db_path:
             raise BackupValidationError("不能使用当前正在运行的数据库文件恢复自身。")
 
-        snap_dir = pre_restore_backup_dir or self._backups_dir or (self._db_path.parent / "backups")
+        snap_dir = reject_unsafe_path(
+            pre_restore_backup_dir or self._backups_dir or (self._db_path.parent / "backups"),
+            allow_missing=True,
+        ).resolve()
+        snap_dir.mkdir(parents=True, exist_ok=True)
 
         with self._lock:
             self._ensure_open()
             if self._conn.in_transaction:
                 raise DatabaseError("存在未提交事务，禁止在事务内执行数据库恢复。")
 
-            # 1. 恢复前强制自动热备份当前库
-            pre_snapshot = self.backup_database(snap_dir, keep_last=20, prefix="pre_restore")
-
-            # 2. 通过 SQLite 官方在线备份 API 将校验通过的备份写入当前库，失败则回滚至 pre_snapshot
-            src_conn: sqlite3.Connection | None = None
+            # 0. 先隔离复制到私有临时目录，对同一冻结副本完成校验与恢复（彻底消除 TOCTOU）
+            staging_dir = Path(tempfile.mkdtemp(prefix=".restore_stage_", dir=str(snap_dir)))
+            staged_backup = staging_dir / "candidate.db"
             try:
-                src_conn = sqlite3.connect(
-                    f"{safe_backup.as_uri()}?mode=ro",
-                    uri=True,
-                    isolation_level=None,
-                )
-                src_conn.backup(self._conn)
-                src_conn.close()
-                src_conn = None
-
-                self._configure_pragmas()
-                run_migrations(
-                    self._conn,
-                    db_path=self._db_path,
-                    backup_dir=snap_dir,
-                    target_version=self._target_version,
-                    migrations=self._migrations,
-                )
-
-                if callable(_post_restore_hook):
-                    _post_restore_hook()
-
-                integrity = str(self._conn.execute("PRAGMA integrity_check").fetchone()[0]).lower()
-                if integrity != "ok":
-                    raise DatabaseError(f"恢复后完整性复检失败：{integrity}")
-            except Exception as exc:
-                if src_conn is not None:
-                    src_conn.close()
-                # 自动回滚至恢复前热备份快照
-                rollback_conn = sqlite3.connect(
-                    f"{pre_snapshot.as_uri()}?mode=ro",
-                    uri=True,
-                    isolation_level=None,
-                )
                 try:
-                    rollback_conn.backup(self._conn)
-                    self._configure_pragmas()
-                finally:
-                    rollback_conn.close()
-                if isinstance(exc, (BackupValidationError, DatabaseError, DatabaseMigrationError)):
-                    raise
-                raise DatabaseError(f"恢复过程中断并已自动回滚至原库：{exc}") from exc
+                    shutil.copy2(safe_backup, staged_backup)
+                    # 若源备份伴随 WAL/SHM，一并带入确保可读完整快照
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = safe_backup.with_name(safe_backup.name + suffix)
+                        if sidecar.is_file():
+                            dst_sidecar = staged_backup.with_name(staged_backup.name + suffix)
+                            shutil.copy2(sidecar, dst_sidecar)
+                except OSError as exc:
+                    raise BackupValidationError(f"无法读取备份文件：{exc}") from exc
 
-            return pre_snapshot
+                self._validate_backup_file(staged_backup)
+
+                # 1. 恢复前强制自动热备份当前库
+                pre_snapshot = self.backup_database(snap_dir, keep_last=20, prefix="pre_restore")
+
+                # 2. 通过 SQLite 官方在线备份 API 将校验隔离副本写入当前库，失败则自动回滚
+                src_conn: sqlite3.Connection | None = None
+                try:
+                    src_conn = _open_sqlite_readonly(staged_backup)
+                    src_conn.backup(self._conn)
+                    src_conn.close()
+                    src_conn = None
+
+                    self._configure_pragmas()
+                    run_migrations(
+                        self._conn,
+                        db_path=self._db_path,
+                        backup_dir=snap_dir,
+                        target_version=self._target_version,
+                        migrations=self._migrations,
+                    )
+
+                    if callable(_post_restore_hook):
+                        _post_restore_hook()
+
+                    integrity = str(
+                        self._conn.execute("PRAGMA integrity_check").fetchone()[0]
+                    ).lower()
+                    if integrity != "ok":
+                        raise DatabaseError(f"恢复后完整性复检失败：{integrity}")
+                except Exception as exc:
+                    if src_conn is not None:
+                        src_conn.close()
+                    if self._conn.in_transaction:
+                        try:
+                            self._conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    # 自动回滚至恢复前热备份快照
+                    rollback_conn = _open_sqlite_readonly(pre_snapshot)
+                    try:
+                        rollback_conn.backup(self._conn)
+                        self._configure_pragmas()
+                    finally:
+                        rollback_conn.close()
+                    if isinstance(
+                        exc, (BackupValidationError, DatabaseError, DatabaseMigrationError)
+                    ):
+                        raise
+                    raise DatabaseError(f"恢复过程中断并已自动回滚至原库：{exc}") from exc
+
+                return pre_snapshot
+            finally:
+                shutil.rmtree(staging_dir, ignore_errors=True)

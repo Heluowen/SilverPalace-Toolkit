@@ -13,13 +13,17 @@ from typing import Final
 
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
-from silver_palace import APP_NAME
+from silver_palace import APP_NAME, __version__
 from silver_palace.config_loader import ConfigBundle
 from silver_palace.gacha.luck_engine import LuckReport
 from silver_palace.gacha.stats import AccountGachaSummary, GoldPullEvent, effective_gold_cost
 from silver_palace.models.schema import ALL_POOL_TYPES, Account
 from silver_palace.paths import AppPaths, reject_unsafe_path
-from silver_palace.sharing.item_icons import IconRegistry
+from silver_palace.sharing.item_icons import (
+    IconRegistry,
+    IconSecurityError,
+    load_validated_rgba_image,
+)
 
 OUTPUT_WIDTH: Final[int] = 1080
 RENDER_SCALE: Final[int] = 2
@@ -82,6 +86,7 @@ class _RosterEntry:
     display_name: str
     count: int
     best_pulls: int
+    limited_tag: str = ""  # "up" | "off" | ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +95,7 @@ class _SpotlightGold:
     display_name: str
     pool_label: str
     event: GoldPullEvent
+    resets_on: str = "any_5star"
 
 
 def _discover_font_candidates(*, bold: bool) -> list[Path]:
@@ -199,6 +205,20 @@ def truncate_text_to_width(
     return best or ellipsis
 
 
+def _sanitize_dossier_nickname(account: Account, *, hide_uid: bool) -> str:
+    """隐藏 UID 模式下同步清洗含明文/掩码 UID 的默认昵称（M17）。"""
+    display_nick = account.nickname.strip()
+    if hide_uid:
+        masked_uid_hint = f"{account.uid[:2]}***{account.uid[-2:]}" if len(account.uid) > 4 else ""
+        if (
+            account.uid in display_nick
+            or (masked_uid_hint and masked_uid_hint in display_nick)
+            or _AUTO_MASKED_NICK_RE.match(display_nick)
+        ):
+            return "白银侦探"
+    return display_nick or "白银侦探"
+
+
 def suggest_dossier_filename(
     account: Account,
     *,
@@ -296,15 +316,19 @@ def _paste_rounded(
     canvas.alpha_composite(clipped, xy)
 
 
+_AUTO_MASKED_NICK_RE = re.compile(r"^白银侦探[·\-\s]+[A-Za-z0-9*]+$")
+
+
 def _load_app_crest(paths: AppPaths, size: int) -> Image.Image | None:
-    """加载内置《白银之城》液银火漆徽标（缺失时优雅跳过）。"""
+    """加载内置《白银之城》液银火漆徽标（经统一图标防炸弹安全校验，缺失或异常时优雅跳过）。"""
     icon_path = paths.bundled_icons_dir / "app_icon.png"
     if not icon_path.is_file():
         return None
     try:
-        with Image.open(icon_path) as raw:
-            crest = raw.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
-    except OSError:
+        raw_rgba, _, _, _ = load_validated_rgba_image(icon_path, expected_extension=".png")
+        crest = raw_rgba.resize((size, size), Image.Resampling.LANCZOS)
+        raw_rgba.close()
+    except (IconSecurityError, OSError, ValueError):
         return None
     mask = Image.new("L", (size, size), 0)
     md = ImageDraw.Draw(mask)
@@ -325,9 +349,9 @@ def _draw_radar_chart(
     font_label: FontType,
     scale: int,
 ) -> None:
-    """原生 Pillow 矢量绘制四维欧气雷达图（透明叠层 + 四向安全对齐）。"""
-    dim_order = ("u_gold", "u_up", "u_pity", "u_4star")
-    angles = (-math.pi / 2.0, 0.0, math.pi / 2.0, math.pi)
+    """原生 Pillow 矢量绘制五维欧气雷达图（正五边形透明叠层 + 五向安全防越界对齐）。"""
+    dim_order = ("u_gold", "u_limited", "u_pity", "u_steady", "u_4star")
+    angles = tuple(-math.pi / 2.0 + i * (2.0 * math.pi / 5.0) for i in range(5))
     grid_color = (64, 98, 140, 150)
 
     for ring_ratio in (0.33, 0.66, 1.0):
@@ -344,8 +368,8 @@ def _draw_radar_chart(
 
     data_pts: list[tuple[float, float]] = []
     for key, a in zip(dim_order, angles, strict=True):
-        dim = report.dimensions[key]
-        val = 50.0 if dim.score is None else max(10.0, min(100.0, dim.score))
+        dim = report.dimensions.get(key)
+        val = 50.0 if dim is None or dim.score is None else max(10.0, min(100.0, dim.score))
         r = radius * (val / 100.0)
         data_pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
 
@@ -363,29 +387,33 @@ def _draw_radar_chart(
         dot_r = 5 * scale
         draw.ellipse((px - dot_r, py - dot_r, px + dot_r, py + dot_r), fill=CHAMPAGNE_GOLD)
 
-    gap = 18 * scale
-    for key, a in zip(dim_order, angles, strict=True):
-        dim = report.dimensions[key]
-        val_txt = f"{dim.score:.0f}" if dim.score is not None else "--"
-        caption = f"{dim.label} {val_txt}"
-        fill = SILVER_TEXT if dim.active else MUTED_TEXT
-
-        if abs(a + math.pi / 2.0) < 0.01:
-            _draw_text(
-                draw, (cx, cy - radius - gap), caption, fill=fill, font=font_label, anchor="mb"
-            )
-        elif abs(a - math.pi / 2.0) < 0.01:
-            _draw_text(
-                draw, (cx, cy + radius + gap), caption, fill=fill, font=font_label, anchor="ma"
-            )
-        elif abs(a) < 0.01:
-            _draw_text(
-                draw, (cx + radius + gap, cy), caption, fill=fill, font=font_label, anchor="lm"
-            )
+    gap = 14 * scale
+    for idx, (key, a) in enumerate(zip(dim_order, angles, strict=True)):
+        dim = report.dimensions.get(key)
+        if dim is not None:
+            val_txt = f"{dim.score:.0f}" if dim.score is not None else "--"
+            caption = f"{dim.label} {val_txt}"
+            fill = SILVER_TEXT if dim.active else MUTED_TEXT
         else:
+            caption = "--"
+            fill = MUTED_TEXT
+
+        vx = cx + radius * math.cos(a)
+        vy = cy + radius * math.sin(a)
+        if idx == 0:  # 顶（出金效率）
+            _draw_text(draw, (cx, vy - gap), caption, fill=fill, font=font_label, anchor="mb")
+        elif idx == 1:  # 右上（限定效率）
+            _draw_text(draw, (vx + gap, vy), caption, fill=fill, font=font_label, anchor="lm")
+        elif idx == 2:  # 右下（提前爆发）
             _draw_text(
-                draw, (cx - radius - gap, cy), caption, fill=fill, font=font_label, anchor="rm"
+                draw, (vx - 6 * scale, vy + gap), caption, fill=fill, font=font_label, anchor="la"
             )
+        elif idx == 3:  # 左下（抗非稳健）
+            _draw_text(
+                draw, (vx + 6 * scale, vy + gap), caption, fill=fill, font=font_label, anchor="ra"
+            )
+        else:  # 左上（紫光手气）
+            _draw_text(draw, (vx - gap, vy), caption, fill=fill, font=font_label, anchor="rm")
 
 
 def _collect_roster_5star(
@@ -397,6 +425,7 @@ def _collect_roster_5star(
     display_map: dict[str, str] = {}
     icon_map: dict[str, str | None] = {}
     best_pulls_map: dict[str, int] = {}
+    tag_map: dict[str, str] = {}
 
     for pool_type in ALL_POOL_TYPES:
         resets_on = bundle.rules.pools[pool_type].hard_pity_resets_on
@@ -410,6 +439,12 @@ def _collect_roster_5star(
             prev_best = best_pulls_map.get(key)
             if prev_best is None or cost < prev_best:
                 best_pulls_map[key] = cost
+            if resets_on == "rate_up_5star" and ev.is_rate_up is True:
+                tag_map[key] = "up"
+            elif resets_on == "rate_up_5star" and ev.is_rate_up is False:
+                tag_map.setdefault(key, "off")
+            else:
+                tag_map.setdefault(key, "")
             if resolved is not None:
                 display_map[key] = resolved.name
                 icon_map[key] = resolved.icon_id
@@ -427,6 +462,7 @@ def _collect_roster_5star(
             display_name=display_map[k],
             count=cnt,
             best_pulls=best_pulls_map[k],
+            limited_tag=tag_map.get(k, ""),
         )
         for k, cnt in ranked[:MAX_ROSTER_ITEMS]
     ]
@@ -477,6 +513,7 @@ def _pick_spotlight_gold(
                         display_name=name,
                         pool_label=ps.display_name,
                         event=ev,
+                        resets_on=resets_on,
                     ),
                 )
             )
@@ -495,6 +532,21 @@ def _overall_avg_pulls(summary: AccountGachaSummary) -> float | None:
     if not all_used:
         return None
     return sum(all_used) / len(all_used)
+
+
+def _kpi_avg_pulls(summary: AccountGachaSummary) -> tuple[str, float | None]:
+    """返回战报顶部均抽 KPI：存在限定 UP 金时按真实大保底统计限定均抽，否则回退全池均抽。"""
+    limited_up_costs = [
+        effective_gold_cost(ev, hard_pity_resets_on=ps.hard_pity_resets_on)
+        for pool_type in ALL_POOL_TYPES
+        for ps in (summary.pools[pool_type],)
+        if ps.hard_pity_resets_on == "rate_up_5star"
+        for ev in ps.gold_events
+        if ev.is_rate_up is True
+    ]
+    if limited_up_costs:
+        return "限定均抽", sum(limited_up_costs) / len(limited_up_costs)
+    return "平均出金", _overall_avg_pulls(summary)
 
 
 def _grade_accent_color(grade: str) -> tuple[int, int, int, int]:
@@ -526,7 +578,7 @@ def render_gacha_dossier(
     recent_golds = _collect_recent_golds(summary, bundle)
     spotlight_pair = _pick_spotlight_gold(summary, bundle)
     spotlight, spotlight_cost = spotlight_pair if spotlight_pair is not None else (None, 0)
-    avg_5star = _overall_avg_pulls(summary)
+    avg_kpi_label, avg_kpi_val = _kpi_avg_pulls(summary)
 
     # 动态布局高度（严格控制在 MAX_OUTPUT_HEIGHT 内）
     hero_bottom = 264 * s
@@ -569,6 +621,7 @@ def render_gacha_dossier(
     f_tiny_b = load_cjk_font(13 * s, bold=True)
     f_tl_name = load_cjk_font(17 * s, bold=True)
     f_tl_val = load_cjk_font(18 * s, bold=True)
+    f_tl_val_compact = load_cjk_font(15 * s, bold=True)
     f_grade = load_cjk_font((48 if len(luck_report.grade) > 1 else 58) * s, bold=True)
     f_grade_sub = load_cjk_font(16 * s, bold=True)
     f_watermark = load_cjk_font((240 if len(luck_report.grade) > 1 else 320) * s, bold=True)
@@ -610,11 +663,7 @@ def render_gacha_dossier(
     if crest is not None:
         canvas.alpha_composite(crest, (pad, y))
 
-    edition_label = (
-        "SILVER PALACE · EDITION 01 · 预览规则"
-        if bundle.has_preview_data
-        else "SILVER PALACE · EDITION 01"
-    )
+    edition_label = "SILVER PALACE · EDITION 01"
     _draw_text(draw, (title_x, y + 6 * s), edition_label, fill=ACCENT_BLUE, font=f_edition)
     _draw_text(draw, (title_x, y + 32 * s), "白银之城 · 破幕战报", fill=SILVER_TEXT, font=f_title)
 
@@ -627,7 +676,8 @@ def render_gacha_dossier(
         cur_x += (bw + 3) * s
 
     uid_tag = "UID 已隐藏" if hide_uid else f"UID {account.uid}"
-    safe_nick = truncate_text_to_width(draw, account.nickname, f_meta, 180 * s)
+    display_nick = _sanitize_dossier_nickname(account, hide_uid=hide_uid)
+    safe_nick = truncate_text_to_width(draw, display_nick, f_meta, 180 * s)
     meta_raw = (
         f"NO. SP-{summary.total_pulls:05d}  ·  {safe_nick}  ·  "
         f"{uid_tag}  ·  {account.region.upper()}"
@@ -721,7 +771,12 @@ def render_gacha_dossier(
 
     spot_text_max_w = (w - pad - 28 * s) - (pad + 232 * s)
     if spotlight is not None:
-        up_phrase = "限定入魂" if spotlight.event.is_rate_up is True else "破幕出金"
+        if spotlight.event.is_rate_up is True:
+            up_phrase = "限定入魂"
+        elif spotlight.resets_on == "rate_up_5star" and spotlight.event.is_rate_up is False:
+            up_phrase = "常驻出金"
+        else:
+            up_phrase = "破幕出金"
         raw_headline = f"{spotlight.display_name} · {spotlight_cost} 抽{up_phrase}"
         extra_note = (
             luck_report.sample_notice
@@ -752,11 +807,11 @@ def render_gacha_dossier(
     )
 
     # 4 枚玻璃态迷你数据胶囊
-    avg_disp = f"{avg_5star:.1f}" if avg_5star is not None else "--"
+    avg_disp = f"{avg_kpi_val:.1f}" if avg_kpi_val is not None else "--"
     kpi_pills: tuple[tuple[str, str, tuple[int, int, int, int]], ...] = (
         (f"{summary.total_pulls:,}", "累计抽数", ACCENT_BLUE),
         (f"{summary.total_5star}", "五星总数", CHAMPAGNE_GOLD),
-        (avg_disp, "平均出金", EMERALD_COLOR),
+        (avg_disp, avg_kpi_label, EMERALD_COLOR),
         (f"{summary.estimated_currency_spent:,}", "晶体消耗", SILVER_TEXT),
     )
     pill_w = 166 * s
@@ -782,7 +837,7 @@ def render_gacha_dossier(
     y += spot_h + gap
 
     # ------------------------------------------------------------------
-    # 3. 杂志双栏：左半四维欧气雷达 + 右半五池保底追踪
+    # 3. 杂志双栏：左半五维欧气雷达 + 右半五池保底追踪
     # ------------------------------------------------------------------
     left_w = 430 * s
     right_x = pad + left_w + 20 * s
@@ -795,13 +850,13 @@ def render_gacha_dossier(
         outline=CARD_BORDER,
         width=2 * s,
     )
-    _draw_text(draw, (pad + 24 * s, y + 20 * s), "四维欧气雷达", fill=SILVER_TEXT, font=f_h2)
+    _draw_text(draw, (pad + 24 * s, y + 20 * s), "五维欧气雷达", fill=SILVER_TEXT, font=f_h2)
     _draw_radar_chart(
         canvas,
         draw,
         cx=pad + left_w // 2,
-        cy=y + 204 * s,
-        radius=88 * s,
+        cy=y + 206 * s,
+        radius=78 * s,
         report=luck_report,
         font_label=f_small_b,
         scale=s,
@@ -942,16 +997,23 @@ def render_gacha_dossier(
                     font=f_body_b,
                     anchor="mm",
                 )
-                sub_tag = (
-                    f"最欧 {entry.best_pulls} 抽"
-                    if entry.count > 1
-                    else f"★★★★★  {entry.best_pulls} 抽"
-                )
+                if entry.count > 1:
+                    sub_tag = f"最欧 {entry.best_pulls} 抽"
+                    sub_color = CHAMPAGNE_GOLD
+                elif entry.limited_tag == "up":
+                    sub_tag = f"限定UP · {entry.best_pulls} 抽"
+                    sub_color = CHAMPAGNE_GOLD
+                elif entry.limited_tag == "off":
+                    sub_tag = f"常驻 · {entry.best_pulls} 抽"
+                    sub_color = ACCENT_BLUE
+                else:
+                    sub_tag = f"★★★★★  {entry.best_pulls} 抽"
+                    sub_color = CHAMPAGNE_GOLD
                 _draw_text(
                     draw,
                     (tx + tw / 2.0, ty + 176 * s),
                     truncate_text_to_width(draw, sub_tag, f_tiny_b, tw - 12 * s),
-                    fill=CHAMPAGNE_GOLD,
+                    fill=sub_color,
                     font=f_tiny_b,
                     anchor="mm",
                 )
@@ -981,8 +1043,15 @@ def render_gacha_dossier(
                 anchor="mm",
             )
         else:
+            has_gap_detail = any(
+                resets_on == "rate_up_5star"
+                and ev.is_rate_up is True
+                and ev.pity_used != ev.pulls_used
+                for _pn, _hp, resets_on, ev in recent_golds
+            )
             bar_x0 = pad + 372 * s
-            bar_w = w - pad - 140 * s - bar_x0
+            right_reserve = 216 * s if has_gap_detail else 140 * s
+            bar_w = w - pad - right_reserve - bar_x0
             for idx, (pool_name, hard_pity, resets_on, ev) in enumerate(recent_golds):
                 ry = y + 84 * s + idx * 48 * s
                 if ry + 18 * s > y + tl_h:
@@ -1003,7 +1072,12 @@ def render_gacha_dossier(
                     font=f_body_b,
                     anchor="lm",
                 )
-                tag_suffix = " [常驻]" if ev.is_rate_up is False else ""
+                if resets_on == "rate_up_5star" and ev.is_rate_up is True:
+                    tag_suffix = " [限定UP]"
+                elif ev.is_rate_up is False:
+                    tag_suffix = " [常驻]"
+                else:
+                    tag_suffix = ""
                 label_txt = truncate_text_to_width(
                     draw,
                     f"{ev.item_name}{tag_suffix}  ·  {pool_name}",
@@ -1030,12 +1104,22 @@ def render_gacha_dossier(
                     radius=9 * s,
                     fill=bar_c,
                 )
+                if (
+                    resets_on == "rate_up_5star"
+                    and ev.is_rate_up is True
+                    and ev.pity_used != ev.pulls_used
+                ):
+                    cost_txt = f"{cost} 抽 (距上金 {ev.pulls_used})"
+                    val_font = f_tl_val_compact
+                else:
+                    cost_txt = f"{cost} 抽"
+                    val_font = f_tl_val
                 _draw_text(
                     draw,
                     (w - pad - 30 * s, ry),
-                    f"{cost} 抽",
+                    cost_txt,
                     fill=bar_c,
-                    font=f_tl_val,
+                    font=val_font,
                     anchor="rm",
                 )
 
@@ -1045,7 +1129,7 @@ def render_gacha_dossier(
     _draw_text(
         draw,
         (pad, h - 38 * s),
-        f"SILVER PALACE DOSSIER · {APP_NAME} · 仅供娱乐参考",
+        f"SILVER PALACE DOSSIER · {APP_NAME} v{__version__} · 仅供娱乐参考",
         fill=MUTED_TEXT,
         font=f_small,
         anchor="lm",

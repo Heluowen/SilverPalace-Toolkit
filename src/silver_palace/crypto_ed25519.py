@@ -173,11 +173,13 @@ def ed25519_verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
 # =============================================================================
 @dataclass(frozen=True, slots=True)
 class AuthenticodeResult:
-    """Windows Authenticode 代码签名验证结果。"""
+    """Windows Authenticode 代码签名验证结果（支持签名主体 Subject 与证书指纹钉扎）。"""
 
     trusted: bool
     status_code: int
     message: str
+    signer_subject: str | None = None
+    signer_thumbprint_sha256: str | None = None
 
 
 class _GUID(ctypes.Structure):
@@ -220,8 +222,105 @@ class _WinTrustData(ctypes.Structure):
     ]
 
 
-def verify_authenticode_win32(file_path: Path) -> AuthenticodeResult:
-    """调用 Windows 原生 WinVerifyTrust 校验 PE/EXE 的 Authenticode 数字签名可信链。"""
+def _extract_authenticode_signer_info(file_path: Path) -> tuple[str | None, str | None]:
+    """通过 Win32 crypt32.CryptQueryObject 提取 PE 代码签名者证书的 Subject 与 SHA-256 指纹。"""
+    if sys.platform != "win32":
+        return None, None
+    crypt32 = ctypes.windll.crypt32
+
+    class _CertContext(ctypes.Structure):
+        _fields_ = [
+            ("dwCertEncodingType", ctypes.c_uint32),
+            ("pbCertEncoded", ctypes.POINTER(ctypes.c_ubyte)),
+            ("cbCertEncoded", ctypes.c_uint32),
+            ("pCertInfo", ctypes.c_void_p),
+            ("hCertStore", ctypes.c_void_p),
+        ]
+
+    cert_query_object_file = 1
+    cert_query_content_flag_pkcs7_signed_embed = 1 << 10
+    cert_query_format_flag_binary = 1 << 1
+    cert_name_simple_display_type = 4
+
+    h_store = ctypes.c_void_p()
+    h_msg = ctypes.c_void_p()
+    crypt32.CryptQueryObject.argtypes = [
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    crypt32.CryptQueryObject.restype = ctypes.c_int
+
+    ok = crypt32.CryptQueryObject(
+        cert_query_object_file,
+        str(file_path.resolve()),
+        cert_query_content_flag_pkcs7_signed_embed,
+        cert_query_format_flag_binary,
+        0,
+        None,
+        None,
+        None,
+        ctypes.byref(h_store),
+        ctypes.byref(h_msg),
+        None,
+    )
+    if not ok or not h_store.value:
+        return None, None
+
+    crypt32.CertEnumCertificatesInStore.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    crypt32.CertEnumCertificatesInStore.restype = ctypes.POINTER(_CertContext)
+    crypt32.CertGetNameStringW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+    ]
+    crypt32.CertGetNameStringW.restype = ctypes.c_uint32
+    crypt32.CertFreeCertificateContext.argtypes = [ctypes.c_void_p]
+    crypt32.CertCloseStore.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    crypt32.CryptMsgClose.argtypes = [ctypes.c_void_p]
+
+    subject: str | None = None
+    thumb_sha256: str | None = None
+    try:
+        ctx_ptr = crypt32.CertEnumCertificatesInStore(h_store, None)
+        if ctx_ptr:
+            try:
+                ctx = ctx_ptr.contents
+                der = bytes(ctypes.string_at(ctx.pbCertEncoded, ctx.cbCertEncoded))
+                thumb_sha256 = hashlib.sha256(der).hexdigest()
+                buf = ctypes.create_unicode_buffer(512)
+                n = crypt32.CertGetNameStringW(
+                    ctx_ptr, cert_name_simple_display_type, 0, None, buf, 512
+                )
+                if n > 1:
+                    subject = buf.value.strip()
+            finally:
+                crypt32.CertFreeCertificateContext(ctx_ptr)
+    finally:
+        crypt32.CertCloseStore(h_store, 0)
+        if h_msg.value:
+            crypt32.CryptMsgClose(h_msg)
+    return subject, thumb_sha256
+
+
+def verify_authenticode_win32(
+    file_path: Path,
+    *,
+    expected_subject_substring: str | None = None,
+    expected_thumbprint_sha256: str | None = None,
+) -> AuthenticodeResult:
+    """调用 Windows WinVerifyTrust 校验 PE/EXE 的 Authenticode 签名链，并可选钉扎发布者指纹。"""
     if sys.platform != "win32":
         return AuthenticodeResult(
             trusted=False,
@@ -281,12 +380,41 @@ def verify_authenticode_win32(file_path: Path) -> AuthenticodeResult:
         trust_data.dwStateAction = 2  # WTD_STATEACTION_CLOSE
         wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(trust_data))
 
-    if status == 0:
+    if status != 0:
         return AuthenticodeResult(
-            trusted=True, status_code=0, message="Authenticode 代码签名有效。"
+            trusted=False,
+            status_code=status,
+            message=(
+                f"Authenticode 代码签名未通过校验（WinVerifyTrust=0x{status & 0xFFFFFFFF:08X}）。"
+            ),
         )
+
+    signer_subject, signer_thumb = _extract_authenticode_signer_info(file_path)
+    if expected_thumbprint_sha256 is not None:
+        want = expected_thumbprint_sha256.strip().lower()
+        if not signer_thumb or signer_thumb.lower() != want:
+            return AuthenticodeResult(
+                trusted=False,
+                status_code=-3,
+                message="Authenticode 签名证书 SHA-256 指纹与预期发布者不匹配。",
+                signer_subject=signer_subject,
+                signer_thumbprint_sha256=signer_thumb,
+            )
+    if expected_subject_substring is not None:
+        want_sub = expected_subject_substring.strip().lower()
+        if not signer_subject or want_sub not in signer_subject.lower():
+            return AuthenticodeResult(
+                trusted=False,
+                status_code=-4,
+                message="Authenticode 签名主体 Subject 与预期发布者不匹配。",
+                signer_subject=signer_subject,
+                signer_thumbprint_sha256=signer_thumb,
+            )
+
     return AuthenticodeResult(
-        trusted=False,
-        status_code=status,
-        message=f"Authenticode 代码签名未通过校验（WinVerifyTrust=0x{status & 0xFFFFFFFF:08X}）。",
+        trusted=True,
+        status_code=0,
+        message="Authenticode 代码签名有效。",
+        signer_subject=signer_subject,
+        signer_thumbprint_sha256=signer_thumb,
     )

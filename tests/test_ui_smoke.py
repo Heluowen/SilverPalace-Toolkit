@@ -93,9 +93,10 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
         window.navigate_to(route)
         qtbot.wait(10)
 
-    # R1：验证主窗口全部 QLabel 与 SafeInfoBar 均锁定 PlainText，杜绝富文本/HTML 注入
+    # R1：验证主窗口全部 QLabel 与 SafeInfoBar 均锁定 PlainText，且已移除 UI 预览数据提示横幅
     for lbl in window.findChildren(QLabel):
         assert lbl.textFormat() == Qt.TextFormat.PlainText
+        assert "预览数据" not in lbl.text()
     safe_bar = SafeInfoBar.warning(
         title="<b>HTML</b>",
         content='<img src="file:///C:/nonexistent.png">测试',
@@ -194,6 +195,12 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     assert window.state.current_luck.simulations == 20_000
     radar_px = window.luck_page.radar_chart.grab()
     assert not radar_px.isNull() and radar_px.width() > 0
+    # 验证窄宽下五维雷达图安全缩放防右侧标签裁切
+    window.luck_page.radar_chart.resize(340, 276)
+    narrow_radar_px = window.luck_page.radar_chart.grab()
+    assert (
+        not narrow_radar_px.isNull() and int(narrow_radar_px.deviceIndependentSize().width()) == 340
+    )
 
     # 6. 手动补录 + 新手池快速补录预警与一步撤销 + 破幕明细页勾选多选批量修改与删除
     window.navigate_to("collector")

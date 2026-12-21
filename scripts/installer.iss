@@ -2,10 +2,10 @@
 ; P2-UI-04：安装目录与用户数据目录严格分离；卸载默认保留用户数据库与备份（除非用户主动勾选确认）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.5"
+  #define MyAppVersion "1.0.6"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\dist\SilverPalace-Toolkit-v1.0.5-win64-portable"
+  #define MySourceDir "..\dist\SilverPalace-Toolkit-v1.0.6-win64-portable"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"
@@ -37,6 +37,10 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescription: "附加任务："; Flags: unchecked
 
+[InstallDelete]
+; 覆盖升级前先清空旧版 app 子目录，杜绝新旧 PyInstaller DLL/扩展模块混杂
+Type: filesandordirs; Name: "{app}\app"
+
 [Files]
 Source: "{#MySourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -51,12 +55,38 @@ Filename: "{app}\SilverPalace-Toolkit.exe"; Description: "立即启动白银之�
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   UserDataDir: String;
+  ProxyCaDir: String;
+  ResultCode: Integer;
 begin
   // 卸载默认保留用户数据库（{localappdata}\SilverPalace-Toolkit）
-  // 仅当用户主动点击“是”明确确认清除数据时才执行删除
+  // 同时检测并询问清理本机定向代理 CA 证书，避免卸载后残留受信任根证书
   if CurUninstallStep = usPostUninstall then
   begin
     UserDataDir := ExpandConstant('{localappdata}\SilverPalace-Toolkit');
+    ProxyCaDir := UserDataDir + '\proxy_ca';
+    if DirExists(ProxyCaDir) then
+    begin
+      if (not UninstallSilent) and (SuppressibleMsgBox(
+        '检测到本机曾启用定向 HTTPS 代理抓取并安装过私有代理根证书：' + #13#10 +
+        'SilverPalace-Toolkit Local Proxy CA' + #13#10 + #13#10 +
+        '是否同时从当前用户受信任根证书库卸载该证书并清理代理证书目录？（推荐选择“是”）',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON1,
+        IDYES
+      ) = IDYES) then
+      begin
+        Exec(
+          ExpandConstant('{sys}\certutil.exe'),
+          '-user -delstore Root "SilverPalace-Toolkit Local Proxy CA"',
+          '',
+          SW_HIDE,
+          ewWaitUntilTerminated,
+          ResultCode
+        );
+        DelTree(ProxyCaDir, True, True, True);
+      end;
+    end;
+
     if DirExists(UserDataDir) then
     begin
       if (not UninstallSilent) and (SuppressibleMsgBox(

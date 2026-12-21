@@ -332,10 +332,11 @@ def test_luck_engine_tail_pity_99_pulls_no_gold_and_small_sample_notice() -> Non
         simulations=5_000,
     )
 
-    # 99 抽 0 金得分显著偏低（出金维度 < 25 分，综合分远低于 50）
+    # 99 抽 0 金得分显著偏低（出金维度 < 25 分，原始综合分 < 30，平滑后综合分远低于 50）
     assert rep_99_zero.dimensions["u_gold"].score is not None
     assert rep_99_zero.dimensions["u_gold"].score < 25.0
-    assert rep_99_zero.composite_score < 35.0
+    assert rep_99_zero.raw_composite_score < 30.0
+    assert rep_99_zero.composite_score < 38.0
     assert rep_99_two.composite_score > 65.0
     assert rep_99_two.composite_score > rep_99_zero.composite_score + 35.0
 
@@ -353,30 +354,31 @@ def test_luck_engine_tail_pity_99_pulls_no_gold_and_small_sample_notice() -> Non
 
 
 def test_luck_engine_weight_redistribution_for_guaranteed_and_standard_pools() -> None:
-    """P1-GC-03：rate_up_share_5star 为 1.0 或 None 时自动触发 U_up 权重重分配；0.5 时激活 U_up。"""
+    """五维欧气权重校验：限定池激活五维、纯常驻池自动重分配限定效率、50/50 仍精准区分胜负。"""
     _, bundle = _repo_bundle()
 
-    # 1. 不歪限定池（rate_up_share_5star == 1.0） -> 触发重分配（71.43% / 14.29% / 14.29%）
-    seq_no_5050 = _seq_pulls(
+    # 1. 白银之城限定池（限时剧目）-> 五维全部激活（0.30 / 0.24 / 0.16 / 0.18 / 0.12）
+    seq_limited = _seq_pulls(
         "limited_drama",
         [(3, False, "b1")] * 30 + [(5, True, "b1")] + [(3, False, "b1")] * 29,
     )
-    rep_no_5050 = evaluate_luck(
+    rep_limited = evaluate_luck(
         account_id=301,
-        records=seq_no_5050,
+        records=seq_limited,
         rules_config=bundle.rules,
         rules_hash=bundle.rules_hash,
         simulations=2_000,
     )
-    assert rep_no_5050.up_dimension_redistributed is True
-    assert rep_no_5050.dimensions["u_up"].active is False
-    assert rep_no_5050.dimensions["u_up"].score is None
-    assert rep_no_5050.dimensions["u_up"].weight == 0.0
-    assert rep_no_5050.dimensions["u_gold"].weight == pytest.approx(50 / 70, abs=1e-3)
-    assert rep_no_5050.dimensions["u_pity"].weight == pytest.approx(10 / 70, abs=1e-3)
-    assert rep_no_5050.dimensions["u_4star"].weight == pytest.approx(10 / 70, abs=1e-3)
+    assert rep_limited.up_dimension_redistributed is False
+    assert set(rep_limited.dimensions) == {"u_gold", "u_limited", "u_pity", "u_steady", "u_4star"}
+    assert rep_limited.dimensions["u_limited"].active is True
+    assert rep_limited.dimensions["u_limited"].score is not None
+    assert rep_limited.dimensions["u_limited"].weight == pytest.approx(0.24, abs=1e-4)
+    assert rep_limited.dimensions["u_steady"].active is True
+    assert rep_limited.dimensions["u_steady"].score is not None
+    assert rep_limited.dimensions["u_steady"].weight == pytest.approx(0.18, abs=1e-4)
 
-    # 2. 常驻池（rate_up_share_5star == None） -> 同样重分配，绝不除零
+    # 2. 纯常驻池账号（无限定池记录）-> u_limited 优雅重分配给其余四维，u_steady 保持激活
     seq_std = _seq_pulls("standard_drama", [(3, None, "b_s")] * 40 + [(5, None, "b_s")])
     rep_std = evaluate_luck(
         account_id=302,
@@ -386,9 +388,50 @@ def test_luck_engine_weight_redistribution_for_guaranteed_and_standard_pools() -
         simulations=2_000,
     )
     assert rep_std.up_dimension_redistributed is True
-    assert rep_std.dimensions["u_up"].weight == 0.0
+    assert rep_std.dimensions["u_limited"].active is False
+    assert rep_std.dimensions["u_limited"].score is None
+    assert rep_std.dimensions["u_limited"].weight == 0.0
+    assert rep_std.dimensions["u_gold"].weight == pytest.approx(30 / 76, abs=1e-3)
+    assert rep_std.dimensions["u_pity"].weight == pytest.approx(16 / 76, abs=1e-3)
+    assert rep_std.dimensions["u_steady"].weight == pytest.approx(18 / 76, abs=1e-3)
+    assert rep_std.dimensions["u_4star"].weight == pytest.approx(12 / 76, abs=1e-3)
 
-    # 3. 50/50 小保底池（share=0.5） -> 激活 U_up，四维权重 0.50 / 0.30 / 0.10 / 0.10
+    # 3. 提前爆发（u_pity）与抗非稳健（u_steady）正交互补性验证：
+    #    稳健型（50 + 50）抗非稳健远高于过山车型（8 + 98），而过山车型提前爆发远高于稳健型
+    seq_steady = _seq_pulls(
+        "limited_drama",
+        [(3, False, "b1")] * 49
+        + [(5, True, "b1")]
+        + [(3, False, "b1")] * 49
+        + [(5, True, "b1")]
+        + [(3, False, "b1")] * 6,
+    )
+    seq_coaster = _seq_pulls(
+        "limited_drama",
+        [(3, False, "b1")] * 7 + [(5, True, "b1")] + [(3, False, "b1")] * 97 + [(5, True, "b1")],
+    )
+    rep_steady = evaluate_luck(
+        account_id=304,
+        records=seq_steady,
+        rules_config=bundle.rules,
+        rules_hash=bundle.rules_hash,
+        simulations=3_000,
+    )
+    rep_coaster = evaluate_luck(
+        account_id=304,
+        records=seq_coaster,
+        rules_config=bundle.rules,
+        rules_hash=bundle.rules_hash,
+        simulations=3_000,
+    )
+    assert rep_steady.dimensions["u_steady"].score is not None
+    assert rep_coaster.dimensions["u_steady"].score is not None
+    assert rep_steady.dimensions["u_pity"].score is not None
+    assert rep_coaster.dimensions["u_pity"].score is not None
+    assert rep_steady.dimensions["u_steady"].score > rep_coaster.dimensions["u_steady"].score + 20.0
+    assert rep_coaster.dimensions["u_pity"].score > rep_steady.dimensions["u_pity"].score + 15.0
+
+    # 4. 自定义 50/50 小保底池（share=0.5） -> u_limited 同样精准区分连胜与连歪
     rules_5050, hash_5050 = _custom_rules(
         {
             "limited_drama": {
@@ -399,20 +442,20 @@ def test_luck_engine_weight_redistribution_for_guaranteed_and_standard_pools() -
     )
     seq_5050_win = _seq_pulls(
         "limited_drama",
-        [(3, False, "b1")] * 20
+        [(3, False, "b1")] * 59
         + [(5, True, "b1")]
-        + [(3, False, "b1")] * 20
+        + [(3, False, "b1")] * 59
         + [(5, True, "b1")]
-        + [(3, False, "b1")] * 20
+        + [(3, False, "b1")] * 59
         + [(5, True, "b1")],
     )
     seq_5050_lose = _seq_pulls(
         "limited_drama",
-        [(3, False, "b1")] * 20
+        [(3, False, "b1")] * 59
         + [(5, False, "b1")]
-        + [(3, False, "b1")] * 20
-        + [(5, True, "b1")]  # 大保底不计入小保底胜率
-        + [(3, False, "b1")] * 20
+        + [(3, False, "b1")] * 59
+        + [(5, True, "b1")]
+        + [(3, False, "b1")] * 59
         + [(5, False, "b1")],
     )
     rep_win = evaluate_luck(
@@ -430,11 +473,11 @@ def test_luck_engine_weight_redistribution_for_guaranteed_and_standard_pools() -
         simulations=3_000,
     )
     assert rep_win.up_dimension_redistributed is False
-    assert rep_win.dimensions["u_up"].active is True
-    assert rep_win.dimensions["u_up"].weight == 0.3
-    assert rep_win.dimensions["u_up"].score is not None
-    assert rep_lose.dimensions["u_up"].score is not None
-    assert rep_win.dimensions["u_up"].score > rep_lose.dimensions["u_up"].score + 40.0
+    assert rep_win.dimensions["u_limited"].active is True
+    assert rep_win.dimensions["u_limited"].weight == pytest.approx(0.24, abs=1e-4)
+    assert rep_win.dimensions["u_limited"].score is not None
+    assert rep_lose.dimensions["u_limited"].score is not None
+    assert rep_win.dimensions["u_limited"].score > rep_lose.dimensions["u_limited"].score + 30.0
 
 
 def test_luck_engine_soft_pity_curve_impact_ci_calibration_and_speed() -> None:

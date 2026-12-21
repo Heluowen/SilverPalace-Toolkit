@@ -1,9 +1,9 @@
 {
   "schema_version": "1.0",
   "data_status": "preview",
-  "source": "实机测试破幕概率说明截图（360 晶体/抽，基础 0.8%/6%/93.2%，待公测最终核验）",
+  "source": "《白银之城》公测实机破幕概率与保底规则核验（360 晶体/抽，限定池中途可歪常驻且不重置大保底）",
   "verified_at": null,
-  "content_hash": "sha256:5617e50d62bf96ca3ae9c88afea5d12b97d50777525d924af94be3bb547b6bd2",
+  "content_hash": "sha256:2db63195ccbe6f63f578b5b32264b2f05478f81525c08e78f35679af0df70781",
   "currency": {
     "name": "反应釜晶体",
     "per_pull": 360,
@@ -31,7 +31,7 @@
       "base_rate_3star": 0.932,
       "comprehensive_rate_5star": 0.018,
       "comprehensive_rate_4star": 0.13,
-      "rate_up_share_5star": 1.0,
+      "rate_up_share_5star": 0.5,
       "rate_up_share_4star": 0.5,
       "pool_scope_note": "仅出角色（不出 4★/5★ 武器）"
     },
@@ -51,7 +51,7 @@
       "base_rate_3star": 0.932,
       "comprehensive_rate_5star": null,
       "comprehensive_rate_4star": 0.13,
-      "rate_up_share_5star": 1.0,
+      "rate_up_share_5star": 0.5,
       "rate_up_share_4star": 0.5,
       "pool_scope_note": "仅出武器（不出 4★/5★ 角色）"
     },

@@ -1,7 +1,8 @@
-"""本地日志 / WebView 缓存防锁只读拷贝与授权 URL 提取器（默认关闭，P0-02）。"""
+"""本地日志 / WebView 缓存防锁只读拷贝与授权 URL 提取器（仅在用户主动触发时运行，零内存读取）。"""
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import os
@@ -17,6 +18,7 @@ from urllib.parse import urlparse
 from silver_palace.config_loader import ApiProfileConfig
 from silver_palace.models.schema import redact_sensitive_text
 from silver_palace.paths import (
+    AppPaths,
     PathSecurityError,
     ensure_within_root,
     is_link_or_junction,
@@ -308,7 +310,7 @@ def _scan_latest_valid_url_from_chromium_history(
     pattern = re.compile(api_profile.url_extraction.url_pattern)
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{db_copy_path.as_posix()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db_copy_path.as_uri()}?mode=ro", uri=True)
         rows = conn.execute(
             "SELECT url FROM urls ORDER BY last_visit_time DESC LIMIT 500"
         ).fetchall()
@@ -512,22 +514,32 @@ def extract_url_from_cache(
             "待 2026-12-14 公测实机核验合规后再通过配置启用。"
         )
 
+    try:
+        safe_game_root = reject_unsafe_path(game_root, allow_missing=False).resolve()
+    except PathSecurityError as exc:
+        raise CacheExtractionError(f"目标路径不安全：{exc}") from exc
+
     candidate_rels = [
         *api_profile.cache_discovery.log_relative_paths,
         *api_profile.cache_discovery.webview_cache_relative_paths,
     ]
-    if not candidate_rels and not include_heuristics and not game_root.is_file():
+    if not candidate_rels and not include_heuristics and not safe_game_root.is_file():
         raise CacheExtractionError("api_profile.json 中未配置任何缓存或日志相对路径。")
 
     discovered = discover_candidate_cache_files(
-        game_root, api_profile, include_heuristics=include_heuristics
+        safe_game_root, api_profile, include_heuristics=include_heuristics
     )
 
     if temp_root is not None:
         safe_temp_parent = reject_unsafe_path(temp_root, allow_missing=True).resolve()
         safe_temp_parent.mkdir(parents=True, exist_ok=True)
     else:
-        safe_temp_parent = Path(tempfile.gettempdir())
+        try:
+            private_tmp = AppPaths.create().temp_dir
+            safe_temp_parent = reject_unsafe_path(private_tmp, allow_missing=True).resolve()
+            safe_temp_parent.mkdir(parents=True, exist_ok=True)
+        except (PathSecurityError, OSError):
+            safe_temp_parent = Path(tempfile.gettempdir())
 
     redact_keys = api_profile.url_extraction.redact_query_keys
     max_scan = api_profile.cache_discovery.max_scan_bytes
@@ -549,8 +561,9 @@ def extract_url_from_cache(
             )
             continue
         finally:
-            # 无论成败，读取结束立即彻底删除临时副本
-            tmp_copy.unlink(missing_ok=True)
+            # 无论成败，读取结束立即尝试删除临时副本（忽略杀软实时扫描导致的短时占锁）
+            with contextlib.suppress(OSError):
+                tmp_copy.unlink(missing_ok=True)
 
         if found_url is not None:
             return CacheExtractionResult(

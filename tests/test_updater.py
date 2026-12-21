@@ -31,6 +31,7 @@ from silver_palace.updater import (
     check_github_updates,
     download_and_verify_release_asset,
     is_newer_version,
+    is_portable_install,
     parse_sha256sums,
     stage_portable_zip_update,
     sync_git_workspace,
@@ -522,3 +523,119 @@ def test_portable_zip_bomb_limits_entries_size_total_and_ratio(tmp_path: Path) -
             max_compression_ratio=50.0,
         )
     assert not (tmp_path / "t_ratio" / "portable_update_stage").exists()
+
+
+def test_portable_install_detection_and_in_place_update_preference(tmp_path: Path) -> None:
+    """便携版无 unins*.exe 时应优先走 portable.zip 原地替换，避免被 Setup.exe 装到新目录。"""
+    portable_dir = tmp_path / "portable_root"
+    (portable_dir / "app").mkdir(parents=True)
+    assert is_portable_install(portable_dir) is True
+
+    installed_dir = tmp_path / "installed_root"
+    (installed_dir / "app").mkdir(parents=True)
+    (installed_dir / "unins000.exe").write_bytes(b"UNINS")
+    assert is_portable_install(installed_dir) is False
+    assert is_portable_install(tmp_path / "no_app") is False
+
+    # 构造同时含 Setup.exe 与 portable.zip 的 Release
+    zip_path = tmp_path / "src_portable.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("SilverPalace-Toolkit-v1.0.6-win64-portable/app/SilverPalace.exe", b"NEW_APP")
+        zf.writestr("SilverPalace-Toolkit-v1.0.6-win64-portable/SilverPalace-Toolkit.exe", b"NEW_L")
+    zip_bytes = zip_path.read_bytes()
+    setup_bytes = b"FAKE_SETUP_BINARY"
+    sums_text = (
+        f"{hashlib.sha256(setup_bytes).hexdigest()}  SilverPalace-Toolkit-v1.0.6-win64-Setup.exe\n"
+        f"{hashlib.sha256(zip_bytes).hexdigest()}  SilverPalace-Toolkit-v1.0.6-win64-portable.zip\n"
+    )
+    seed, pub = generate_ed25519_keypair()
+    sig_hex = ed25519_sign(seed, sums_text.encode("utf-8")).hex()
+
+    def _mock_dual(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/releases/latest"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v1.0.6",
+                    "html_url": "https://github.com/Heluowen/SilverPalace-Toolkit/releases/tag/v1.0.6",
+                    "body": "fix portable updater",
+                    "assets": [
+                        {
+                            "name": "SilverPalace-Toolkit-v1.0.6-win64-Setup.exe",
+                            "browser_download_url": (
+                                "https://github.com/Heluowen/SilverPalace-Toolkit/releases/"
+                                "download/v1.0.6/SilverPalace-Toolkit-v1.0.6-win64-Setup.exe"
+                            ),
+                            "size": len(setup_bytes),
+                        },
+                        {
+                            "name": "SilverPalace-Toolkit-v1.0.6-win64-portable.zip",
+                            "browser_download_url": (
+                                "https://github.com/Heluowen/SilverPalace-Toolkit/releases/"
+                                "download/v1.0.6/SilverPalace-Toolkit-v1.0.6-win64-portable.zip"
+                            ),
+                            "size": len(zip_bytes),
+                        },
+                        {
+                            "name": "SHA256SUMS.txt",
+                            "browser_download_url": (
+                                "https://github.com/Heluowen/SilverPalace-Toolkit/releases/"
+                                "download/v1.0.6/SHA256SUMS.txt"
+                            ),
+                            "size": len(sums_text),
+                        },
+                        {
+                            "name": "SHA256SUMS.txt.sig",
+                            "browser_download_url": (
+                                "https://github.com/Heluowen/SilverPalace-Toolkit/releases/"
+                                "download/v1.0.6/SHA256SUMS.txt.sig"
+                            ),
+                            "size": len(sig_hex),
+                        },
+                    ],
+                },
+            )
+        if request.url.path.endswith("SHA256SUMS.txt"):
+            return httpx.Response(200, text=sums_text)
+        if request.url.path.endswith("SHA256SUMS.txt.sig"):
+            return httpx.Response(200, text=sig_hex)
+        if request.url.path.endswith("portable.zip"):
+            return httpx.Response(200, content=zip_bytes)
+        if request.url.path.endswith("Setup.exe"):
+            return httpx.Response(200, content=setup_bytes)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_mock_dual)
+    check = check_github_updates(
+        current_version="1.0.1",
+        project_root=portable_dir,
+        transport=transport,
+    )
+    policy = UpdateTrustPolicy(
+        pinned_ed25519_public_key_hex=pub.hex(),
+        require_detached_signature=True,
+    )
+    paths = AppPaths.create(project_root=portable_dir, data_dir=tmp_path / "data_port")
+    res_portable = apply_update_result(
+        check,
+        paths=paths,
+        trust_policy=policy,
+        transport=transport,
+        launch_external=False,
+        prefer_portable=True,
+    )
+    assert res_portable.mode == "portable_staged"
+    assert res_portable.downloaded_file is not None
+    assert res_portable.downloaded_file.name.endswith("portable.zip")
+
+    res_installer = apply_update_result(
+        check,
+        paths=paths,
+        trust_policy=policy,
+        transport=transport,
+        launch_external=False,
+        prefer_portable=False,
+    )
+    assert res_installer.mode == "installer_launched"
+    assert res_installer.downloaded_file is not None
+    assert res_installer.downloaded_file.name.endswith("Setup.exe")

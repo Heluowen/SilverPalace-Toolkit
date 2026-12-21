@@ -83,7 +83,7 @@ def save_bootstrap_settings(
     )
     cfg_file = get_bootstrap_file(paths)
     cfg_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = cfg_file.with_suffix(".json.tmp")
+    tmp_file = reject_unsafe_path(cfg_file.with_suffix(".json.tmp"), allow_missing=True).resolve()
     tmp_file.write_text(
         json.dumps(
             {"scale_factor": updated.scale_factor, "theme": updated.theme},

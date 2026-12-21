@@ -104,8 +104,17 @@ def merge_paginated_records(
          随后经四级确定性定序输出。
     """
     flat: list[GachaRecordInput] = []
+    seen_page_remotes: set[str] = set()
     for page in pages:
-        flat.extend(page)
+        for rec in page:
+            # 先按官方 remote_id 去除翻页间隙产生的跨页重叠，防止后续同秒 seq_in_batch 永久偏移
+            if rec.remote_id is not None:
+                rid = rec.remote_id.strip()
+                if rid:
+                    if rid in seen_page_remotes:
+                        continue
+                    seen_page_remotes.add(rid)
+            flat.append(rec)
 
     if not flat:
         return []
@@ -156,6 +165,46 @@ def deduplicate_records(
     duplicates = 0
 
     for rec in sort_records_chronologically(records):
+        # 当存在官方 remote_id 时优先按 remote_id 去重；若 remote_id 确系不同但哈希撞车，
+        # 递增 seq_in_batch 避免静默吞掉同秒同名记录
+        if rec.remote_id is not None:
+            rid = rec.remote_id.strip()
+            if rid in seen_remotes:
+                duplicates += 1
+                continue
+            seq_candidate = rec.seq_in_batch
+            rec_hash = compute_record_hash(
+                uid=uid,
+                region=region,
+                pool_type=rec.pool_type,
+                pulled_at=rec.pulled_at,
+                seq_in_batch=seq_candidate,
+                item_name=rec.item_name,
+                rarity=rec.rarity,
+                hash_version=HASH_VERSION_V1,
+            )
+            while rec_hash in seen_hashes:
+                seq_candidate += 1
+                rec_hash = compute_record_hash(
+                    uid=uid,
+                    region=region,
+                    pool_type=rec.pool_type,
+                    pulled_at=rec.pulled_at,
+                    seq_in_batch=seq_candidate,
+                    item_name=rec.item_name,
+                    rarity=rec.rarity,
+                    hash_version=HASH_VERSION_V1,
+                )
+            resolved_rec = (
+                rec
+                if seq_candidate == rec.seq_in_batch
+                else rec.model_copy(update={"seq_in_batch": seq_candidate})
+            )
+            seen_hashes.add(rec_hash)
+            seen_remotes.add(rid)
+            unique.append(resolved_rec)
+            continue
+
         rec_hash = compute_record_hash(
             uid=uid,
             region=region,
@@ -169,13 +218,8 @@ def deduplicate_records(
         if rec_hash in seen_hashes:
             duplicates += 1
             continue
-        if rec.remote_id is not None and rec.remote_id in seen_remotes:
-            duplicates += 1
-            continue
 
         seen_hashes.add(rec_hash)
-        if rec.remote_id is not None:
-            seen_remotes.add(rec.remote_id)
         unique.append(rec)
 
     return DeduplicationResult(unique_records=tuple(unique), duplicate_count=duplicates)

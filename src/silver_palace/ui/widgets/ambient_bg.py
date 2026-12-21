@@ -174,8 +174,18 @@ class SilverMistBackdrop(QWidget):
         """安全停止动画计时器（窗口关闭前调用）。"""
         self._timer.stop()
 
+    def set_window_minimized(self, minimized: bool) -> None:
+        """由顶层窗口转发最小化状态以真正暂停后台 30 FPS 计时器（L10）。"""
+        if minimized:
+            self._timer.stop()
+        elif self._animation_enabled and self.isVisible() and not self._timer.isActive():
+            self._timer.start()
+
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
+        win = self.window()
+        if win is not None and bool(win.windowState() & Qt.WindowState.WindowMinimized):
+            return
         if self._animation_enabled and not self._timer.isActive():
             self._timer.start()
 

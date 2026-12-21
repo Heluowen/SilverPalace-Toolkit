@@ -6,7 +6,8 @@ import logging
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import Qt, QUrl
+from pydantic import ValidationError
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -50,8 +51,11 @@ from silver_palace.ui.scaling import (
 )
 from silver_palace.ui.state import AppState
 from silver_palace.ui.theme import build_page_qss
-from silver_palace.ui.widgets.cards import PreviewNoticeBanner
-from silver_palace.ui.workers import UpdateApplyWorker, UpdateCheckWorker
+from silver_palace.ui.workers import (
+    UpdateApplyWorker,
+    UpdateCheckWorker,
+    safe_shutdown_qthread,
+)
 from silver_palace.updater import (
     GITHUB_REPO_URL,
     UpdateApplyResult,
@@ -80,6 +84,8 @@ class SettingsInterface(QScrollArea):
         self._syncing = False
         self._update_check_worker: UpdateCheckWorker | None = None
         self._update_apply_worker: UpdateApplyWorker | None = None
+        self._active_workers: list[QThread] = []
+        self._pending_quit_after_update: bool = False
         self._latest_update_check: UpdateCheckResult | None = None
 
         self.setWidgetResizable(True)
@@ -92,9 +98,6 @@ class SettingsInterface(QScrollArea):
         root = QVBoxLayout(self._container)
         root.setContentsMargins(24, 20, 24, 24)
         root.setSpacing(14)
-
-        self._preview_banner = PreviewNoticeBanner()
-        root.addWidget(self._preview_banner)
 
         # 0. 内置 GitHub 版本检测与同步更新卡片
         self.update_card = QFrame()
@@ -163,8 +166,10 @@ class SettingsInterface(QScrollArea):
         acct_grid.setSpacing(10)
 
         self.uid_edit = LineEdit()
+        self.uid_edit.setMaxLength(64)
         self.uid_edit.setPlaceholderText("输入游戏 UID")
         self.nickname_edit = LineEdit()
+        self.nickname_edit.setMaxLength(64)
         self.nickname_edit.setPlaceholderText("侦探昵称（默认：白银侦探）")
         self.region_combo = ComboBox()
         self.region_combo.addItem("国服 (cn)", userData="cn")
@@ -336,7 +341,6 @@ class SettingsInterface(QScrollArea):
     def _apply_theme(self, *_: object) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
-        self._preview_banner.set_preview_visible(self._state.bundle.has_preview_data, pal)
         self._sync_ui_controls()
 
     def _on_theme_changed(self, index: int) -> None:
@@ -361,6 +365,13 @@ class SettingsInterface(QScrollArea):
         )
 
     def create_account_action(self) -> bool:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前记录同步完成后再创建或切换账号。",
+                parent=self,
+            )
+            return False
         uid = self.uid_edit.text().strip()
         if not uid:
             InfoBar.warning(title="请输入 UID", content="创建账号时 UID 不能为空。", parent=self)
@@ -368,9 +379,13 @@ class SettingsInterface(QScrollArea):
         nickname = self.nickname_edit.text().strip() or "白银侦探"
         region = cast(RegionType, self.region_combo.currentData())
         tz = str(self.tz_combo.currentData())
-        acct = self._state.db.create_or_get_account(
-            uid, region=region, nickname=nickname, server_timezone=tz
-        )
+        try:
+            acct = self._state.db.create_or_get_account(
+                uid, region=region, nickname=nickname, server_timezone=tz
+            )
+        except (ValidationError, DatabaseError, ValueError) as exc:
+            InfoBar.error(title="创建账号失败", content=str(exc), parent=self, duration=4500)
+            return False
         self.uid_edit.clear()
         self.nickname_edit.clear()
         self._state.refresh_accounts_and_data(preferred_account_id=acct.id)
@@ -384,6 +399,13 @@ class SettingsInterface(QScrollArea):
         return True
 
     def _on_delete_current_account(self) -> None:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前记录同步完成后再删除账号。",
+                parent=self,
+            )
+            return
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return
@@ -432,6 +454,13 @@ class SettingsInterface(QScrollArea):
                 self.rules_table.setItem(row_idx, col_idx, QTableWidgetItem(txt))
 
     def _on_import_community_pack(self) -> None:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前记录同步完成后再导入数据包。",
+                parent=self,
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "选择社区静态数据包 (.zip)",
@@ -479,6 +508,13 @@ class SettingsInterface(QScrollArea):
         return path
 
     def _on_restore_backup(self) -> None:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前记录同步完成后再恢复备份，以防数据写入冲突。",
+                parent=self,
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self,
             "选择 SQLite 备份文件恢复",
@@ -505,13 +541,13 @@ class SettingsInterface(QScrollArea):
         )
 
     def shutdown_workers(self) -> None:
-        """窗口关闭前安全中止并等待更新检测/下载线程退出。"""
-        for worker in (self._update_check_worker, self._update_apply_worker):
-            if worker is not None and worker.isRunning():
-                worker.requestInterruption()
-                worker.wait(3000)
+        """窗口关闭前安全中止并回收全部更新检测/下载线程（C3：严禁析构运行中 QThread）。"""
+        workers = list(self._active_workers)
+        self._active_workers.clear()
         self._update_check_worker = None
         self._update_apply_worker = None
+        for worker in workers:
+            safe_shutdown_qthread(worker)
 
     def _is_update_busy(self) -> bool:
         return (
@@ -530,12 +566,20 @@ class SettingsInterface(QScrollArea):
         worker = UpdateCheckWorker(project_root=self._state.paths.project_root, parent=self)
         worker.finished_check.connect(self.apply_update_check_result)
         worker.failed.connect(self._on_update_check_failed)
+        worker.finished.connect(lambda w=worker: self._on_check_worker_thread_done(w))
         self._update_check_worker = worker
+        self._active_workers.append(worker)
         worker.start()
+
+    def _on_check_worker_thread_done(self, worker: UpdateCheckWorker) -> None:
+        if self._update_check_worker is worker:
+            self._update_check_worker = None
+        if worker in self._active_workers:
+            self._active_workers.remove(worker)
+        worker.deleteLater()
 
     def apply_update_check_result(self, result_obj: object) -> None:
         """将 GitHub 更新检测结果渲染到卡片（支持后台回调与无头单元测试）。"""
-        self._update_check_worker = None
         self.check_update_btn.setEnabled(True)
         if not isinstance(result_obj, UpdateCheckResult):
             return
@@ -579,7 +623,6 @@ class SettingsInterface(QScrollArea):
             )
 
     def _on_update_check_failed(self, reason: str) -> None:
-        self._update_check_worker = None
         self.check_update_btn.setEnabled(True)
         self.update_status_lbl.setText(f"检查更新失败：{reason}")
         InfoBar.error(title="检查更新失败", content=reason, parent=self, duration=4500)
@@ -587,6 +630,13 @@ class SettingsInterface(QScrollArea):
     def _on_apply_update_clicked(self) -> None:
         res = self._latest_update_check
         if res is None or not res.has_update or self._is_update_busy():
+            return
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请先停止或等待当前记录同步完成，再执行软件更新。",
+                parent=self,
+            )
             return
 
         if res.update_channel == "git_main":
@@ -618,6 +668,7 @@ class SettingsInterface(QScrollArea):
         except (DatabaseError, OSError, PathSecurityError) as exc:
             logger.warning("更新前自动热备份跳过：%s", exc)
 
+        self._pending_quit_after_update = False
         self.check_update_btn.setEnabled(False)
         self.apply_update_btn.setEnabled(False)
         self.update_progress_bar.setValue(0)
@@ -632,8 +683,23 @@ class SettingsInterface(QScrollArea):
         worker.progress.connect(self._on_update_download_progress)
         worker.finished_apply.connect(self._on_update_applied)
         worker.failed.connect(self._on_update_apply_failed)
+        worker.finished.connect(lambda w=worker: self._on_apply_worker_thread_done(w))
         self._update_apply_worker = worker
+        self._active_workers.append(worker)
         worker.start()
+
+    def _on_apply_worker_thread_done(self, worker: UpdateApplyWorker) -> None:
+        if self._update_apply_worker is worker:
+            self._update_apply_worker = None
+        if worker in self._active_workers:
+            self._active_workers.remove(worker)
+        worker.deleteLater()
+        # C3：仅在 QThread 完全退出（finished 信号触发）后再安全请求应用退出，避免主进程 SIGABRT
+        if self._pending_quit_after_update:
+            self._pending_quit_after_update = False
+            app = QApplication.instance()
+            if app is not None:
+                QTimer.singleShot(0, app.quit)
 
     def _on_update_download_progress(self, downloaded: int, total: int) -> None:
         if total > 0:
@@ -647,7 +713,6 @@ class SettingsInterface(QScrollArea):
             self.update_status_lbl.setText(f"正在下载更新包：{downloaded / (1024 * 1024):.1f} MB…")
 
     def _on_update_applied(self, applied_obj: object) -> None:
-        self._update_apply_worker = None
         self.check_update_btn.setEnabled(True)
         self.update_progress_bar.setValue(100)
         if not isinstance(applied_obj, UpdateApplyResult):
@@ -661,12 +726,15 @@ class SettingsInterface(QScrollArea):
             duration=4500,
         )
         if applied_obj.mode in ("installer_launched", "portable_staged"):
-            app = QApplication.instance()
-            if app is not None:
-                app.quit()
+            if self._update_apply_worker is not None and self._update_apply_worker.isRunning():
+                self._pending_quit_after_update = True
+            else:
+                app = QApplication.instance()
+                if app is not None:
+                    QTimer.singleShot(0, app.quit)
 
     def _on_update_apply_failed(self, reason: str) -> None:
-        self._update_apply_worker = None
+        self._pending_quit_after_update = False
         self.check_update_btn.setEnabled(True)
         self.apply_update_btn.setEnabled(
             self._latest_update_check is not None and self._latest_update_check.has_update

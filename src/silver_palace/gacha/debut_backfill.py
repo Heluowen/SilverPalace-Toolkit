@@ -70,6 +70,7 @@ def build_debut_pool_backfill_records(
     is_estimated_pity: bool = False,
     items_config: ItemsConfig | None = None,
     max_pulls: int = DEBUT_POOL_MAX_PULLS,
+    seq_offset: int = 0,
 ) -> list[GachaRecordInput]:
     """构造一组可直接批量写入 SQLite 的首演剧目补录记录（按 seq_in_batch 严格有序）。
 
@@ -92,6 +93,8 @@ def build_debut_pool_backfill_records(
     """
     if total_pulls < 1 or total_pulls > max_pulls:
         raise ValueError(f"补录总抽数必须在 1～{max_pulls} 之间，当前为 {total_pulls}。")
+    if seq_offset < 0:
+        raise ValueError(f"seq_offset 不可为负数，当前为 {seq_offset}。")
 
     normalized_utc = normalize_utc_iso8601(pulled_at_utc)
     clean_five = (five_star_name or "").strip()
@@ -122,7 +125,7 @@ def build_debut_pool_backfill_records(
             if slot != five_slot_0idx and slot not in four_slots:
                 four_slots.add(slot)
 
-    # 规范化 5★ 物品信息
+    # 规范化 5★ 物品信息（严格校验匹配项必须是 5★ 角色，禁止低星/动机串写）
     resolved_five_id: str | None = None
     resolved_five_name = clean_five
     resolved_five_type: ItemType = "character"
@@ -130,6 +133,12 @@ def build_debut_pool_backfill_records(
     if has_five and items_config is not None:
         matched = items_config.resolve_item(item_name=clean_five)
         if matched is not None:
+            if matched.rarity != 5 or matched.item_type != "character":
+                type_label = "角色" if matched.item_type == "character" else "动机/武器"
+                raise ValueError(
+                    f"'{clean_five}' 在词典中为 {matched.rarity}★ {type_label}，"
+                    "首演剧目五星槽位仅允许 5★ 角色，请核对后重试。"
+                )
             resolved_five_id = matched.item_id
             resolved_five_name = matched.name
             resolved_five_type = matched.item_type
@@ -157,6 +166,7 @@ def build_debut_pool_backfill_records(
             rarity = 3
             item_mapping_ver = "manual"
 
+        effective_seq = seq_offset + idx
         records.append(
             GachaRecordInput(
                 remote_id=None,
@@ -170,8 +180,8 @@ def build_debut_pool_backfill_records(
                 is_rate_up=None,
                 is_manual_override=True,
                 pulled_at=normalized_utc,
-                source_order=idx,
-                seq_in_batch=idx,
+                source_order=effective_seq,
+                seq_in_batch=effective_seq,
                 source_batch_id=batch_id,
                 source_row_index=idx,
                 mapping_version=item_mapping_ver,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 from collections.abc import Iterable
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PoolType = Literal[
     "limited_drama",
@@ -51,13 +52,18 @@ def utc_now_iso8601() -> str:
     return datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@functools.lru_cache(maxsize=64)
+def _get_zoneinfo(tz_name: str) -> ZoneInfo:
+    return ZoneInfo(tz_name)
+
+
 def validate_iana_timezone(tz_name: str) -> str:
     """校验并返回合法的 IANA 时区名称（如 Etc/GMT-8、Asia/Shanghai、America/New_York）。"""
     cleaned = tz_name.strip()
     if not cleaned:
         raise ValueError("服务器时区不能为空。")
     try:
-        ZoneInfo(cleaned)
+        _get_zoneinfo(cleaned)
     except (ZoneInfoNotFoundError, ValueError, KeyError) as exc:
         raise ValueError(f"非法的 IANA 服务器时区：'{tz_name}'") from exc
     return cleaned
@@ -75,7 +81,10 @@ def parse_utc_iso8601(value: str) -> datetime:
         raise ValueError(f"非法 ISO-8601 时间格式：'{value}'") from exc
     if dt.tzinfo is None:
         raise ValueError(f"时间 '{value}' 缺少明确时区后缀（必须为 UTC 'Z' 或含显式偏移量）。")
-    return dt.astimezone(UTC)
+    try:
+        return dt.astimezone(UTC)
+    except OverflowError as exc:
+        raise ValueError(f"时间 '{value}' 超出合法日期范围。") from exc
 
 
 def normalize_utc_iso8601(value: str | datetime) -> str:
@@ -83,7 +92,10 @@ def normalize_utc_iso8601(value: str | datetime) -> str:
     if isinstance(value, datetime):
         if value.tzinfo is None:
             raise ValueError("datetime 对象缺少时区信息，无法安全转换为 UTC。")
-        dt = value.astimezone(UTC)
+        try:
+            dt = value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("datetime 对象超出合法日期范围。") from exc
     else:
         dt = parse_utc_iso8601(value)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -95,18 +107,22 @@ def local_time_to_utc_iso8601(local_time_str: str, server_timezone: str) -> str:
     cleaned = local_time_str.strip()
     if not cleaned:
         raise ValueError("本地时间字符串不能为空。")
+    normalized_input = f"{cleaned[:-1]}+00:00" if cleaned.endswith(("Z", "z")) else cleaned
     try:
-        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(normalized_input)
     except ValueError as exc:
         raise ValueError(f"无法解析时间字符串：'{local_time_str}'") from exc
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=ZoneInfo(tz_name))
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        dt = dt.replace(tzinfo=_get_zoneinfo(tz_name))
+    try:
+        return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OverflowError as exc:
+        raise ValueError(f"时间 '{local_time_str}' 超出合法日期范围。") from exc
 
 
 def format_in_server_timezone(utc_iso: str, server_timezone: str) -> str:
     """将库内 UTC ISO-8601 时间按账号服务器时区格式化，完全不受本机操作系统时区影响。"""
-    tz = ZoneInfo(validate_iana_timezone(server_timezone))
+    tz = _get_zoneinfo(validate_iana_timezone(server_timezone))
     dt = parse_utc_iso8601(utc_iso).astimezone(tz)
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -151,53 +167,74 @@ def compute_record_hash(
 
 
 def redact_sensitive_text(text: str, extra_keys: Iterable[str] = ()) -> str:
-    """对日志、错误消息或 URL 文本中的敏感凭据参数（authkey/token/ticket 等）执行脱敏。"""
+    """对日志、错误消息或 URL 中的敏感凭据（含 access_token/auth_sign 等变体）执行脱敏。"""
     keys = {k.strip().lower() for k in (*DEFAULT_SENSITIVE_KEYS, *extra_keys) if k.strip()}
     if not keys or not text:
         return text
 
     key_pattern = "|".join(re.escape(k) for k in sorted(keys))
-    # 1. URL 查询参数：authkey=xxxx(&| |$)
+    # 兼容复合敏感键（如 access_token、auth_sign、x-auth-token、session_id 等）
+    compound_key = (
+        rf"(?:[a-z0-9]+(?:[-_][a-z0-9]+)*[-_])?(?:{key_pattern})"
+        r"(?:[-_](?:id|key|val|value|hash|code|str))?"
+    )
+
+    # 1. URL 查询参数：?authkey=xxxx / &access_token=xxxx
     query_re = re.compile(
-        rf"(?i)([?&](?:{key_pattern})=)([^&\s\"'<>#]+)",
+        rf"(?i)([?&](?:{compound_key})=)([^&\s\"'<>#]+)",
     )
     redacted = query_re.sub(r"\1[REDACTED]", text)
 
-    # 2. 带引号的 JSON / 键值凭据（支持值内含空格，如 "token": "Bearer abc 123"）
+    # 2. 带引号的 JSON / 键值凭据（支持值内含空格，如 "access_token": "Bearer abc 123"）
     quoted_kv_re = re.compile(
-        rf"""(?i)(["'](?:{key_pattern})["']\s*[:=]\s*)(["'])(?:Bearer\s+)?(?:[^"'\\]|\\.)*\2""",
+        rf"""(?i)(["'](?:{compound_key})["']\s*[:=]\s*)(["'])(?:Bearer\s+)?(?:[^"'\\]|\\.)*\2""",
     )
     redacted = quoted_kv_re.sub(r"\1\2[REDACTED]\2", redacted)
 
-    # 3. 非引号形式的 Header 或键值：Authorization: Bearer xxxx / token=xxxx
+    # 3. 非引号形式的 Header 或键值：Authorization: Bearer xxxx / access_token=xxxx
     bare_kv_re = re.compile(
-        rf"(?i)(\b(?:{key_pattern})\s*[:=]\s*)(?:Bearer\s+)?([^\"',\s&;}}]+)",
+        rf"(?i)(\b(?:{compound_key})\s*[:=]\s*)(?:Bearer\s+)?([^\"',\s&;}}]+)",
     )
     redacted = bare_kv_re.sub(r"\1[REDACTED]", redacted)
     return redacted
 
 
-def redact_sensitive_mapping(value: Any, extra_keys: Iterable[str] = ()) -> Any:
-    """递归对结构化字典/列表脱敏，确保任意敏感键值（含数字、None、空格）均不泄露且保持合法 JSON。"""
+def _is_sensitive_key_name(key_name: str, keys: set[str]) -> bool:
+    low = key_name.strip().lower()
+    if low in keys:
+        return True
+    tokens = [tok for tok in re.split(r"[-_]+", low) if tok]
+    return any(tok in keys for tok in tokens)
+
+
+def redact_sensitive_mapping(
+    value: Any,
+    extra_keys: Iterable[str] = (),
+    *,
+    max_depth: int = 32,
+) -> Any:
+    """递归对结构化字典/列表脱敏（带最大深度保护防 RecursionError，兼容复合敏感键名）。"""
     keys = {k.strip().lower() for k in (*DEFAULT_SENSITIVE_KEYS, *extra_keys) if k.strip()}
 
-    def _walk(node: Any) -> Any:
+    def _walk(node: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise ValueError(f"结构化扩展字段嵌套深度超过安全上限（{max_depth} 层）。")
         if isinstance(node, dict):
             cleaned: dict[str, Any] = {}
             for raw_k, raw_v in node.items():
                 k_str = str(raw_k)
-                if k_str.strip().lower() in keys:
+                if _is_sensitive_key_name(k_str, keys):
                     cleaned[k_str] = "[REDACTED]"
                 else:
-                    cleaned[k_str] = _walk(raw_v)
+                    cleaned[k_str] = _walk(raw_v, depth + 1)
             return cleaned
         if isinstance(node, list):
-            return [_walk(item) for item in node]
+            return [_walk(item, depth + 1) for item in node]
         if isinstance(node, str):
             return redact_sensitive_text(node, extra_keys=keys)
         return node
 
-    return _walk(value)
+    return _walk(value, 0)
 
 
 def mask_uid(uid: str) -> str:
@@ -350,7 +387,7 @@ class SpgfInfo(BaseModel):
 
 
 class SpgfRecordItem(BaseModel):
-    """SPGF v1 单条破幕记录（支持未知扩展字段透传容错）。"""
+    """SPGF v1 单条破幕记录（支持未知扩展字段透传容错，严格对齐核心字段非空与长度约束）。"""
 
     model_config = ConfigDict(extra="allow")
 
@@ -359,7 +396,7 @@ class SpgfRecordItem(BaseModel):
     banner_id: str | None = None
     item_id: str | None = None
     raw_item_id: str | None = None
-    item_name: str = Field(min_length=1)
+    item_name: str = Field(min_length=1, max_length=128)
     item_type: ItemType = "unknown"
     rarity: RarityType
     is_rate_up: bool | None = None
@@ -367,6 +404,16 @@ class SpgfRecordItem(BaseModel):
     pulled_at: str
     source_order: int | None = None
     seq_in_batch: int = Field(default=0, ge=0)
+
+    @field_validator("item_name")
+    @classmethod
+    def _clean_item_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("物品名称不能为空白字符。")
+        if len(cleaned) > 128:
+            raise ValueError("物品名称长度不可超过 128 个字符。")
+        return cleaned
 
     @field_validator("pulled_at")
     @classmethod
@@ -386,19 +433,30 @@ class SpgfRecordItem(BaseModel):
 
 
 class SpgfAccountBlock(BaseModel):
-    """SPGF v1 账号数据块（支持多账号单文件导出与跨时区恢复）。"""
+    """SPGF v1 账号数据块（支持多账号导出与跨时区恢复，兼容 region_time_zone/server_timezone）。"""
 
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     uid: str = Field(min_length=1, max_length=64)
     region: RegionType = "cn"
-    region_time_zone: str = DEFAULT_SERVER_TIMEZONE
-    nickname: str = "白银侦探"
+    region_time_zone: str = Field(
+        default=DEFAULT_SERVER_TIMEZONE,
+        validation_alias=AliasChoices("region_time_zone", "server_timezone"),
+    )
+    nickname: str = Field(default="白银侦探", min_length=1, max_length=64)
     records: list[SpgfRecordItem] = Field(
         default_factory=list,
         alias="list",
         serialization_alias="list",
     )
+
+    @field_validator("uid", "nickname")
+    @classmethod
+    def _strip_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("账号 uid 与 nickname 不可为空白字符。")
+        return cleaned
 
     @field_validator("region_time_zone")
     @classmethod

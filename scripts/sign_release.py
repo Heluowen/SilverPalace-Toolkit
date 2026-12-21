@@ -4,54 +4,167 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from typing import Any
 
-if __package__ in (None, ""):
-    _repo_root = str(Path(__file__).resolve().parents[1])
-    if _repo_root not in sys.path:
-        sys.path.insert(0, _repo_root)
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
-from silver_palace.crypto_ed25519 import (
-    ed25519_public_key_from_seed,
-    ed25519_sign,
-    ed25519_verify,
-    generate_ed25519_keypair,
-)
-from silver_palace.updater import PINNED_RELEASE_ED25519_PUBKEY_HEX
+
+def _load_ed25519_module() -> Any:
+    """零第三方依赖直接加载纯标准库 crypto_ed25519.py（供隔离签名 Job 无 pip 依赖运行）。"""
+    mod_path = _REPO_ROOT / "src" / "silver_palace" / "crypto_ed25519.py"
+    spec = importlib.util.spec_from_file_location("_sp_crypto_ed25519", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载 {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _read_pinned_pubkey_hex() -> str:
+    """静态解析 updater.py 中的 PINNED_RELEASE_ED25519_PUBKEY_HEX（零第三方导入）。"""
+    updater_path = _REPO_ROOT / "src" / "silver_palace" / "updater.py"
+    text = updater_path.read_text(encoding="utf-8")
+    m = re.search(
+        r'PINNED_RELEASE_ED25519_PUBKEY_HEX\s*:\s*[^=]+=\s*["\']([0-9a-fA-F]{64})["\']',
+        text,
+    )
+    return m.group(1).strip() if m else ""
+
+
+_crypto = _load_ed25519_module()
+ed25519_public_key_from_seed = _crypto.ed25519_public_key_from_seed
+ed25519_sign = _crypto.ed25519_sign
+ed25519_verify = _crypto.ed25519_verify
+generate_ed25519_keypair = _crypto.generate_ed25519_keypair
 
 
 def _restrict_private_key_permissions(key_path: Path) -> None:
-    """收紧私钥文件本机权限：Windows 仅当前用户+SYSTEM 可读写，POSIX 设为 0o600。"""
+    """收紧私钥文件本机权限：Windows 优先 Token SID 句柄级加锁，缺 pywin32 时降级 SID+icacls。"""
     if sys.platform != "win32":
         key_path.chmod(0o600)
         return
     try:
         import ntsecuritycon as con
         import win32api
+        import win32con
+        import win32file
         import win32security
+    except ImportError:
+        import csv
+        import ctypes
+        import subprocess
 
-        user_sid, _, _ = win32security.LookupAccountName(None, win32api.GetUserName())
-        system_sid = win32security.CreateWellKnownSid(win32security.WinLocalSystemSid)
-        dacl = win32security.ACL()
-        dacl.AddAccessAllowedAce(win32security.ACL_REVISION, con.FILE_ALL_ACCESS, user_sid)
-        dacl.AddAccessAllowedAce(win32security.ACL_REVISION, con.FILE_ALL_ACCESS, system_sid)
-        win32security.SetNamedSecurityInfo(
-            str(key_path),
+        buf = ctypes.create_unicode_buffer(512)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+        kernel32.GetSystemDirectoryW.restype = ctypes.c_uint
+        sys32 = (
+            Path(buf.value)
+            if 0 < int(kernel32.GetSystemDirectoryW(buf, 512)) < 512
+            else Path(r"C:\Windows\System32")
+        )
+        whoami_exe = str(sys32 / "whoami.exe")
+        icacls_exe = str(sys32 / "icacls.exe")
+        who = subprocess.run(  # noqa: S603
+            [whoami_exe, "/user", "/fo", "csv", "/nh"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        rows = list(csv.reader(who.stdout.strip().splitlines()))
+        if not rows or len(rows[0]) < 2 or not rows[0][1].startswith("S-1-"):
+            raise RuntimeError(
+                "无法解析当前 Windows 用户 SID，拒绝写入未受保护的私钥文件。"
+            ) from None
+        user_sid_str = rows[0][1].strip()
+        subprocess.run(  # noqa: S603
+            [
+                icacls_exe,
+                str(key_path),
+                "/inheritance:r",
+                "/grant:r",
+                f"*{user_sid_str}:(F)",
+                "*S-1-5-18:(F)",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return
+
+    file_flag_open_reparse_point = 0x00200000
+
+    process_handle = win32api.GetCurrentProcess()
+    token_handle = win32security.OpenProcessToken(process_handle, win32con.TOKEN_QUERY)
+    try:
+        user_sid, _ = win32security.GetTokenInformation(token_handle, win32security.TokenUser)
+    finally:
+        win32api.CloseHandle(token_handle)
+
+    system_sid = win32security.CreateWellKnownSid(win32security.WinLocalSystemSid, None)
+    dacl = win32security.ACL()
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, con.FILE_ALL_ACCESS, user_sid)
+    dacl.AddAccessAllowedAce(win32security.ACL_REVISION, con.FILE_ALL_ACCESS, system_sid)
+    sec_info = (
+        win32security.DACL_SECURITY_INFORMATION | win32security.PROTECTED_DACL_SECURITY_INFORMATION
+    )
+    handle = win32file.CreateFile(
+        str(key_path),
+        win32con.WRITE_DAC | win32con.READ_CONTROL,
+        0,
+        None,
+        win32con.OPEN_EXISTING,
+        file_flag_open_reparse_point,
+        None,
+    )
+    try:
+        win32security.SetSecurityInfo(
+            handle,
             win32security.SE_FILE_OBJECT,
-            win32security.DACL_SECURITY_INFORMATION
-            | win32security.PROTECTED_DACL_SECURITY_INFORMATION,
+            sec_info,
             None,
             None,
             dacl,
             None,
         )
-    except Exception as exc:
-        print(
-            f"[warn] Windows 私钥权限收紧跳过（请手动确保目录仅本人可读）：{exc}", file=sys.stderr
-        )
+    finally:
+        win32file.CloseHandle(handle)
+
+
+def _write_protected_private_key(out_path: Path, content: str, *, force: bool = False) -> None:
+    """先创建并锁定文件权限，再写入明文私钥（消除先写后改权竞态，默认禁止误覆写已有私钥）。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        if not force:
+            raise FileExistsError(
+                f"目标私钥文件已存在（防误覆写，如需覆盖请传 --force）：{out_path}"
+            )
+        out_path.unlink()
+
+    if sys.platform != "win32":
+        fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        return
+
+    # Windows：先以独占方式创建空文件并锁定 DACL，再写入私钥内容，确保明文永不以宽松权限落盘
+    fd = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    try:
+        _restrict_private_key_permissions(out_path)
+        out_path.write_text(content, encoding="utf-8")
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -65,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_gen = sub.add_parser("keygen", help="生成新的离线 Ed25519 私钥种子（自动收紧本机文件权限）")
     p_gen.add_argument("--out", required=True, help="私钥输出路径（严禁提交至 Git 仓库）")
+    p_gen.add_argument("--force", action="store_true", help="显式允许覆盖已存在的私钥文件")
 
     p_sign = sub.add_parser("sign", help="使用离线私钥或 CI Secret 环境变量签发 .sig 独立签名")
     p_sign.add_argument("target", help="目标清单文件（如 dist/SHA256SUMS.txt）")
@@ -91,9 +205,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "keygen":
         seed, pub = generate_ed25519_keypair()
         out_path = Path(args.out).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(seed.hex() + "\n", encoding="utf-8")
-        _restrict_private_key_permissions(out_path)
+        try:
+            _write_protected_private_key(out_path, seed.hex() + "\n", force=bool(args.force))
+        except (FileExistsError, OSError) as exc:
+            print(f"[error] {exc}", file=sys.stderr)
+            return 2
         print(f"已生成受保护离线私钥（切勿提交仓库）：{out_path}")
         print(f"固定公钥（可写入 updater 信任锚）：{pub.hex()}")
         return 0
@@ -124,9 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify":
         target = Path(args.target).resolve()
         pub_hex = (
-            (PINNED_RELEASE_ED25519_PUBKEY_HEX or "").strip()
-            if args.pubkey_from_updater
-            else str(args.pubkey).strip()
+            _read_pinned_pubkey_hex() if args.pubkey_from_updater else str(args.pubkey).strip()
         )
         if not pub_hex:
             print("[error] updater.PINNED_RELEASE_ED25519_PUBKEY_HEX 尚未配置。", file=sys.stderr)

@@ -33,6 +33,7 @@ def _make_record(
     item_name: str = "亚瑟·白银",
     item_type: str = "character",
     rarity: int = 5,
+    is_rate_up: bool | None = None,
     pulled_at: str = "2026-12-14T03:00:00Z",
     seq_in_batch: int = 0,
     is_manual_override: bool = False,
@@ -45,6 +46,7 @@ def _make_record(
         item_name=item_name,
         item_type=item_type,  # type: ignore[arg-type]
         rarity=rarity,  # type: ignore[arg-type]
+        is_rate_up=is_rate_up,
         pulled_at=pulled_at,
         seq_in_batch=seq_in_batch,
         is_manual_override=is_manual_override,
@@ -224,8 +226,8 @@ def test_batch_edit_delete_recalc_and_atomic_undo(tmp_path: Path) -> None:
                 _make_record(
                     remote_id="501",
                     pool_type="limited_drama",
-                    item_id="char_arthur_silver",
-                    item_name="亚瑟·白银",
+                    item_id="char_ashley",
+                    item_name="灰姑娘",
                     rarity=5,
                     pulled_at="2026-12-15T05:00:00Z",
                     seq_in_batch=0,
@@ -233,8 +235,8 @@ def test_batch_edit_delete_recalc_and_atomic_undo(tmp_path: Path) -> None:
                 _make_record(
                     remote_id="502",
                     pool_type="limited_drama",
-                    item_id="char_victoria_ash",
-                    item_name="维多利亚·灰烬",
+                    item_id="char_cynthia_ii",
+                    item_name="馨西亚二世",
                     rarity=5,
                     pulled_at="2026-12-15T05:00:00Z",
                     seq_in_batch=1,
@@ -441,8 +443,8 @@ def test_tricky_unicode_hash_path_and_structured_redaction_and_unknown_recalc(
                 _make_record(
                     remote_id="u2",
                     pool_type="limited_drama",
-                    item_id="char_arthur_silver",
-                    item_name="亚瑟·白银",
+                    item_id="char_ashley",
+                    item_name="灰姑娘",
                     item_type="character",
                     rarity=5,
                     pulled_at="2026-12-15T05:00:00Z",
@@ -475,7 +477,7 @@ def test_tricky_unicode_hash_path_and_structured_redaction_and_unknown_recalc(
             db.batch_update_records(
                 acct.id,
                 [rec_u1.id],
-                updates={"item_name": "亚瑟·白银"},
+                updates={"item_name": "灰姑娘"},
             )
 
         # 4. 含中文与 # 的路径热备份与安全恢复均应正常工作
@@ -619,3 +621,119 @@ def test_debut_pool_backfill_builder_db_insert_and_atomic_undo(tmp_path: Path) -
         assert undone is not None
         assert undone.affected_count == 50
         assert db.list_records(acct.id, pool_type="debut_drama") == []
+
+
+def test_duplicate_reimport_backfills_item_id_and_recalc_preserves_rate_up(tmp_path: Path) -> None:
+    """回归：旧版入库缺 item_id 时，重新导入可无损回填词典 ID，重算期数不清空官方 UP 标记。"""
+    paths = AppPaths.create(
+        project_root=Path(__file__).resolve().parents[1],
+        data_dir=tmp_path / "data_backfill",
+    )
+    bundle = load_config_bundle(paths)
+
+    # 词典同步校验：公测实机名称「地下棺椁之谜」与旧别名「地下之棺之谜」均能命中 motive_12043007
+    m_live = bundle.items.resolve_item(item_name="地下棺椁之谜")
+    m_old = bundle.items.resolve_item(item_name="地下之棺之谜")
+    assert m_live is not None and m_live.item_id == "motive_12043007"
+    assert m_old is not None and m_old.item_id == "motive_12043007"
+
+    with Database(paths.db_path, backups_dir=paths.backups_dir) as db:
+        acct = db.create_or_get_account("77889900")
+        assert acct.id is not None
+
+        # 1. 模拟旧版入库：官方 level 已给出准确 is_rate_up（False/True），但 item_id 为 None
+        legacy_rows = [
+            _make_record(
+                remote_id=None,
+                pool_type="limited_monologue",
+                item_id=None,
+                item_name="隐秘齿轮之谜",
+                item_type="unknown",
+                rarity=5,
+                is_rate_up=False,
+                pulled_at="2026-12-16T08:00:00Z",
+                seq_in_batch=0,
+            ),
+            _make_record(
+                remote_id=None,
+                pool_type="limited_monologue",
+                item_id=None,
+                item_name="石中流火之谜",
+                item_type="unknown",
+                rarity=5,
+                is_rate_up=True,
+                pulled_at="2026-12-16T08:05:00Z",
+                seq_in_batch=0,
+            ),
+            _make_record(
+                remote_id=None,
+                pool_type="limited_monologue",
+                item_id=None,
+                item_name="未收录神秘武器",
+                item_type="unknown",
+                rarity=5,
+                is_rate_up=False,
+                pulled_at="2026-12-16T08:10:00Z",
+                seq_in_batch=0,
+            ),
+        ]
+        ins1 = db.insert_records(acct.id, legacy_rows)
+        assert ins1.inserted_count == 3
+
+        # 2. 不带词典执行期数重算 -> 未识别物品的官方 is_rate_up=False/True 绝不可被清空为 None
+        db.recalculate_banners(acct.id, bundle.banners)
+        after_no_dict = {r.item_name: r for r in db.list_records(acct.id)}
+        assert after_no_dict["隐秘齿轮之谜"].is_rate_up is False
+        assert after_no_dict["石中流火之谜"].is_rate_up is True
+        assert after_no_dict["未收录神秘武器"].is_rate_up is False
+
+        # 3. 带词典重算 -> 自动补齐已知武器 item_id / item_type，同时保留官方 is_rate_up
+        db.recalculate_banners(acct.id, bundle.banners, items_config=bundle.items)
+        after_dict = {r.item_name: r for r in db.list_records(acct.id)}
+        assert after_dict["隐秘齿轮之谜"].item_id == "motive_12053003"
+        assert after_dict["隐秘齿轮之谜"].item_type == "motive"
+        assert after_dict["隐秘齿轮之谜"].is_rate_up is False
+        assert after_dict["石中流火之谜"].item_id == "motive_12053001"
+        assert after_dict["石中流火之谜"].is_rate_up is True
+        assert after_dict["未收录神秘武器"].is_rate_up is False
+
+        # 4. 重复导入（含补齐后的 item_id）-> 跳过重复插入，但自动回填旧库缺失的 item_id / item_type
+        ins2 = db.insert_records(
+            acct.id,
+            [
+                _make_record(
+                    remote_id=None,
+                    pool_type="limited_monologue",
+                    item_id=None,
+                    item_name="地下棺椁之谜",
+                    item_type="unknown",
+                    rarity=4,
+                    is_rate_up=None,
+                    pulled_at="2026-12-16T09:00:00Z",
+                    seq_in_batch=0,
+                )
+            ],
+        )
+        assert ins2.inserted_count == 1
+        reimport = db.insert_records(
+            acct.id,
+            [
+                _make_record(
+                    remote_id=None,
+                    pool_type="limited_monologue",
+                    item_id="motive_12043007",
+                    item_name="地下棺椁之谜",
+                    item_type="motive",
+                    rarity=4,
+                    is_rate_up=False,
+                    pulled_at="2026-12-16T09:00:00Z",
+                    seq_in_batch=0,
+                )
+            ],
+        )
+        assert reimport.inserted_count == 0
+        assert reimport.skipped_count == 1
+        backfilled = {r.item_name: r for r in db.list_records(acct.id)}["地下棺椁之谜"]
+        assert backfilled.item_id == "motive_12043007"
+        assert backfilled.item_type == "motive"
+        assert backfilled.is_rate_up is False

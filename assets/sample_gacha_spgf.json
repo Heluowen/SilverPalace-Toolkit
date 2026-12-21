@@ -12,7 +12,7 @@
       "uid": "100000001",
       "region": "cn",
       "nickname": "白银城侦探·演示档案",
-      "server_timezone": "Etc/GMT-8",
+      "region_time_zone": "Etc/GMT-8",
       "list": [
         {
           "id": "demo_0001",
@@ -126,8 +126,8 @@
           "id": "demo_0010",
           "pool_type": "limited_monologue",
           "banner_id": "banner_2026_12_limited_monologue_01",
-          "item_id": "motive_12052002",
-          "item_name": "焚尽灰姑娘之谜",
+          "item_id": "motive_12053001",
+          "item_name": "石中流火之谜",
           "item_type": "motive",
           "rarity": 5,
           "pulled_at": "2026-12-14T02:20:00Z",

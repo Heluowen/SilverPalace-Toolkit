@@ -221,13 +221,20 @@ def test_dossier_limited_weapon_uses_true_hard_pity_cost(tmp_path: Path) -> None
         )
 
         roster = gacha_card._collect_roster_5star(summary, bundle)
-        roster_map = {item.display_name: item.best_pulls for item in roster}
-        assert roster_map["常驻五星武器"] == 15
-        assert roster_map["限定UP武器"] == 75
+        roster_map = {item.display_name: item for item in roster}
+        assert roster_map["常驻五星武器"].best_pulls == 15
+        assert roster_map["常驻五星武器"].limited_tag == "off"
+        assert roster_map["限定UP武器"].best_pulls == 75
+        assert roster_map["限定UP武器"].limited_tag == "up"
+
+        kpi_label, kpi_val = gacha_card._kpi_avg_pulls(summary)
+        assert kpi_label == "限定均抽"
+        assert kpi_val == pytest.approx(75.0)
 
         spot = gacha_card._pick_spotlight_gold(summary, bundle)
         assert spot is not None
         assert spot[0].display_name == "常驻五星武器" and spot[1] == 15
+        assert spot[0].resets_on == "rate_up_5star"
 
         dossier = render_gacha_dossier(
             account=acct,

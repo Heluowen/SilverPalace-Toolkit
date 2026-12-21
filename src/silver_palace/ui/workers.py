@@ -11,6 +11,7 @@ from silver_palace.config_loader import ApiProfileConfig, ConfigBundle, ItemsCon
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import extract_url_from_cache
 from silver_palace.gacha.collectors.http_collector import HttpGachaCollector
+from silver_palace.gacha.collectors.proxy_collector import SilverPalaceProxySession
 from silver_palace.gacha.luck_engine import DEFAULT_SIMULATIONS, LuckReport, evaluate_luck
 from silver_palace.gacha.stats import AccountGachaSummary
 from silver_palace.models.schema import (
@@ -30,6 +31,59 @@ from silver_palace.updater import (
     apply_update_result,
     check_github_updates,
 )
+
+_ORPHAN_THREADS: list[QThread] = []
+
+
+def _release_orphan_thread(worker: QThread) -> None:
+    try:
+        _ORPHAN_THREADS.remove(worker)
+    except ValueError:
+        pass
+    worker.deleteLater()
+
+
+def safe_shutdown_qthread(worker: QThread | None, *, timeout_ms: int = 5000) -> None:
+    """安全停止并回收 QThread：严禁在线程仍在运行时触发 C++ 析构（防止 SIGABRT，C3）。"""
+    if worker is None:
+        return
+    if worker.isRunning():
+        worker.requestInterruption()
+        if not worker.wait(timeout_ms):
+            # 线程仍阻塞于慢 I/O 时，解除窗口父子关系并托管至孤儿池待其自然退出后释放
+            worker.setParent(None)
+            if worker not in _ORPHAN_THREADS:
+                _ORPHAN_THREADS.append(worker)
+            worker.finished.connect(lambda w=worker: _release_orphan_thread(w))
+            return
+    worker.deleteLater()
+
+
+class ProxyStopWorker(QThread):
+    """后台异步停止本机定向代理并等待在途分页拉取完成（避免 UI 主线程最长冻结 37s，H17）。"""
+
+    finished_batches = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        session: SilverPalaceProxySession,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._session = session
+
+    def run(self) -> None:
+        try:
+            wait_fetches = not self.isInterruptionRequested()
+            batches = self._session.stop(wait_for_fetches=wait_fetches)
+        except Exception as exc:
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc)))
+            return
+        if not self.isInterruptionRequested():
+            self.finished_batches.emit(batches)
 
 
 class LuckWorker(QThread):
@@ -56,6 +110,8 @@ class LuckWorker(QThread):
         self._simulations = simulations
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         try:
             report = evaluate_luck(
                 account_id=self._account_id,
@@ -65,9 +121,11 @@ class LuckWorker(QThread):
                 simulations=self._simulations,
             )
         except Exception as exc:
-            self.failed.emit(redact_sensitive_text(str(exc)))
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc)))
             return
-        self.finished_report.emit(report)
+        if not self.isInterruptionRequested():
+            self.finished_report.emit(report)
 
 
 class DossierRenderWorker(QThread):
@@ -96,6 +154,8 @@ class DossierRenderWorker(QThread):
         self._hide_uid = hide_uid
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         try:
             result = render_gacha_dossier(
                 account=self._account,
@@ -106,9 +166,11 @@ class DossierRenderWorker(QThread):
                 hide_uid=self._hide_uid,
             )
         except Exception as exc:
-            self.failed.emit(redact_sensitive_text(str(exc)))
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc)))
             return
-        self.finished_dossier.emit(result)
+        if not self.isInterruptionRequested():
+            self.finished_dossier.emit(result)
 
 
 class HttpCollectWorker(QThread):
@@ -142,6 +204,8 @@ class HttpCollectWorker(QThread):
         self._existing_remotes = tuple(existing_remote_ids)
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         try:
             collector = HttpGachaCollector(
                 api_profile=self._profile,
@@ -155,16 +219,19 @@ class HttpCollectWorker(QThread):
             )
             records: list[GachaRecordInput] = collector.collect(on_progress=self._on_progress)
         except Exception as exc:
-            self.failed.emit(
-                redact_sensitive_text(
-                    str(exc), extra_keys=self._profile.url_extraction.redact_query_keys
+            if not self.isInterruptionRequested():
+                self.failed.emit(
+                    redact_sensitive_text(
+                        str(exc), extra_keys=self._profile.url_extraction.redact_query_keys
+                    )
                 )
-            )
             return
-        self.finished_records.emit(records)
+        if not self.isInterruptionRequested():
+            self.finished_records.emit(records)
 
     def _on_progress(self, event: CollectorProgress) -> None:
-        self.progress.emit(event)
+        if not self.isInterruptionRequested():
+            self.progress.emit(event)
 
 
 class CacheSyncWorker(QThread):
@@ -201,6 +268,8 @@ class CacheSyncWorker(QThread):
         self._existing_remotes = tuple(existing_remote_ids)
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         redact_keys = self._profile.url_extraction.redact_query_keys
         try:
             extracted = extract_url_from_cache(
@@ -209,6 +278,8 @@ class CacheSyncWorker(QThread):
                 temp_root=self._temp_root,
                 include_heuristics=True,
             )
+            if self.isInterruptionRequested():
+                return
             self.source_matched.emit(extracted.source_label, extracted.redacted_url)
 
             collector = HttpGachaCollector(
@@ -224,12 +295,15 @@ class CacheSyncWorker(QThread):
             )
             records: list[GachaRecordInput] = collector.collect(on_progress=self._on_progress)
         except Exception as exc:
-            self.failed.emit(redact_sensitive_text(str(exc), extra_keys=redact_keys))
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc), extra_keys=redact_keys))
             return
-        self.finished_records.emit(records)
+        if not self.isInterruptionRequested():
+            self.finished_records.emit(records)
 
     def _on_progress(self, event: CollectorProgress) -> None:
-        self.progress.emit(event)
+        if not self.isInterruptionRequested():
+            self.progress.emit(event)
 
 
 class UpdateCheckWorker(QThread):
@@ -250,12 +324,16 @@ class UpdateCheckWorker(QThread):
         self._repo = repo
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         try:
             result = check_github_updates(repo=self._repo, project_root=self._project_root)
         except Exception as exc:
-            self.failed.emit(redact_sensitive_text(str(exc)))
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc)))
             return
-        self.finished_check.emit(result)
+        if not self.isInterruptionRequested():
+            self.finished_check.emit(result)
 
 
 class UpdateApplyWorker(QThread):
@@ -277,6 +355,8 @@ class UpdateApplyWorker(QThread):
         self._paths = paths
 
     def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
         try:
             applied = apply_update_result(
                 self._check_result,
@@ -285,9 +365,12 @@ class UpdateApplyWorker(QThread):
                 cancel_check=self.isInterruptionRequested,
             )
         except Exception as exc:
-            self.failed.emit(redact_sensitive_text(str(exc)))
+            if not self.isInterruptionRequested():
+                self.failed.emit(redact_sensitive_text(str(exc)))
             return
-        self.finished_apply.emit(applied)
+        if not self.isInterruptionRequested():
+            self.finished_apply.emit(applied)
 
     def _emit_progress(self, downloaded: int, total: int) -> None:
-        self.progress.emit(downloaded, total)
+        if not self.isInterruptionRequested():
+            self.progress.emit(downloaded, total)

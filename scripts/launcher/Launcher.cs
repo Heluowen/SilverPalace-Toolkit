@@ -11,8 +11,8 @@ using System.Text;
 [assembly: AssemblyDescription("白银之城侦探手账安全隔离启动器 (SilverPalace-Toolkit Launcher)")]
 [assembly: AssemblyProduct("SilverPalace-Toolkit")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 SilverPalace-Toolkit Contributors")]
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
 
 namespace SilverPalaceLauncher
 {
@@ -31,7 +31,22 @@ namespace SilverPalaceLauncher
             "PYTHONSTARTUP",
             "PYTHONUSERBASE",
             "PYTHONINSPECT",
-            "PYTHONBREAKPOINT"
+            "PYTHONBREAKPOINT",
+            "PYTHONPLATLIBDIR",
+            "PYTHONCOERCECLOCALE",
+            "PYTHONMALLOC",
+            "QT_PLUGIN_PATH",
+            "QT_QPA_PLATFORM_PLUGIN_PATH",
+            "QML2_IMPORT_PATH",
+            "SSLKEYLOGFILE"
+        };
+
+        private static readonly HashSet<string> AllowedForwardedFlags = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "--smoke-test",
+            "--no-ui",
+            "--check",
+            "--apply"
         };
 
         private static void ShowErrorDialog(string message, bool silent)
@@ -62,7 +77,55 @@ namespace SilverPalaceLauncher
                 return false;
             }
             string normalized = value.Trim().Replace('/', '\\');
-            return normalized.StartsWith("\\\\", StringComparison.Ordinal);
+            if (normalized.StartsWith("\\\\", StringComparison.Ordinal) ||
+                normalized.StartsWith("\\??\\", StringComparison.Ordinal) ||
+                string.Equals(normalized, "\\??", StringComparison.Ordinal))
+            {
+                return true;
+            }
+            // 同时拦截形如 --opt=\\evil\share 或 --opt=\??\C:\... 的键值绕过
+            int eqIdx = normalized.IndexOf('=');
+            if (eqIdx >= 0 && eqIdx + 1 < normalized.Length)
+            {
+                string rhs = normalized.Substring(eqIdx + 1).Trim().Trim('"', '\'');
+                if (rhs.StartsWith("\\\\", StringComparison.Ordinal) ||
+                    rhs.StartsWith("\\??\\", StringComparison.Ordinal) ||
+                    string.Equals(rhs, "\\??", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsSafeRegularExecutable(string filePath)
+        {
+            try
+            {
+                if (!File.Exists(filePath))
+                {
+                    return false;
+                }
+                FileAttributes fileAttr = File.GetAttributes(filePath);
+                if ((fileAttr & FileAttributes.ReparsePoint) != 0)
+                {
+                    return false;
+                }
+                string parent = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrEmpty(parent) && Directory.Exists(parent))
+                {
+                    FileAttributes dirAttr = File.GetAttributes(parent);
+                    if ((dirAttr & FileAttributes.ReparsePoint) != 0)
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static string QuoteArg(string arg)
@@ -203,7 +266,11 @@ namespace SilverPalaceLauncher
                 {
                     silentMode = true;
                 }
-                forwarded.Add(arg);
+                // 仅透传白名单内的受控开关，拒绝 -platformpluginpath 等任意 Qt/Python 注入参数
+                if (AllowedForwardedFlags.Contains(arg))
+                {
+                    forwarded.Add(arg);
+                }
             }
 
             if (selfTest)
@@ -214,15 +281,15 @@ namespace SilverPalaceLauncher
 
             try
             {
-                // 1. 优先启动同级或 app 子目录下的冻结主程序 SilverPalace.exe（安装版 / 便携版）
+                // 1. 优先严格锚定 app 子目录下的非重解析点主程序 SilverPalace.exe，防止同级目录劫持
                 string[] exeCandidates = new[]
                 {
-                    Path.Combine(baseDir, "SilverPalace.exe"),
-                    Path.Combine(baseDir, "app", "SilverPalace.exe")
+                    Path.Combine(baseDir, "app", "SilverPalace.exe"),
+                    Path.Combine(baseDir, "SilverPalace.exe")
                 };
                 foreach (string candidate in exeCandidates)
                 {
-                    if (File.Exists(candidate))
+                    if (IsSafeRegularExecutable(candidate))
                     {
                         var psi = new ProcessStartInfo
                         {
