@@ -1129,9 +1129,48 @@ def test_frozen_packaging_hidden_imports_and_smoke_error_exit(
     # 回归防线：sign_release._read_pinned_pubkey_hex 在零第三方依赖下必须准确解析折行公钥常量
     import scripts.sign_release as sign_release
 
+    from silver_palace.gacha.collectors.proxy_collector import (
+        _verify_peer_pid_belongs_to_current_user,
+    )
     from silver_palace.updater import PINNED_RELEASE_ED25519_PUBKEY_HEX
 
     parsed_pub = sign_release._read_pinned_pubkey_hex()
     assert parsed_pub
     assert len(parsed_pub) == 64
     assert parsed_pub == PINNED_RELEASE_ED25519_PUBKEY_HEX
+
+    # 回归防线：代理回环校验需放行 UE5 CEF 沙箱子进程（EpicWebHelper），并阻断跨会话与异用户
+    my_sid = "S-1-5-21-100-200-300-1001"
+    other_sid = "S-1-5-21-100-200-300-1002"
+    session_procs: dict[int, str | None] = {
+        100: my_sid,  # 游戏主进程 SilverPalaceClient-Win64-Shipping.exe
+        101: None,  # UE5 CEF 沙箱子进程 EpicWebHelper.exe（WTS 返回 pUserSid=None）
+        200: other_sid,  # 同会话异用户（runas）
+        201: None,  # 异用户派生的沙箱子进程
+        301: None,  # Session 0 服务派生的同会话助手（如 Sunshine -> conhost）
+        401: None,  # 启动器已退出的同会话提权客户端
+    }
+    parent_pids: dict[int, int] = {
+        100: 50,
+        101: 100,
+        200: 50,
+        201: 200,
+        300: 4,  # Session 0 服务（不在 session_procs，但仍在存活进程表）
+        301: 300,
+        401: 99999,  # 已退出的启动器（不在 parent_pids）
+    }
+    assert _verify_peer_pid_belongs_to_current_user(100, my_sid, session_procs, parent_pids) is True
+    assert _verify_peer_pid_belongs_to_current_user(101, my_sid, session_procs, parent_pids) is True
+    assert _verify_peer_pid_belongs_to_current_user(401, my_sid, session_procs, parent_pids) is True
+    assert (
+        _verify_peer_pid_belongs_to_current_user(200, my_sid, session_procs, parent_pids) is False
+    )
+    assert (
+        _verify_peer_pid_belongs_to_current_user(201, my_sid, session_procs, parent_pids) is False
+    )
+    assert (
+        _verify_peer_pid_belongs_to_current_user(300, my_sid, session_procs, parent_pids) is False
+    )
+    assert (
+        _verify_peer_pid_belongs_to_current_user(301, my_sid, session_procs, parent_pids) is False
+    )

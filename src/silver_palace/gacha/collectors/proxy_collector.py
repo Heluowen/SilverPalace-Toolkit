@@ -1058,6 +1058,7 @@ def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | N
         return None
     af_inet = 2
     tcp_table_owner_pid_connections = 4
+    error_insufficient_buffer = 122
 
     class _MibTcpRowOwnerPid(ctypes.Structure):
         _fields_ = [
@@ -1079,25 +1080,34 @@ def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | N
             return None
         buf_size = int(size.value) + 4096
         raw = (ctypes.c_byte * buf_size)()
-        size.value = buf_size
-        rc = int(
-            iphlpapi.GetExtendedTcpTable(
-                raw, ctypes.byref(size), False, af_inet, tcp_table_owner_pid_connections, 0
+        rc = error_insufficient_buffer
+        for _ in range(3):
+            size.value = buf_size
+            rc = int(
+                iphlpapi.GetExtendedTcpTable(
+                    raw, ctypes.byref(size), False, af_inet, tcp_table_owner_pid_connections, 0
+                )
             )
-        )
+            if rc == 0:
+                break
+            if rc != error_insufficient_buffer:
+                return None
+            buf_size = max(buf_size * 2, int(size.value) + 4096)
+            raw = (ctypes.c_byte * buf_size)()
         if rc != 0:
             return None
         count = int(ctypes.cast(raw, ctypes.POINTER(wintypes.DWORD)).contents.value)
         rows = (_MibTcpRowOwnerPid * count).from_buffer(raw, ctypes.sizeof(wintypes.DWORD))
-        target_local_port = socket.htons(peer_port)
-        target_remote_port = socket.htons(server_port)
+        target_local_port = socket.htons(peer_port) & 0xFFFF
+        target_remote_port = socket.htons(server_port) & 0xFFFF
         loopback_addr = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
         for row in rows:
+            # MIB_TCPROW_OWNER_PID 端口仅低 16 位有效，高 16 位可能含未初始化数据
             if (
                 int(row.dwLocalAddr) == loopback_addr
                 and int(row.dwRemoteAddr) == loopback_addr
-                and int(row.dwLocalPort) == target_local_port
-                and int(row.dwRemotePort) == target_remote_port
+                and (int(row.dwLocalPort) & 0xFFFF) == target_local_port
+                and (int(row.dwRemotePort) & 0xFFFF) == target_remote_port
             ):
                 return int(row.dwOwningPid)
     except Exception:
@@ -1105,9 +1115,9 @@ def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | N
     return None
 
 
-def _lookup_pid_user_sid_win32(pid: int) -> str | None:
-    """通过 wtsapi32.WTSEnumerateProcessesExW 读取指定 PID 的用户 SID（零 OpenProcess）。"""
-    if sys.platform != "win32" or pid <= 0:
+def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
+    """经 WTSEnumerateProcessesExW 枚举当前会话全部 PID -> 用户 SID（零 OpenProcess）。"""
+    if sys.platform != "win32":
         return None
 
     class _WtsProcessInfoExW(ctypes.Structure):
@@ -1148,31 +1158,148 @@ def _lookup_pid_user_sid_win32(pid: int) -> str | None:
         level = wintypes.DWORD(1)
         p_info = ctypes.c_void_p(0)
         p_cnt = wintypes.DWORD(0)
-        # WTS_CURRENT_SESSION = 0xFFFFFFFE
+        # WTS_CURRENT_SESSION = (DWORD)-1 = 0xFFFFFFFF，严格仅枚举当前登录用户的交互会话
+        # （注：WTS_ANY_SESSION 才是 0xFFFFFFFE，切勿混淆）
+        wts_current_session = 0xFFFFFFFF
         ok = bool(
             wts.WTSEnumerateProcessesExW(
-                0, ctypes.byref(level), 0xFFFFFFFE, ctypes.byref(p_info), ctypes.byref(p_cnt)
+                0,
+                ctypes.byref(level),
+                wts_current_session,
+                ctypes.byref(p_info),
+                ctypes.byref(p_cnt),
             )
         )
         if not ok or not p_info.value:
             return None
+        my_pid = os.getpid()
+        raw_items: list[tuple[int, int, str | None]] = []
+        my_session_id: int | None = None
         try:
             arr = ctypes.cast(p_info, ctypes.POINTER(_WtsProcessInfoExW))
             for idx in range(int(p_cnt.value)):
                 item = arr[idx]
-                if int(item.ProcessId) == pid and item.pUserSid:
+                pid = int(item.ProcessId)
+                sess_id = int(item.SessionId)
+                sid_str: str | None = None
+                if item.pUserSid:
                     sid_ptr = wintypes.LPWSTR()
                     if adv.ConvertSidToStringSidW(item.pUserSid, ctypes.byref(sid_ptr)):
                         try:
-                            return str(sid_ptr.value) if sid_ptr.value else None
+                            sid_str = str(sid_ptr.value) if sid_ptr.value else None
                         finally:
                             kernel32.LocalFree(sid_ptr)
-                    return None
+                if pid == my_pid:
+                    my_session_id = sess_id
+                raw_items.append((pid, sess_id, sid_str))
         finally:
             wts.WTSFreeMemoryExW(1, p_info, p_cnt.value)
+
+        return {
+            pid: sid_str
+            for pid, sess_id, sid_str in raw_items
+            if my_session_id is None or sess_id == my_session_id
+        }
     except Exception:
         return None
-    return None
+
+
+def _lookup_parent_pids_win32() -> dict[int, int]:
+    """经 CreateToolhelp32Snapshot 构建全机 PID -> ParentPID 映射表（零 OpenProcess）。"""
+    if sys.platform != "win32":
+        return {}
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    th32cs_snapprocess = 0x00000002
+    invalid_handle = ctypes.c_void_p(-1).value
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if not snap or snap == invalid_handle:
+        return {}
+    mapping: dict[int, int] = {}
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        ok = bool(kernel32.Process32FirstW(snap, ctypes.byref(entry)))
+        while ok:
+            mapping[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            ok = bool(kernel32.Process32NextW(snap, ctypes.byref(entry)))
+    finally:
+        kernel32.CloseHandle(snap)
+    return mapping
+
+
+def _lookup_pid_user_sid_win32(pid: int) -> str | None:
+    """通过 wtsapi32.WTSEnumerateProcessesExW 读取指定 PID 的用户 SID（零 OpenProcess）。"""
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    procs = _lookup_current_session_processes_win32()
+    if procs is None:
+        return None
+    return procs.get(pid)
+
+
+def _verify_peer_pid_belongs_to_current_user(
+    peer_pid: int,
+    expected_sid: str,
+    session_procs: dict[int, str | None],
+    parent_pids: dict[int, int],
+) -> bool:
+    """校验 PID 是否归属当前用户会话：精确核对可见 SID，并兼容 CEF 沙箱/UAC 提权子进程。"""
+    if peer_pid not in session_procs:
+        # 位于 Session 0（系统服务）或其它登录用户会话（RDP / 快速用户切换）→ 拒绝
+        return False
+
+    peer_sid = session_procs[peer_pid]
+    if peer_sid is not None:
+        return peer_sid == expected_sid
+
+    # 当 Windows WTS 对沙箱（如 UE5 CEF EpicWebHelper.exe）或 UAC 提权进程隐藏 pUserSid 时，
+    # 沿无 OpenProcess 的父进程链核验归属：
+    # - 命中同会话可见祖先 SID：必须等于 expected_sid；
+    # - 命中跨会话存活父进程（如 Session 0 服务派生的助手）：拒绝；
+    # - 全部存活祖先均位于当前用户交互会话且无冲突 SID（如启动器已退出的提权游戏）：放行。
+    cur = peer_pid
+    visited: set[int] = {cur}
+    for _ in range(8):
+        parent_pid = parent_pids.get(cur, 0)
+        if parent_pid <= 0 or parent_pid in visited:
+            break
+        visited.add(parent_pid)
+        if parent_pid in session_procs:
+            ancestor_sid = session_procs[parent_pid]
+            if ancestor_sid is not None:
+                return ancestor_sid == expected_sid
+            cur = parent_pid
+            continue
+        if parent_pid in parent_pids:
+            # 存活父进程不在当前用户会话（如 Session 0 services.exe）→ 拒绝
+            return False
+        # 父进程已退出（如启动器拉起提权游戏后关闭）→ 仅依赖同会话验证放行
+        break
+    return True
 
 
 def _verify_same_user_loopback_peer(
@@ -1181,7 +1308,7 @@ def _verify_same_user_loopback_peer(
     server_port: int,
     expected_sid: str | None,
 ) -> bool:
-    """A2：仅放行来自 127.0.0.1 且归属当前 Windows 用户 SID 的本机连接，阻断跨用户共享代理。"""
+    """A2：仅放行来自 127.0.0.1 且归属当前 Windows 用户会话/SID 的本机连接（兼容 CEF 沙箱）。"""
     if peer_ip != "127.0.0.1":
         return False
     if sys.platform != "win32" or not expected_sid:
@@ -1189,8 +1316,18 @@ def _verify_same_user_loopback_peer(
     peer_pid = _lookup_loopback_peer_pid_win32(peer_port, server_port)
     if peer_pid is None:
         return False
-    peer_sid = _lookup_pid_user_sid_win32(peer_pid)
-    return peer_sid is not None and peer_sid == expected_sid
+    session_procs = _lookup_current_session_processes_win32()
+    if session_procs is None:
+        return False
+    if peer_pid not in session_procs:
+        return False
+    peer_sid = session_procs[peer_pid]
+    if peer_sid is not None:
+        return peer_sid == expected_sid
+    parent_pids = _lookup_parent_pids_win32()
+    return _verify_peer_pid_belongs_to_current_user(
+        peer_pid, expected_sid, session_procs, parent_pids
+    )
 
 
 class ProxyCAManager:

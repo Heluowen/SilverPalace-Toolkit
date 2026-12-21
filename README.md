@@ -4,14 +4,14 @@
 > An offline-first, security-hardened desktop gacha analyzer & detective dossier toolkit for *Silver Palace*.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-74B6E8.svg)](LICENSE)
-[![Version: v1.0.6](https://img.shields.io/badge/Version-v1.0.6%20(%E4%BA%94%E7%BB%B4%E6%AC%A7%E6%B0%94%20%26%20%E5%AE%89%E5%85%A8%E5%8A%A0%E5%9B%BA)-2A5D96.svg)](pyproject.toml)
+[![Version: v1.0.7](https://img.shields.io/badge/Version-v1.0.7%20(%E4%BB%A3%E7%90%86%E7%83%AD%E4%BF%AE%20%26%20%E4%BA%94%E7%BB%B4%E6%AC%A7%E6%B0%94)-2A5D96.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#安装与运行--installation--usage)
 [![GitHub Repo](https://img.shields.io/badge/GitHub-Heluowen%2FSilverPalace--Toolkit-181717.svg)](https://github.com/Heluowen/SilverPalace-Toolkit)
 
 ---
 
-## 核心特性 / Key Features (`v1.0.6` · 五维欧气雷达 & 全仓安全加固版)
+## 核心特性 / Key Features (`v1.0.7` · 代理热修 & 五维欧气加固版)
 
 - **《白银之城》液银雾都 Fluent 桌面端**：基于 `PySide6` + `PySide6-Fluent-Widgets` 与**全原生 `QPainter` 抗锯齿矢量图表**（环形饼图、出金分布柱状图、五维欧气雷达图）及**液银呼吸雾光 × 维多利亚双齿轮动态背景**，零 OCR、零 `matplotlib`；支持雾都深色（`#0B111C`）与白银浅色（`#F1F5FA`）一键切换，启动前通过 `QT_SCALE_FACTOR` 统一适配 75%～200% DPI 缩放。
 - **六大独立核心页面**：
@@ -89,7 +89,8 @@ uv run python -m scripts.build_exe
 
 > 仓库内保留 [PLAN.md](PLAN.md) 与 [fix_list.md](fix_list.md) 作为公开的架构设计与门禁审计记录（不含任何密钥或本机路径）。
 
-- **v1.0.6（当前 · 五维欧气雷达 & 全仓安全深度加固版）**：
+- **v1.0.7（当前 · 代理热修版）**：紧急修复 `v1.0.6` 同用户回环校验因 Windows WTS 隐藏沙箱令牌 SID 而误拦截 UE5 内置浏览器子进程（`EpicWebHelper.exe`）导致开启代理后抽卡历史加载报 `ERR_CONNECTION_CLOSED` 的问题；在保持零 `OpenProcess` 与跨会话/异用户严格隔离的前提下，补充 `WTS_CURRENT_SESSION` 会话过滤、父进程祖先 SID 链核验与 `GetExtendedTcpTable` 端口低 16 位掩码修复。
+- **v1.0.6（五维欧气雷达 & 全仓安全深度加固版）**：
   - **五维欧气雷达与战报升级**：将原四维欧气雷达升级为**五维欧气雷达**（`出金效率 / 限定效率 / 提前爆发 / 抗非稳健 / 紫光手气`），引入 50/50 不重置大保底条件 CDF 无偏蒙特卡洛校准，修复分享战报长图限定武器按大保底真实消耗统计，移除 UI 中过时的「预览数据」横幅并补齐公测词典条目；
   - **全仓安全与稳定性深度加固（55 项审计清零）**：
     - 代理定向捕获升级为**纯内存临时 CA（私钥永不落盘、4 小时极短有效、`critical NameConstraints` 限域、停止自动卸载）**与 **Windows 回环同用户 SID 校验（零 `OpenProcess`）**，并加入 HTTP 防走私、有界解压防炸弹与任务上限；
