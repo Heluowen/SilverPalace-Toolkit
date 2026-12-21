@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import importlib.util
 import json
@@ -28,14 +29,31 @@ def _load_ed25519_module() -> Any:
 
 
 def _read_pinned_pubkey_hex() -> str:
-    """静态解析 updater.py 中的 PINNED_RELEASE_ED25519_PUBKEY_HEX（零第三方导入）。"""
+    """静态 AST 解析 updater.py 中的 PINNED_RELEASE_ED25519_PUBKEY_HEX（零第三方导入）。"""
     updater_path = _REPO_ROOT / "src" / "silver_palace" / "updater.py"
-    text = updater_path.read_text(encoding="utf-8")
-    m = re.search(
-        r'PINNED_RELEASE_ED25519_PUBKEY_HEX\s*:\s*[^=]+=\s*["\']([0-9a-fA-F]{64})["\']',
-        text,
-    )
-    return m.group(1).strip() if m else ""
+    tree = ast.parse(updater_path.read_text(encoding="utf-8"), filename=str(updater_path))
+    for node in tree.body:
+        target_name = ""
+        value_node: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if (
+            target_name == "PINNED_RELEASE_ED25519_PUBKEY_HEX"
+            and isinstance(value_node, ast.Constant)
+            and isinstance(value_node.value, str)
+        ):
+            val = value_node.value.strip()
+            if re.fullmatch(r"[0-9a-fA-F]{64}", val):
+                return val
+    return ""
 
 
 _crypto = _load_ed25519_module()

@@ -1125,3 +1125,13 @@ def test_frozen_packaging_hidden_imports_and_smoke_error_exit(
         data_dir=tmp_path / "data",
     )
     assert rc == 5
+
+    # 回归防线：sign_release._read_pinned_pubkey_hex 在零第三方依赖下必须准确解析折行公钥常量
+    import scripts.sign_release as sign_release
+
+    from silver_palace.updater import PINNED_RELEASE_ED25519_PUBKEY_HEX
+
+    parsed_pub = sign_release._read_pinned_pubkey_hex()
+    assert parsed_pub
+    assert len(parsed_pub) == 64
+    assert parsed_pub == PINNED_RELEASE_ED25519_PUBKEY_HEX

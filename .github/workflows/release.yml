@@ -150,7 +150,9 @@ jobs:
             exit 1
           }
           python -m scripts.sign_release sign dist/SHA256SUMS.txt --key-env RELEASE_ED25519_SEED
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m scripts.sign_release verify dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey-from-updater
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate build provenance attestation (Sigstore)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
