@@ -95,6 +95,10 @@ def launch_desktop_app(
     data_dir: Path | None = None,
 ) -> int:
     """启动桌面端主程序：严格遵循「QT_SCALE_FACTOR -> QApplication -> MainWindow」顺序。"""
+    qt_args = list(argv) if argv is not None else list(sys.argv)
+    smoke_test = "--smoke-test" in qt_args
+    filtered_qt_args = [arg for arg in qt_args if arg != "--smoke-test"]
+
     try:
         paths = AppPaths.create(project_root=project_root, data_dir=data_dir)
         ensure_user_dirs(paths, apply_dacl=True)
@@ -103,13 +107,15 @@ def launch_desktop_app(
     except PathSecurityError as exc:
         print(f"[{APP_NAME}] 安全启动拦截：{exc}", file=sys.stderr)
         return 2
+    except Exception as exc:
+        if smoke_test:
+            formatted = redact_sensitive_text(traceback.format_exc())
+            print(f"[{APP_NAME}] smoke-test 启动前初始化失败：{exc}\n{formatted}", file=sys.stderr)
+            return 5
+        raise
 
     # Windows 任务栏独立分组声明：必须在构造 QApplication 前注册 AppUserModelID
     configure_windows_app_user_model_id()
-
-    qt_args = list(argv) if argv is not None else list(sys.argv)
-    smoke_test = "--smoke-test" in qt_args
-    filtered_qt_args = [arg for arg in qt_args if arg != "--smoke-test"]
 
     app = QApplication.instance()
     if not isinstance(app, QApplication):

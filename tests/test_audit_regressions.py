@@ -1094,3 +1094,34 @@ def test_a1_a2_a3_a4_a5_ephemeral_ca_same_user_peer_sysdir_and_docs(
 
     gitignore_text = (repo / ".gitignore").read_text(encoding="utf-8")
     assert "promo_kit/" in gitignore_text
+
+
+def test_frozen_packaging_hidden_imports_and_smoke_error_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归防线：PyInstaller 必须打入 pywin32 隐式依赖，且 --smoke-test 异常不弹窗卡死。"""
+    import silver_palace.app as sp_app
+
+    build_src = (_repo_root() / "scripts" / "build_exe.py").read_text(encoding="utf-8")
+    for hidden in (
+        "win32timezone",
+        "win32file",
+        "win32security",
+        "win32api",
+        "win32con",
+        "ntsecuritycon",
+        "pywintypes",
+    ):
+        assert f'"{hidden}"' in build_src
+
+    def _boom(*_args: object, **_kwargs: object) -> None:
+        raise ModuleNotFoundError("simulated missing win32timezone")
+
+    monkeypatch.setattr(sp_app, "ensure_user_dirs", _boom)
+    rc = sp_app.launch_desktop_app(
+        ["SilverPalace.exe", "--smoke-test"],
+        project_root=_repo_root(),
+        data_dir=tmp_path / "data",
+    )
+    assert rc == 5

@@ -96,7 +96,13 @@ jobs:
           $pOptUnc = Start-Process -FilePath "$portableDir\SilverPalace-Toolkit.exe" -ArgumentList "--opt=\\evil\share\x" -Wait -PassThru
           if ($pOptUnc.ExitCode -ne 2) { exit 1 }
           $env:SILVER_PALACE_DATA_DIR = "$env:RUNNER_TEMP\sp_frozen_smoke"
-          $pApp = Start-Process -FilePath "$portableDir\app\SilverPalace.exe" -ArgumentList "--smoke-test" -Wait -PassThru
+          $pApp = Start-Process -FilePath "$portableDir\app\SilverPalace.exe" -ArgumentList "--smoke-test" -PassThru
+          $null = $pApp.Handle
+          if (-not $pApp.WaitForExit(120000)) {
+            Stop-Process -Id $pApp.Id -Force -ErrorAction SilentlyContinue
+            Write-Error "SilverPalace.exe --smoke-test 超时（120s），可能触发冻结态未捕获异常弹窗。"
+            exit 1
+          }
           if ($pApp.ExitCode -ne 0) { exit $pApp.ExitCode }
 
       - name: Upload verified build artifacts for isolated signing job

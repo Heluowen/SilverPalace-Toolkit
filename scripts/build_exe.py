@@ -158,6 +158,20 @@ def build_release_artifacts(
         "win32com.client",
         "--hidden-import",
         "pythoncom",
+        "--hidden-import",
+        "win32timezone",
+        "--hidden-import",
+        "win32file",
+        "--hidden-import",
+        "win32security",
+        "--hidden-import",
+        "win32api",
+        "--hidden-import",
+        "win32con",
+        "--hidden-import",
+        "ntsecuritycon",
+        "--hidden-import",
+        "pywintypes",
     ]
     if icon_ico.is_file():
         pyinstaller_cmd.extend(["--icon", str(icon_ico)])
