@@ -147,7 +147,7 @@ jobs:
           python -m scripts.sign_release verify dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey-from-updater
 
       - name: Generate build provenance attestation (Sigstore)
-        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: |
             dist/*-win64-portable.zip
