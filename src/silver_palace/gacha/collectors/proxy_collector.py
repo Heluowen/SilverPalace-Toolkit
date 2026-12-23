@@ -78,6 +78,13 @@ _DEFAULT_CA_PERMITTED_HOSTS: Final[tuple[str, ...]] = (
     "pd-release-eu-gacha.silverpalacegame.com",
     "pd-release-hmt-gacha.silverpalacegame.com",
 )
+_KNOWN_GAME_BROWSER_EXES: Final[frozenset[str]] = frozenset(
+    {
+        "epicwebhelper.exe",
+        "silverpalaceclient-win64-shipping.exe",
+        "silverpalaceclient.exe",
+    }
+)
 
 _TOKEN_HTML_RE = re.compile(r'window\.GACHA_ACCESS_TOKEN\s*=\s*"([^"]+)"')
 _LIST_URL_HTML_RE = re.compile(r'window\.GACHA_LIST_URL\s*=\s*"([^"]+)"')
@@ -136,6 +143,61 @@ class ProxyCaptureSnapshot:
     captured_pools: dict[str, int] = field(default_factory=dict)
     total_records: int = 0
     status_message: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ProxySessionDiagnostics:
+    """代理会话脱敏诊断计数（用于 0 记录时精准定位卡点，绝不含凭据或完整 UID）。"""
+
+    total_connections: int = 0
+    rejected_peer_count: int = 0
+    allowlisted_connects: int = 0
+    tls_handshake_errors: int = 0
+    allowlisted_requests: int = 0
+    redirect_hits: int = 0
+    bearer_hits: int = 0
+    fetch_errors: int = 0
+    last_error: str = ""
+
+    def explain_zero_capture(self) -> tuple[str, str]:
+        """按本次会话真实计数生成可读的中文定位标题与可操作建议。"""
+        if self.fetch_errors > 0 and self.last_error:
+            return (
+                "代理拉取失败",
+                f"已还原系统代理。已捕获实时凭据，但分页拉取失败：{self.last_error}",
+            )
+        if self.rejected_peer_count > 0 and self.allowlisted_connects == 0:
+            return (
+                "连接被本机安全校验拦截",
+                f"已还原系统代理。代理收到 {self.total_connections} 次本机连接，但有 "
+                f"{self.rejected_peer_count} 次因跨会话/高权限进程校验被拦截；"
+                "请尝试直接通过游戏官方启动器启动游戏，或以相同权限运行本工具。",
+            )
+        if self.tls_handshake_errors > 0 and self.allowlisted_requests == 0:
+            return (
+                "代理证书未被游戏信任",
+                f"已还原系统代理。已检测到 {self.allowlisted_connects} 次官方抽卡连接，"
+                f"但证书握手失败 {self.tls_handshake_errors} 次；请确认开启代理时对 Windows "
+                "证书弹窗点了「是」，关闭游戏内旧历史窗口后重新点开（必要时重启游戏）。",
+            )
+        if self.allowlisted_requests > 0 and self.bearer_hits == 0:
+            return (
+                "未识别到实时抽卡凭据",
+                f"已还原系统代理。已旁路 {self.allowlisted_requests} 条官方域名请求，但未发现"
+                "有效实时凭据；请在代理开启期间关闭游戏内已打开的「破幕历史」弹窗并重新点开。",
+            )
+        if self.total_connections == 0:
+            return (
+                "游戏流量未经过本机代理",
+                "已还原系统代理。监听期间代理收到 0 次连接，说明流量绕过了 Windows 系统代理；"
+                "请先临时关闭 UU/雷神/奇游等加速器或代理软件的 TUN（虚拟网卡）模式后再试。",
+            )
+        return (
+            "未检测到官方抽卡页面请求",
+            f"已还原系统代理。代理共收到 {self.total_connections} 次常规流量，但未收到"
+            "《白银之城》官方抽卡域名请求；请在开启代理后再切回游戏，关闭旧弹窗并重新点开"
+            "「破幕历史」（若开着加速器请先关闭）。",
+        )
 
 
 def mask_role_id(role_id: str) -> str:
@@ -1115,8 +1177,8 @@ def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | N
     return None
 
 
-def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
-    """经 WTSEnumerateProcessesExW 枚举当前会话全部 PID -> 用户 SID（零 OpenProcess）。"""
+def _lookup_current_session_process_info_win32() -> dict[int, tuple[str | None, str]] | None:
+    """经 WTSEnumerateProcessesExW 枚举当前会话全部 PID -> (用户 SID, 进程名)（零 OpenProcess）。"""
     if sys.platform != "win32":
         return None
 
@@ -1173,7 +1235,7 @@ def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
         if not ok or not p_info.value:
             return None
         my_pid = os.getpid()
-        raw_items: list[tuple[int, int, str | None]] = []
+        raw_items: list[tuple[int, int, str | None, str]] = []
         my_session_id: int | None = None
         try:
             arr = ctypes.cast(p_info, ctypes.POINTER(_WtsProcessInfoExW))
@@ -1181,6 +1243,7 @@ def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
                 item = arr[idx]
                 pid = int(item.ProcessId)
                 sess_id = int(item.SessionId)
+                proc_name = str(item.pProcessName or "")
                 sid_str: str | None = None
                 if item.pUserSid:
                     sid_ptr = wintypes.LPWSTR()
@@ -1191,17 +1254,25 @@ def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
                             kernel32.LocalFree(sid_ptr)
                 if pid == my_pid:
                     my_session_id = sess_id
-                raw_items.append((pid, sess_id, sid_str))
+                raw_items.append((pid, sess_id, sid_str, proc_name))
         finally:
             wts.WTSFreeMemoryExW(1, p_info, p_cnt.value)
 
         return {
-            pid: sid_str
-            for pid, sess_id, sid_str in raw_items
+            pid: (sid_str, proc_name)
+            for pid, sess_id, sid_str, proc_name in raw_items
             if my_session_id is None or sess_id == my_session_id
         }
     except Exception:
         return None
+
+
+def _lookup_current_session_processes_win32() -> dict[int, str | None] | None:
+    """经 WTSEnumerateProcessesExW 枚举当前会话全部 PID -> 用户 SID（零 OpenProcess）。"""
+    info = _lookup_current_session_process_info_win32()
+    if info is None:
+        return None
+    return {pid: sid for pid, (sid, _name) in info.items()}
 
 
 def _lookup_parent_pids_win32() -> dict[int, int]:
@@ -1266,6 +1337,8 @@ def _verify_peer_pid_belongs_to_current_user(
     expected_sid: str,
     session_procs: dict[int, str | None],
     parent_pids: dict[int, int],
+    *,
+    peer_process_name: str = "",
 ) -> bool:
     """校验 PID 是否归属当前用户会话：精确核对可见 SID，并兼容 CEF 沙箱/UAC 提权子进程。"""
     if peer_pid not in session_procs:
@@ -1279,7 +1352,8 @@ def _verify_peer_pid_belongs_to_current_user(
     # 当 Windows WTS 对沙箱（如 UE5 CEF EpicWebHelper.exe）或 UAC 提权进程隐藏 pUserSid 时，
     # 沿无 OpenProcess 的父进程链核验归属：
     # - 命中同会话可见祖先 SID：必须等于 expected_sid；
-    # - 命中跨会话存活父进程（如 Session 0 服务派生的助手）：拒绝；
+    # - 命中跨会话存活父进程（如 Session 0 服务）：仅放行已知游戏/内置浏览器进程名
+    #   （兼容经 UU/雷神等服务拉起的提权游戏），其余一律拒绝；
     # - 全部存活祖先均位于当前用户交互会话且无冲突 SID（如启动器已退出的提权游戏）：放行。
     cur = peer_pid
     visited: set[int] = {cur}
@@ -1295,8 +1369,8 @@ def _verify_peer_pid_belongs_to_current_user(
             cur = parent_pid
             continue
         if parent_pid in parent_pids:
-            # 存活父进程不在当前用户会话（如 Session 0 services.exe）→ 拒绝
-            return False
+            # 存活父进程不在当前用户会话（如 Session 0 服务或 UAC Appinfo）
+            return peer_process_name.strip().casefold() in _KNOWN_GAME_BROWSER_EXES
         # 父进程已退出（如启动器拉起提权游戏后关闭）→ 仅依赖同会话验证放行
         break
     return True
@@ -1316,17 +1390,20 @@ def _verify_same_user_loopback_peer(
     peer_pid = _lookup_loopback_peer_pid_win32(peer_port, server_port)
     if peer_pid is None:
         return False
-    session_procs = _lookup_current_session_processes_win32()
-    if session_procs is None:
+    proc_info = _lookup_current_session_process_info_win32()
+    if proc_info is None or peer_pid not in proc_info:
         return False
-    if peer_pid not in session_procs:
-        return False
-    peer_sid = session_procs[peer_pid]
+    peer_sid, peer_name = proc_info[peer_pid]
     if peer_sid is not None:
         return peer_sid == expected_sid
+    session_procs = {pid: sid for pid, (sid, _nm) in proc_info.items()}
     parent_pids = _lookup_parent_pids_win32()
     return _verify_peer_pid_belongs_to_current_user(
-        peer_pid, expected_sid, session_procs, parent_pids
+        peer_pid,
+        expected_sid,
+        session_procs,
+        parent_pids,
+        peer_process_name=peer_name,
     )
 
 
@@ -1822,7 +1899,34 @@ class SilverPalaceProxySession:
         self._seen_token_hashes: set[str] = set()
         self._total_fetch_tasks: int = 0
         self._last_role_id: str = ""
+        self._last_server_tz: str = "Etc/GMT-8"
         self._status_message: str = "代理未启动"
+
+        # 脱敏诊断计数器（便于 0 记录时秒级定位原因，严禁记录凭据或明文 UID）
+        self._diag_total_connections: int = 0
+        self._diag_rejected_peers: int = 0
+        self._diag_allowlisted_connects: int = 0
+        self._diag_tls_errors: int = 0
+        self._diag_allowlisted_requests: int = 0
+        self._diag_redirect_hits: int = 0
+        self._diag_bearer_hits: int = 0
+        self._diag_fetch_errors: int = 0
+        self._diag_last_error: str = ""
+
+    def get_diagnostics(self) -> ProxySessionDiagnostics:
+        """返回本次会话的脱敏诊断快照（仅含计数与脱敏错误摘要）。"""
+        with self._lock:
+            return ProxySessionDiagnostics(
+                total_connections=self._diag_total_connections,
+                rejected_peer_count=self._diag_rejected_peers,
+                allowlisted_connects=self._diag_allowlisted_connects,
+                tls_handshake_errors=self._diag_tls_errors,
+                allowlisted_requests=self._diag_allowlisted_requests,
+                redirect_hits=self._diag_redirect_hits,
+                bearer_hits=self._diag_bearer_hits,
+                fetch_errors=self._diag_fetch_errors,
+                last_error=self._diag_last_error,
+            )
 
     @property
     def listening_port(self) -> int:
@@ -1964,9 +2068,13 @@ class SilverPalaceProxySession:
             except OSError:
                 break
             peer_ip, peer_port = str(peer_addr[0]), int(peer_addr[1])
+            with self._lock:
+                self._diag_total_connections += 1
             if self._enforce_same_user_peer and not _verify_same_user_loopback_peer(
                 peer_ip, peer_port, self._listening_port, self._owner_user_sid
             ):
+                with self._lock:
+                    self._diag_rejected_peers += 1
                 logger.warning("已拒绝非同用户回环代理连接：%s:%d", peer_ip, peer_port)
                 with contextlib.suppress(OSError):
                     client_sock.close()
@@ -2050,10 +2158,21 @@ class SilverPalaceProxySession:
         ssl_ctx = self._ssl_contexts.get(host)
         if ssl_ctx is None:
             return
+        with self._lock:
+            self._diag_allowlisted_connects += 1
         client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         try:
             tls_client = ssl_ctx.wrap_socket(client_sock, server_side=True)
-        except ssl.SSLError:
+        except ssl.SSLError as exc:
+            with self._lock:
+                self._diag_tls_errors += 1
+                err_cnt = self._diag_tls_errors
+            logger.warning("官方白名单域名 %s 本地证书握手失败：%s", host, exc)
+            if err_cnt <= 2:
+                self._emit_snapshot(
+                    "检测到官方抽卡连接证书握手失败（请确认 Windows 证书确认框点了「是」，"
+                    "并在游戏内关闭抽卡历史后重新点开）"
+                )
             return
 
         tls_client.settimeout(15.0)
@@ -2062,7 +2181,9 @@ class SilverPalaceProxySession:
                 req = _read_http_message(tls_client, is_response=False)
                 if req is None:
                     break
-                req_head, _req_hdrs, req_body = req
+                req_head, req_hdrs, req_body = req
+                with self._lock:
+                    self._diag_allowlisted_requests += 1
                 first_line = req_head.split(b"\r\n", 1)[0].decode("latin1", "ignore")
                 parts = first_line.split(" ")
                 req_method = parts[0].upper() if parts else "GET"
@@ -2123,14 +2244,58 @@ class SilverPalaceProxySession:
                 resp_lines.append(b"Connection: keep-alive")
                 tls_client.sendall(b"\r\n".join(resp_lines) + b"\r\n\r\n" + resp_body)
 
-                # 旁路识别 /gacha/redirect 响应中的一次性实时 Bearer Token，后台自动全分页拉取
-                if "/gacha/redirect" in sp.path:
+                # 旁路识别：同时兼容 /gacha/redirect HTML 注入与 /gacha/get_list Bearer 请求头
+                path_low = sp.path.lower()
+                if "/gacha/redirect" in path_low:
                     self._inspect_redirect_response(host, sp.query, resp_hdrs, resp_body)
+                elif "/gacha/get_list" in path_low:
+                    self._inspect_get_list_exchange(host, sp.path, req_hdrs, resp_hdrs, resp_body)
         except (OSError, ssl.SSLError):
             pass
         finally:
             with contextlib.suppress(OSError):
                 tls_client.close()
+
+    def _schedule_fetch_task(
+        self,
+        *,
+        host: str,
+        list_path: str,
+        access_token: str,
+        role_id: str,
+        region: RegionType,
+        server_tag: str,
+        server_tz: str,
+        pool_id: str,
+    ) -> bool:
+        """按 Token SHA-256 去重并在任务上限内调度后台全分页拉取线程。"""
+        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        worker = threading.Thread(
+            target=self._fetch_pool_in_background,
+            args=(host, list_path, access_token, role_id, region, server_tag, server_tz, pool_id),
+            daemon=True,
+        )
+        with self._lock:
+            if role_id:
+                self._last_role_id = role_id
+            if server_tz:
+                self._last_server_tz = server_tz
+            self._diag_bearer_hits += 1
+            # A3：去重相同 Token、清理已结束线程对象并强制单会话任务数上限，防止内存与线程无限增长
+            self._fetch_threads = [t for t in self._fetch_threads if t.is_alive()]
+            if token_digest in self._seen_token_hashes:
+                return False
+            if self._total_fetch_tasks >= MAX_PROXY_SESSION_FETCH_TASKS:
+                logger.warning(
+                    "单次代理会话捕获任务数已达安全上限（%d），跳过额外拉取。",
+                    MAX_PROXY_SESSION_FETCH_TASKS,
+                )
+                return False
+            self._seen_token_hashes.add(token_digest)
+            self._total_fetch_tasks += 1
+            self._fetch_threads.append(worker)
+        worker.start()
+        return True
 
     def _inspect_redirect_response(
         self,
@@ -2139,6 +2304,8 @@ class SilverPalaceProxySession:
         resp_hdrs: dict[str, str],
         resp_body: bytes,
     ) -> None:
+        with self._lock:
+            self._diag_redirect_hits += 1
         ce = resp_hdrs.get("content-encoding", "").lower()
         plain = _safe_decompress_body(resp_body, ce)
 
@@ -2164,29 +2331,75 @@ class SilverPalaceProxySession:
             offset_sec = 28800
         server_tz = timeoffset_seconds_to_iana_tz(offset_sec)
 
-        token_digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
-        worker = threading.Thread(
-            target=self._fetch_pool_in_background,
-            args=(host, list_path, access_token, role_id, region, server_tag, server_tz, pool_id),
-            daemon=True,
+        self._schedule_fetch_task(
+            host=host,
+            list_path=list_path,
+            access_token=access_token,
+            role_id=role_id,
+            region=region,
+            server_tag=server_tag,
+            server_tz=server_tz,
+            pool_id=pool_id,
         )
+
+    def _inspect_get_list_exchange(
+        self,
+        host: str,
+        list_path: str,
+        req_hdrs: dict[str, str],
+        resp_hdrs: dict[str, str],
+        resp_body: bytes,
+    ) -> None:
+        """兜底旁路 /gacha/get_list 的 Authorization: Bearer 凭据（兼容弹窗内翻页/切池）。"""
+        auth_val = req_hdrs.get("authorization", "").strip()
+        if not auth_val.lower().startswith("bearer "):
+            return
+        access_token = auth_val[7:].strip()
+        if not access_token:
+            return
+
+        referer = req_hdrs.get("referer", "").strip()
+        ref_qs = parse_qs(urlsplit(referer).query) if referer else {}
         with self._lock:
-            if role_id:
-                self._last_role_id = role_id
-            # A3：去重相同 Token、清理已结束线程对象并强制单会话任务数上限，防止内存与线程无限增长
-            self._fetch_threads = [t for t in self._fetch_threads if t.is_alive()]
-            if token_digest in self._seen_token_hashes:
-                return
-            if self._total_fetch_tasks >= MAX_PROXY_SESSION_FETCH_TASKS:
-                logger.warning(
-                    "单次代理会话捕获任务数已达安全上限（%d），跳过额外拉取。",
-                    MAX_PROXY_SESSION_FETCH_TASKS,
-                )
-                return
-            self._seen_token_hashes.add(token_digest)
-            self._total_fetch_tasks += 1
-            self._fetch_threads.append(worker)
-        worker.start()
+            fallback_role = self._last_role_id
+            fallback_tz = self._last_server_tz
+        role_id = (ref_qs.get("role_id") or ref_qs.get("user_id") or [fallback_role])[0].strip()
+        raw_region = (ref_qs.get("region") or [""])[0].strip().lower()
+        region, server_tag = resolve_region_and_server_tag(raw_region, host)
+        pool_id = (ref_qs.get("pool_id") or [""])[0].strip()
+        if "timeoffset" in ref_qs:
+            try:
+                server_tz = timeoffset_seconds_to_iana_tz(int(ref_qs["timeoffset"][0]))
+            except (ValueError, IndexError):
+                server_tz = fallback_tz
+        else:
+            server_tz = fallback_tz
+
+        # 若 Referer 缺少 pool_id，尝试从首包响应 JSON 中读取 pool_type_name 反推兜底 pool_id
+        if not pool_id and resp_body:
+            ce = resp_hdrs.get("content-encoding", "").lower()
+            plain = _safe_decompress_body(resp_body, ce)
+            with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                doc = json.loads(plain.decode("utf-8", errors="ignore"))
+                if isinstance(doc, dict) and isinstance(doc.get("data"), dict):
+                    logs = doc["data"].get("log_data")
+                    if isinstance(logs, list) and logs and isinstance(logs[0], dict):
+                        pname = str(logs[0].get("pool_type_name") or "").strip()
+                        if pname:
+                            pt = resolve_pool_type(pname, None)
+                            rev_map = {v: k for k, v in _POOL_ID_FALLBACK.items()}
+                            pool_id = rev_map.get(pt, "")
+
+        self._schedule_fetch_task(
+            host=host,
+            list_path=list_path or "/server/index.php/gacha/get_list",
+            access_token=access_token,
+            role_id=role_id,
+            region=region,
+            server_tag=server_tag,
+            server_tz=server_tz,
+            pool_id=pool_id,
+        )
 
     def _fetch_pool_in_background(
         self,
@@ -2270,5 +2483,8 @@ class SilverPalaceProxySession:
                 )
         except Exception as exc:
             safe_err = redact_sensitive_text(str(exc), extra_keys=redact_keys)
+            with self._lock:
+                self._diag_fetch_errors += 1
+                self._diag_last_error = safe_err
             logger.warning("代理后台拉取卡池 %s 失败：%s", pool_id, safe_err)
             self._emit_snapshot(f"{srv_prefix}拉取「{pool_label}」失败：{safe_err}")

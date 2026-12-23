@@ -1174,3 +1174,187 @@ def test_frozen_packaging_hidden_imports_and_smoke_error_exit(
     assert (
         _verify_peer_pid_belongs_to_current_user(301, my_sid, session_procs, parent_pids) is False
     )
+    # 加速器/UAC Session 0 服务拉起同会话游戏 CEF（EpicWebHelper.exe）时允许放行，非游戏助手仍拦截
+    assert (
+        _verify_peer_pid_belongs_to_current_user(
+            301,
+            my_sid,
+            session_procs,
+            parent_pids,
+            peer_process_name="EpicWebHelper.exe",
+        )
+        is True
+    )
+    assert (
+        _verify_peer_pid_belongs_to_current_user(
+            301,
+            my_sid,
+            session_procs,
+            parent_pids,
+            peer_process_name="conhost.exe",
+        )
+        is False
+    )
+
+
+def test_v108_four_fixes_light_theme_redirect_getlist_and_proxy_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归防线：浅色模式基础 QLabel、一次性 redirect 引导、get_list 旁路与代理 0 记录精准归因。"""
+    import httpx
+
+    from silver_palace.config_loader import load_config_bundle
+    from silver_palace.gacha.collectors.http_collector import AuthExpiredError, HttpGachaCollector
+    from silver_palace.gacha.collectors.proxy_collector import (
+        ProxySessionDiagnostics,
+        SilverPalaceProxySession,
+    )
+    from silver_palace.paths import AppPaths
+    from silver_palace.ui.theme import DARK_PALETTE, LIGHT_PALETTE, build_page_qss
+
+    # 1. 浅色模式裸 QLabel 必须具备显式深色字色，且位于特定 objectName 规则之前
+    light_qss = build_page_qss(LIGHT_PALETTE)
+    dark_qss = build_page_qss(DARK_PALETTE)
+    assert f"QLabel {{\n            color: {LIGHT_PALETTE.silver};" in light_qss
+    assert f"QLabel {{\n            color: {DARK_PALETTE.silver};" in dark_qss
+    assert light_qss.index("QLabel {") < light_qss.index("QLabel#MutedText")
+
+    # 2. /gacha/redirect 一次性入口页：空响应抛 AuthExpiredError 引导，新鲜链接可提取 Bearer 拉全页
+    paths = AppPaths.create(project_root=_repo_root(), data_dir=tmp_path / "data")
+    bundle = load_config_bundle(paths, verify_content_hash=False)
+    redirect_url = (
+        "https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect"
+        "?pool_id=2001&timeoffset=28800&ticket=used_once_ticket&sign=dummy"
+    )
+
+    expired_transport = httpx.MockTransport(lambda _req: httpx.Response(200, content=b""))
+    expired_collector = HttpGachaCollector(
+        api_profile=bundle.api_profile,
+        auth_url=redirect_url,
+        items_config=bundle.items,
+        transport=expired_transport,
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(AuthExpiredError, match="一次性 ticket"):
+        expired_collector.collect()
+
+    def _fresh_handler(req: httpx.Request) -> httpx.Response:
+        if "/gacha/redirect" in req.url.path:
+            html = (
+                '<script>window.GACHA_ACCESS_TOKEN="fresh_live_bearer_token_12345";'
+                'window.GACHA_LIST_URL="/server/index.php/gacha/get_list";</script>'
+            )
+            return httpx.Response(200, text=html)
+        assert req.headers.get("Authorization") == "Bearer fresh_live_bearer_token_12345"
+        return httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "total_page": 1,
+                    "next_cursor": "",
+                    "log_data": [
+                        {
+                            "item_name": "灰姑娘",
+                            "item_type_name": "角色",
+                            "pool_type_name": "限时剧目",
+                            "level": 4,
+                            "date": "2026-12-23 12:00:00",
+                        }
+                    ],
+                },
+            },
+        )
+
+    fresh_collector = HttpGachaCollector(
+        api_profile=bundle.api_profile,
+        auth_url=redirect_url,
+        items_config=bundle.items,
+        source="http_cache",
+        transport=httpx.MockTransport(_fresh_handler),
+        sleep_fn=lambda _s: None,
+    )
+    recs = fresh_collector.collect()
+    assert len(recs) == 1
+    assert recs[0].item_name == "灰姑娘"
+    assert recs[0].rarity == 5
+    assert recs[0].source == "http_cache"
+
+    # 3. 代理 /gacha/get_list 请求头 Bearer 旁路 + Token 去重
+    session = SilverPalaceProxySession(
+        data_dir=tmp_path / "proxy_data",
+        api_profile=bundle.api_profile,
+        items_config=bundle.items,
+        configure_system_proxy=False,
+    )
+    scheduled: list[tuple[str, str, str, str]] = []
+
+    def _fake_bg(
+        host: str,
+        list_path: str,
+        access_token: str,
+        role_id: str,
+        region: str,
+        server_tag: str,
+        server_tz: str,
+        pool_id: str,
+    ) -> None:
+        scheduled.append((host, list_path, role_id, pool_id))
+
+    monkeypatch.setattr(session, "_fetch_pool_in_background", _fake_bg)
+    req_hdrs = {
+        "authorization": "Bearer live_token_from_get_list_xyz",
+        "referer": (
+            "https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect"
+            "?role_id=100230094&pool_id=3001&region=cn&timeoffset=28800"
+        ),
+    }
+    session._inspect_get_list_exchange(
+        "pd-release-cn-gacha.happyelement.com.cn",
+        "/server/index.php/gacha/get_list",
+        req_hdrs,
+        {},
+        b"{}",
+    )
+    # 重复同 Token 不会重复调度第二个线程
+    session._inspect_get_list_exchange(
+        "pd-release-cn-gacha.happyelement.com.cn",
+        "/server/index.php/gacha/get_list",
+        req_hdrs,
+        {},
+        b"{}",
+    )
+    for th in list(session._fetch_threads):
+        th.join(timeout=2.0)
+    assert scheduled == [
+        (
+            "pd-release-cn-gacha.happyelement.com.cn",
+            "/server/index.php/gacha/get_list",
+            "100230094",
+            "3001",
+        )
+    ]
+    assert session.get_diagnostics().bearer_hits == 2
+
+    # 4. ProxySessionDiagnostics 覆盖全部 6 类 0 记录精准中文定位
+    t0, d0 = ProxySessionDiagnostics(total_connections=0).explain_zero_capture()
+    assert "未经过本机代理" in t0 and "TUN" in d0
+    t1, d1 = ProxySessionDiagnostics(
+        total_connections=4, rejected_peer_count=4
+    ).explain_zero_capture()
+    assert "校验拦截" in t1 and "4 次" in d1
+    t2, d2 = ProxySessionDiagnostics(
+        total_connections=3, allowlisted_connects=2, tls_handshake_errors=2
+    ).explain_zero_capture()
+    assert "证书" in t2 and "握手失败 2 次" in d2
+    t3, d3 = ProxySessionDiagnostics(
+        total_connections=3, allowlisted_connects=1, allowlisted_requests=3
+    ).explain_zero_capture()
+    assert "未识别到实时抽卡凭据" in t3 and "3 条" in d3
+    t4, d4 = ProxySessionDiagnostics(
+        total_connections=2, fetch_errors=1, last_error="HTTP 429"
+    ).explain_zero_capture()
+    assert "拉取失败" in t4 and "HTTP 429" in d4
+    t5, d5 = ProxySessionDiagnostics(total_connections=5).explain_zero_capture()
+    assert "未检测到官方抽卡页面请求" in t5 and "5 次" in d5

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -51,6 +52,16 @@ AUTH_EXPIRED_KEYWORDS: Final[tuple[str, ...]] = (
     "过期",
     "失效",
     "凭据",
+)
+_REDIRECT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r'window\.GACHA_ACCESS_TOKEN\s*=\s*"([^"]+)"'
+)
+_REDIRECT_LIST_URL_RE: Final[re.Pattern[str]] = re.compile(
+    r'window\.GACHA_LIST_URL\s*=\s*"([^"]+)"'
+)
+_ONE_TIME_TICKET_GUIDANCE: Final[str] = (
+    "《白银之城》缓存/链接中的抽卡入口为一次性 ticket，游戏打开后即失效，无法二次复用；"
+    "请点击上方「开启代理自动捕获（推荐）」后再进游戏重新点开「破幕历史」。"
 )
 
 
@@ -275,8 +286,13 @@ class HttpGachaCollector(BaseCollector):
                                     f"单次响应体积超出安全上限（>{max_bytes} 字节），已中止连接。"
                                 )
 
+                        stripped_buf = bytes(buf).strip()
+                        if not stripped_buf or stripped_buf.startswith(b"<"):
+                            raise AuthExpiredError(
+                                f"服务端返回空响应或网页而非数据接口（{_ONE_TIME_TICKET_GUIDANCE}）"
+                            )
                         try:
-                            parsed_json = json.loads(buf.decode("utf-8"))
+                            parsed_json = json.loads(stripped_buf.decode("utf-8"))
                         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                             raise HttpCollectorError(
                                 f"服务端响应不是合法 UTF-8 JSON：{exc}"
@@ -508,6 +524,126 @@ class HttpGachaCollector(BaseCollector):
             page_url = _with_query_params(target_base, query_updates, remove_keys=remove_keys)
         return "GET", page_url, None
 
+    def _collect_via_redirect_page(
+        self,
+        client: httpx.Client,
+        base_url: str,
+        *,
+        started_at: float,
+        batch_id: str,
+        on_progress: ProgressCallback | None = None,
+    ) -> list[GachaRecordInput]:
+        """处理 /gacha/redirect 一次性入口页：含有效 Bearer Token 则自动拉全页，否则提示失效。"""
+        from silver_palace.gacha.collectors.proxy_collector import (
+            ProxyCollectorError,
+            fetch_all_pages_with_bearer_token,
+            parse_silver_palace_gacha_rows,
+            timeoffset_seconds_to_iana_tz,
+        )
+
+        pagination = self._profile.pagination
+        req_headers = dict(self._profile.request.headers)
+        try:
+            current_url = validate_authorized_url(base_url, self._profile)
+        except UrlSecurityError as exc:
+            raise HttpSecurityError(self._redact(str(exc))) from exc
+
+        hops = 0
+        raw_html = ""
+        try:
+            while True:
+                self._check_total_timeout(started_at)
+                req_kwargs: dict[str, Any] = {}
+                if req_headers:
+                    req_kwargs["headers"] = req_headers
+                with client.stream("GET", current_url, **req_kwargs) as resp:
+                    status = resp.status_code
+                    if status in REDIRECT_STATUS_CODES:
+                        hops += 1
+                        if hops > MAX_REDIRECT_HOPS:
+                            raise HttpSecurityError(
+                                f"重定向次数超出安全上限（>{MAX_REDIRECT_HOPS} 跳），已拦截。"
+                            )
+                        location = resp.headers.get("location")
+                        if not location:
+                            raise HttpSecurityError("收到重定向响应但缺少 Location 头。")
+                        next_url = urljoin(current_url, location)
+                        try:
+                            current_url = validate_authorized_url(next_url, self._profile)
+                        except UrlSecurityError as exc:
+                            raise HttpSecurityError(
+                                f"已拦截恶意重定向：{self._redact(str(exc))}"
+                            ) from exc
+                        continue
+                    if status in (401, 403):
+                        raise AuthExpiredError(_ONE_TIME_TICKET_GUIDANCE)
+                    if status >= 400:
+                        raise HttpCollectorError(f"服务端返回非预期 HTTP 状态码：{status}。")
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(65_536):
+                        buf.extend(chunk)
+                        if len(buf) > pagination.max_response_bytes:
+                            max_b = pagination.max_response_bytes
+                            raise HttpResponseTooLargeError(
+                                f"单次响应体积超出安全上限（>{max_b} 字节），已中止连接。"
+                            )
+                    raw_html = buf.decode("utf-8", errors="replace")
+                    break
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise HttpCollectorError(f"请求入口页超时或传输失败：{self._redact(str(exc))}") from exc
+        except httpx.HTTPError as exc:
+            raise HttpCollectorError(f"HTTP 客户端请求异常：{self._redact(str(exc))}") from exc
+
+        token_m = _REDIRECT_TOKEN_RE.search(raw_html)
+        if not token_m or not token_m.group(1).strip():
+            raise AuthExpiredError(_ONE_TIME_TICKET_GUIDANCE)
+
+        access_token = token_m.group(1).strip()
+        list_m = _REDIRECT_LIST_URL_RE.search(raw_html)
+        list_path = list_m.group(1).strip() if list_m else "/server/index.php/gacha/get_list"
+
+        parsed_final = urlparse(current_url)
+        host = (parsed_final.hostname or "").lower()
+        params = _extract_url_params(current_url)
+        pool_id = params.get("pool_id", "").strip()
+        try:
+            offset_sec = int(params.get("timeoffset", "28800") or "28800")
+            server_tz = timeoffset_seconds_to_iana_tz(offset_sec)
+        except ValueError:
+            server_tz = self._server_timezone
+
+        def _forward_progress(msg: str) -> None:
+            if on_progress is not None:
+                on_progress(
+                    CollectorProgress.create(
+                        stage="fetching",
+                        message=msg,
+                        fetched_count=0,
+                    )
+                )
+
+        try:
+            raw_rows, _total_pages = fetch_all_pages_with_bearer_token(
+                host=host,
+                list_path=list_path,
+                access_token=access_token,
+                api_profile=self._profile,
+                transport=self._transport,
+                sleep_fn=self._sleep,
+                on_progress=_forward_progress,
+            )
+        except ProxyCollectorError as exc:
+            raise HttpCollectorError(self._redact(str(exc))) from exc
+
+        _pool_type, _display_name, parsed_records = parse_silver_palace_gacha_rows(
+            raw_rows,
+            pool_id=pool_id,
+            server_timezone=server_tz,
+            items_config=self._items_config,
+            source_batch_id=batch_id,
+        )
+        return [rec.model_copy(update={"source": self._source}) for rec in parsed_records]
+
     def collect(
         self,
         *,
@@ -548,6 +684,17 @@ class HttpGachaCollector(BaseCollector):
             timeout=timeout,
             transport=self._transport,
         ) as client:
+            if (
+                "/gacha/redirect" in urlparse(base_url).path.lower()
+                and not self._profile.request.endpoint_url
+            ):
+                return self._collect_via_redirect_page(
+                    client,
+                    base_url,
+                    started_at=started_at,
+                    batch_id=batch_id,
+                    on_progress=on_progress,
+                )
             for pool_type in self._pool_types:
                 pool_pages: list[list[GachaRecordInput]] = []
                 seen_page_cursors: set[str] = set()

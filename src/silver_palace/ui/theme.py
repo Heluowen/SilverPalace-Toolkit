@@ -117,6 +117,9 @@ def build_page_qss(palette: VictoriaPalette) -> str:
             border: 1px solid {palette.border};
             border-radius: 12px;
         }}
+        QLabel {{
+            color: {palette.silver};
+        }}
         QLabel#WaxSealBadge {{
             background-color: {palette.crimson};
             color: #FFFFFF;

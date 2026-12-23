@@ -11,7 +11,10 @@ from silver_palace.config_loader import ApiProfileConfig, ConfigBundle, ItemsCon
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import extract_url_from_cache
 from silver_palace.gacha.collectors.http_collector import HttpGachaCollector
-from silver_palace.gacha.collectors.proxy_collector import SilverPalaceProxySession
+from silver_palace.gacha.collectors.proxy_collector import (
+    ProxySessionDiagnostics,
+    SilverPalaceProxySession,
+)
 from silver_palace.gacha.luck_engine import DEFAULT_SIMULATIONS, LuckReport, evaluate_luck
 from silver_palace.gacha.stats import AccountGachaSummary
 from silver_palace.models.schema import (
@@ -73,12 +76,15 @@ class ProxyStopWorker(QThread):
     ) -> None:
         super().__init__(parent)
         self._session = session
+        self.diagnostics: ProxySessionDiagnostics | None = None
 
     def run(self) -> None:
         try:
             wait_fetches = not self.isInterruptionRequested()
             batches = self._session.stop(wait_for_fetches=wait_fetches)
+            self.diagnostics = self._session.get_diagnostics()
         except Exception as exc:
+            self.diagnostics = self._session.get_diagnostics()
             if not self.isInterruptionRequested():
                 self.failed.emit(redact_sensitive_text(str(exc)))
             return

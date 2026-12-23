@@ -41,6 +41,7 @@ from silver_palace.gacha.collectors.proxy_collector import (
     ProxyCAManager,
     ProxyCaptureSnapshot,
     ProxyCollectorError,
+    ProxySessionDiagnostics,
     SilverPalaceProxySession,
     mask_role_id,
 )
@@ -922,11 +923,11 @@ class CollectorInterface(QScrollArea):
         InfoBar.success(
             title="本机定向代理已就绪",
             content=(
-                f"已监听 127.0.0.1:{port}。现在请切回游戏逐个点开想同步的「破幕历史」，"
-                "全部点完后回来点击「停止并导入数据库」即可！"
+                f"已监听 127.0.0.1:{port}。请切回游戏关闭旧弹窗后重新点开「破幕历史」"
+                "（若开着加速器/TUN 模式请先临时关闭），看到捕获完成后再点「停止并导入数据库」！"
             ),
             parent=self,
-            duration=5000,
+            duration=6000,
         )
 
     def _on_proxy_snapshot(self, snap_obj: object) -> None:
@@ -987,7 +988,9 @@ class CollectorInterface(QScrollArea):
         )
 
         worker = ProxyStopWorker(session=session, parent=self)
-        worker.finished_batches.connect(self._on_proxy_stop_finished)
+        worker.finished_batches.connect(
+            lambda batches, w=worker: self._on_proxy_stop_finished(batches, w.diagnostics)
+        )
         worker.failed.connect(self._on_proxy_stop_failed)
         worker.finished.connect(lambda w=worker: self._on_proxy_stop_thread_done(w))
         self._proxy_stop_worker = worker
@@ -1004,19 +1007,33 @@ class CollectorInterface(QScrollArea):
         self._set_sync_busy(False)
         self._refresh_config_state()
 
-    def _on_proxy_stop_finished(self, batches_obj: object) -> None:
+    def _on_proxy_stop_finished(
+        self,
+        batches_obj: object,
+        diag_override: ProxySessionDiagnostics | None = None,
+    ) -> None:
         batches = cast(list[CapturedPoolBatch], batches_obj)
+        diag = (
+            diag_override
+            if diag_override is not None
+            else (
+                self._proxy_stop_worker.diagnostics if self._proxy_stop_worker is not None else None
+            )
+        )
         self._set_sync_busy(False)
         self._refresh_config_state()
         if not batches:
-            self.proxy_status_lbl.setText(
-                "代理已关闭并还原网络设置，本次未捕获到新的破幕历史记录。"
-            )
+            if diag is not None:
+                title, detail = diag.explain_zero_capture()
+            else:
+                title = "未捕获到记录"
+                detail = "已还原系统代理。请确认在代理开启期间于游戏内重新点开过「破幕历史」页面。"
+            self.proxy_status_lbl.setText(detail)
             InfoBar.warning(
-                title="未捕获到记录",
-                content="已还原系统代理。请确认在代理开启期间于游戏内点开过「破幕历史」页面。",
+                title=title,
+                content=detail,
                 parent=self,
-                duration=4000,
+                duration=6500,
             )
             return
 

@@ -2,10 +2,10 @@
 ; P2-UI-04：安装目录与用户数据目录严格分离；卸载默认保留用户数据库与备份（除非用户主动勾选确认）
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.7"
+  #define MyAppVersion "1.0.8"
 #endif
 #ifndef MySourceDir
-  #define MySourceDir "..\dist\SilverPalace-Toolkit-v1.0.7-win64-portable"
+  #define MySourceDir "..\dist\SilverPalace-Toolkit-v1.0.8-win64-portable"
 #endif
 #ifndef MyOutputDir
   #define MyOutputDir "..\dist"
