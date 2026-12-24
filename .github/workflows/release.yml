@@ -54,7 +54,9 @@ jobs:
         run: |
           uv lock --check
           uv export --frozen --no-dev --no-emit-project --quiet --output-file requirements-audit.txt
-          uv run --no-project --with pip-audit pip-audit --disable-pip --require-hashes -r requirements-audit.txt --progress-spinner off
+          # CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9 (Pillow <=13.0.0 ImageMath DoS):
+          # PyPI 尚无 >13.0.0 修复版，且本项目经回归测试强制禁止导入/调用 PIL.ImageMath；待 Pillow 发修复版后移除此豁免
+          uv run --no-project --with pip-audit pip-audit --disable-pip --require-hashes --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-rr9w-vmjp-9cg9 -r requirements-audit.txt --progress-spinner off
           $auditCode = $LASTEXITCODE
           Remove-Item -Path requirements-audit.txt -Force -ErrorAction SilentlyContinue
           if ($auditCode -ne 0) { exit $auditCode }

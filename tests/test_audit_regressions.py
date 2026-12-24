@@ -1358,3 +1358,7 @@ def test_v108_four_fixes_light_theme_redirect_getlist_and_proxy_diagnostics(
     assert "拉取失败" in t4 and "HTTP 429" in d4
     t5, d5 = ProxySessionDiagnostics(total_connections=5).explain_zero_capture()
     assert "未检测到官方抽卡页面请求" in t5 and "5 次" in d5
+
+    # 5. 安全门禁不变量（对应 CVE-2026-137940 临时豁免前提）：严禁任何源码导入/调用 PIL.ImageMath
+    for py_file in (_repo_root() / "src" / "silver_palace").rglob("*.py"):
+        assert "ImageMath" not in py_file.read_text(encoding="utf-8"), py_file
