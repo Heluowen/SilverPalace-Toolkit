@@ -1,0 +1,209 @@
+{
+  "schema_version": "1.0",
+  "data_status": "preview",
+  "source": "2026-12-24 《白银之城》公测 Wiki 全量 20 角色图鉴核验（支持社区 .zip 热补）",
+  "verified_at": null,
+  "entries": [
+    {
+      "item_id": "char_ashley",
+      "identity": "凶手",
+      "element": "燃烧",
+      "combat_role": "战技输出 / 爆发主C",
+      "faction": "白银城 · 侦探线",
+      "obtain_hint": "限时剧目 UP 获取",
+      "signature_motive_id": "motive_12053001",
+      "summary": "公测 1.0 核心爆发型燃烧主C，围绕燃烧反应与暴击联动打出高额瞬间伤害。"
+    },
+    {
+      "item_id": "char_red_rose",
+      "identity": "救星",
+      "element": "燃烧",
+      "combat_role": "战技输出 / 燃烧副C",
+      "faction": "白银城 · 舞会线",
+      "obtain_hint": "限时剧目 UP 获取",
+      "signature_motive_id": "motive_12055001",
+      "summary": "灵活的燃烧系副C与增益核心，通过闪避派生持续挂火并为全队提供输出加成。"
+    },
+    {
+      "item_id": "char_cynthia_ii",
+      "identity": "千金",
+      "element": "辉核",
+      "combat_role": "战场支援 / 增伤辅助",
+      "faction": "名门贵族",
+      "obtain_hint": "十四日推演签到免费赠送 / 固定剧目",
+      "signature_motive_id": null,
+      "summary": "开服福利顶级泛用增伤辅助，依靠「甜度过量」机制大幅提升全队绝技循环与爆发。"
+    },
+    {
+      "item_id": "char_detective",
+      "identity": "侦探",
+      "element": "重力",
+      "combat_role": "技能火力 / 重力主C",
+      "faction": "白银侦探事务所",
+      "obtain_hint": "主线剧情初始免费加入",
+      "signature_motive_id": null,
+      "summary": "主角雾宁/海基，兼具手杖剑与火铳双体系与高机动处决回血能力，可独当一面。"
+    },
+    {
+      "item_id": "char_gratia",
+      "identity": "骑士",
+      "element": "钝化",
+      "combat_role": "生存护盾 / 反击支援",
+      "faction": "白银骑士团",
+      "obtain_hint": "首演剧目（新手池）/ 固定剧目",
+      "signature_motive_id": "motive_12052001",
+      "summary": "人称「兔骑士」的高容错 5★ 护盾生存核心，兼顾绝技充能与全队易伤增益。"
+    },
+    {
+      "item_id": "char_rex",
+      "identity": "英雄",
+      "element": "电激",
+      "combat_role": "共振火力 / 电激主C",
+      "faction": "黑白天平",
+      "obtain_hint": "首演剧目 / 固定剧目",
+      "signature_motive_id": null,
+      "summary": "高共振效率电激主C，绝技可回补怒气形成流畅的持续爆发循环。"
+    },
+    {
+      "item_id": "char_morgane",
+      "identity": "亡者",
+      "element": "腐化",
+      "combat_role": "共振支援 / 后台副C",
+      "faction": "心智魔女",
+      "obtain_hint": "首演剧目 / 固定剧目",
+      "signature_motive_id": null,
+      "summary": "强力脱手后台输出，绝技召唤花朵退场持续攻击，爆破后显著抬升全队谐振暴击与伤害。"
+    },
+    {
+      "item_id": "char_tinsley",
+      "identity": "守卫",
+      "element": "钝化",
+      "combat_role": "共振制压 / 破势输出",
+      "faction": "蜜语者",
+      "obtain_hint": "首演剧目 / 固定剧目",
+      "signature_motive_id": null,
+      "summary": "具备减伤枪炮形态的破势大C，擅长快速叠加弱点击破并引爆高额破势伤害。"
+    },
+    {
+      "item_id": "char_alf",
+      "identity": "英雄",
+      "element": "燃烧",
+      "combat_role": "范围输出 / 前线突击",
+      "faction": "白银城民间",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "高性价比燃烧系平民战神，扇形火伤覆盖面广，可引燃场景易燃物触发连锁爆发。"
+    },
+    {
+      "item_id": "char_argos",
+      "identity": "目击者",
+      "element": "凝结",
+      "combat_role": "情报协同 / 战术副C",
+      "faction": "阿尔戈斯之眼",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "代号「阿尔戈斯之眼」的优雅酒保，携雪克杯与杖剑枪游走街头，擅长灵活衔接输出。"
+    },
+    {
+      "item_id": "char_lorin",
+      "identity": "守卫",
+      "element": "钝化",
+      "combat_role": "压制副C / 眩晕控制",
+      "faction": "不可或缺者",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "主打破势与眩晕压制的功能副C，在击破环境与特定体系中提供稳定控制窗口。"
+    },
+    {
+      "item_id": "char_firtho",
+      "identity": "守卫",
+      "element": "辉核",
+      "combat_role": "耐久回复 / 治疗辅助",
+      "faction": "医疗手术刀",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "纯治疗与减伤生存奶妈，同时提供攻击力与绝技能量充能增益。"
+    },
+    {
+      "item_id": "char_bentham",
+      "identity": "法外之徒",
+      "element": "凝结",
+      "combat_role": "共振火力 / 凝结输出",
+      "faction": "石英网",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "凝结/冻结体系输出位，高频触发凝结共振打出多段附加伤害。"
+    },
+    {
+      "item_id": "char_grimm",
+      "identity": "目击者",
+      "element": "电激",
+      "combat_role": "战场支援 / 电激专拐",
+      "faction": "银舌头条",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "电激队核心协同辅助，提供电激易伤与后台协同攻击，显著拔高雷可司上限。"
+    },
+    {
+      "item_id": "char_gucia",
+      "identity": "救星",
+      "element": "辉核",
+      "combat_role": "体系核心 / 战术支援",
+      "faction": "象牙塔",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "象牙塔液银学者，泛用充能与属性增幅定位，适配多套开荒配队。"
+    },
+    {
+      "item_id": "char_captain_kaboom",
+      "identity": "维修工",
+      "element": "辉核",
+      "combat_role": "制压特化 / 破势晕眩",
+      "faction": "维修小队",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "发条压制与晕眩特化手，使敌人陷入晕眩即可补充反应炉能量强化循环。"
+    },
+    {
+      "item_id": "char_skink",
+      "identity": "军师",
+      "element": "辉核",
+      "combat_role": "属性增伤 / 战术副C",
+      "faction": "棱地帮",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "短镖与毒刃体系副C，积攒短镖配合绝技大幅提高全队辉核/辐射爆发。"
+    },
+    {
+      "item_id": "char_cordelia",
+      "identity": "亡者",
+      "element": "燃烧",
+      "combat_role": "破盾压制 / 击破功能位",
+      "faction": "盎世冶金学校",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "开荒期优质的燃烧系破盾/击破手，擅长制造 Boss 僵直窗口辅助灰姑娘输出。"
+    },
+    {
+      "item_id": "char_susan",
+      "identity": "守卫",
+      "element": "重力",
+      "combat_role": "战场支援 / 聚怪增伤",
+      "faction": "雀鸟邮政处",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "代号「迷途不明鸟」的沉默信使，集聚怪、全队重力增伤与奇袭增益于一体。"
+    },
+    {
+      "item_id": "char_feys",
+      "identity": "守卫",
+      "element": "重力",
+      "combat_role": "耐久护盾 / 充能辅助",
+      "faction": "女仆协会",
+      "obtain_hint": "常驻/限时剧目 4★ 产出",
+      "signature_motive_id": null,
+      "summary": "女仆协会 85 号前台招待，兼具全队护盾、攻击强化与绝技充能，开荒极佳性价比。"
+    }
+  ],
+  "content_hash": "sha256:457c8178706398760b90ec1fb8c42cb9a886db8c43a94572e6e77bea0e906435"
+}

@@ -175,9 +175,9 @@ def test_offline_pull_planner_worst_case_dp_probability_and_soft_pity() -> None:
     """验证离线反应釜晶体规划器的最坏保底缺口、大保底与精确 DP 概率单调性。"""
     _, bundle = _repo_bundle()
 
-    # 1. 不歪百抽池：已垫 40 抽，已有 60 抽晶体（21,600） -> 刚好满足最坏 60 抽，概率严格 1.0
+    # 1. 不歪百抽池：已垫 40 抽，已有 60 抽晶体（9,600） -> 刚好满足最坏 60 抽，概率严格 1.0
     per_pull = bundle.rules.currency.per_pull
-    assert per_pull == 360
+    assert per_pull == 160
     plan_exact = plan_pulls(
         "limited_drama",
         bundle.rules,

@@ -84,7 +84,7 @@ def test_default_config_bundle_loads_and_flags_preview(tmp_path: Path) -> None:
     assert bundle.api_profile.require_https is True
     assert "pd-release-cn-gacha.happyelement.com.cn" in bundle.api_profile.allowed_hosts
     assert len(bundle.rules.pools) == 5
-    assert bundle.rules.currency.per_pull == 360
+    assert bundle.rules.currency.per_pull == 160
     assert bundle.rules.pools["limited_drama"].hard_pity == 100
     assert bundle.rules.pools["limited_drama"].base_rate_5star == pytest.approx(0.008)
     assert bundle.rules.pools["limited_drama"].base_rate_4star == pytest.approx(0.06)

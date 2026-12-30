@@ -180,11 +180,13 @@ class LuckReportInterface(QScrollArea):
         """账号切换、数据更新或重算后清空旧战报图缓存，防止跨账号导出串台。"""
         self._dossier_job_seq += 1
         self._last_dossier = None
+        self.render_btn.setEnabled(True)
         self.preview_image_lbl.clear()
         self.preview_image_lbl.setText("点击「生成战报图」预览你的破幕卷宗。")
 
     def _apply_empty_luck_view(self) -> None:
         self._reset_dossier_preview()
+        self.recompute_btn.setEnabled(True)
         self.grade_score_lbl.setText("--")
         self.title_lbl.setText("暂无选中账号")
         self.sample_notice_lbl.setVisible(False)
@@ -193,6 +195,7 @@ class LuckReportInterface(QScrollArea):
         self.radar_chart.set_report(None)
 
     def _apply_luck_report_to_ui(self, report: LuckReport) -> None:
+        self.recompute_btn.setEnabled(True)
         self.grade_score_lbl.setText(f"{report.grade}  ·  {report.composite_score:.2f} 分")
         self.title_lbl.setText(report.title)
         if report.is_small_sample and report.sample_notice:
@@ -309,6 +312,7 @@ class LuckReportInterface(QScrollArea):
     def _on_luck_worker_thread_done(self, worker: LuckWorker) -> None:
         if self._luck_worker is worker:
             self._luck_worker = None
+            self.recompute_btn.setEnabled(True)
         if worker in self._active_workers:
             self._active_workers.remove(worker)
         worker.deleteLater()
@@ -377,6 +381,7 @@ class LuckReportInterface(QScrollArea):
     def _on_dossier_worker_thread_done(self, worker: DossierRenderWorker) -> None:
         if self._dossier_worker is worker:
             self._dossier_worker = None
+            self.render_btn.setEnabled(True)
         if worker in self._active_workers:
             self._active_workers.remove(worker)
         worker.deleteLater()

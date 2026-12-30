@@ -65,6 +65,26 @@ class PathSecurityError(ValueError):
     """当路径触发 UNC、符号链接、目录穿越或安全边界校验失败时抛出。"""
 
 
+def get_current_user_sid_string() -> str | None:
+    """获取当前进程自身登录用户的 Windows SID 字符串（仅查询自身令牌，零外部进程访问）。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        import win32api
+        import win32con
+        import win32security
+
+        proc_handle = win32api.GetCurrentProcess()
+        token_handle = win32security.OpenProcessToken(proc_handle, win32con.TOKEN_QUERY)
+        try:
+            user_sid, _ = win32security.GetTokenInformation(token_handle, win32security.TokenUser)
+            return str(win32security.ConvertSidToStringSid(user_sid))
+        finally:
+            win32api.CloseHandle(token_handle)
+    except Exception:
+        return None
+
+
 def get_windows_system32_dir() -> Path:
     """通过 kernel32.GetSystemDirectoryW 获取可信 System32 目录，避免受 %SystemRoot% 篡改。"""
     if sys.platform != "win32":
@@ -138,16 +158,21 @@ def has_symlink_component(path: Path, *, stop_at: Path | None = None) -> bool:
     if raw_parts:
         prefix = Path(raw_parts[0]) if Path(raw).is_absolute() else Path(os.getcwd())
         start_idx = 1 if Path(raw).is_absolute() else 0
+        boundary_parts = boundary.parts if boundary is not None else None
         for part in raw_parts[start_idx:]:
             if part in ("", "."):
                 continue
             if part == "..":
-                if is_link_or_junction(prefix):
+                if (
+                    boundary_parts is None or len(prefix.parts) >= len(boundary_parts)
+                ) and is_link_or_junction(prefix):
                     return True
                 prefix = prefix.parent
                 continue
             prefix = prefix / part
-            if is_link_or_junction(prefix):
+            if (
+                boundary_parts is None or len(prefix.parts) >= len(boundary_parts)
+            ) and is_link_or_junction(prefix):
                 return True
 
     # 2. 再从规范绝对路径向上回溯至 boundary，确保父目录链同样不含重解析点
@@ -373,6 +398,8 @@ def protect_directory_dacl(directory: Path) -> bool:
             None,
         )
         file_attrs = int(win32file.GetFileInformationByHandle(dir_handle)[0])
+        if not (file_attrs & win32con.FILE_ATTRIBUTE_DIRECTORY):
+            raise PathSecurityError(f"已拦截 DACL 写入前的非目录替换：{safe_dir}")
         if (file_attrs & _WINDOWS_REPARSE_ATTR) and is_link_or_junction(safe_dir):
             raise PathSecurityError(f"已拦截 DACL 写入前的重解析点替换：{safe_dir}")
         win32security.SetSecurityInfo(
@@ -472,7 +499,7 @@ def _recover_interrupted_overrides_rollback(data_dir: Path) -> None:
         (
             p
             for p in data_dir.glob(".overrides.rollback.*")
-            if p.is_dir() and not is_link_or_junction(p)
+            if not is_link_or_junction(p) and p.is_dir()
         ),
         key=lambda p: p.stat().st_mtime,
         reverse=True,

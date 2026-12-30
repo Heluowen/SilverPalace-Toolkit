@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -63,8 +64,163 @@ ed25519_verify = _crypto.ed25519_verify
 generate_ed25519_keypair = _crypto.generate_ed25519_keypair
 
 
+def _restrict_private_key_permissions_ctypes(key_path: Path) -> None:
+    """零第三方依赖（如 python -S）纯标准库 Win32 句柄级受保护 DACL（零子进程、防 TOCTOU）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise RuntimeError("无法读取当前进程令牌以收紧私钥文件权限。")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if needed.value == 0:
+            raise RuntimeError("无法获取当前用户 SID 长度。")
+        tok_buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(token, 1, tok_buf, needed.value, ctypes.byref(needed)):
+            raise RuntimeError("无法读取当前用户 TokenUser SID。")
+        user_psid = ctypes.c_void_p.from_buffer(tok_buf).value
+        sid_ptr = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(user_psid, ctypes.byref(sid_ptr)):
+            raise RuntimeError("无法格式化当前用户 SID。")
+        try:
+            user_sid_str = str(sid_ptr.value or "").strip()
+        finally:
+            kernel32.LocalFree(sid_ptr)
+    finally:
+        kernel32.CloseHandle(token)
+
+    if not user_sid_str.startswith("S-1-"):
+        raise RuntimeError("解析当前 Windows 用户 SID 失败，拒绝写入未受保护的私钥文件。")
+
+    sddl = f"D:P(A;;FA;;;{user_sid_str})(A;;FA;;;SY)"
+    p_sd = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(p_sd), None
+    ):
+        raise RuntimeError("构造受保护私钥文件安全描述符（SDDL）失败。")
+    try:
+        dacl_present = wintypes.BOOL(0)
+        p_dacl = ctypes.c_void_p()
+        dacl_defaulted = wintypes.BOOL(0)
+        if (
+            not advapi32.GetSecurityDescriptorDacl(
+                p_sd,
+                ctypes.byref(dacl_present),
+                ctypes.byref(p_dacl),
+                ctypes.byref(dacl_defaulted),
+            )
+            or not dacl_present.value
+        ):
+            raise RuntimeError("提取私钥文件受保护 DACL 失败。")
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        f_handle = kernel32.CreateFileW(
+            str(key_path),
+            0x00040000 | 0x00020000,  # WRITE_DAC | READ_CONTROL
+            0x00000001 | 0x00000002 | 0x00000004,
+            None,
+            3,  # OPEN_EXISTING
+            0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+            None,
+        )
+        if not f_handle or f_handle == invalid_handle:
+            raise OSError(f"无法打开私钥文件句柄以施加 DACL：{key_path}")
+        try:
+            info_buf = ctypes.create_string_buffer(64)
+            if kernel32.GetFileInformationByHandle(f_handle, info_buf):
+                attrs = int(wintypes.DWORD.from_buffer(info_buf).value)
+                if attrs & 0x0400:
+                    raise OSError(f"安全拦截：私钥目标路径为重解析点或符号链接：{key_path}")
+            # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+            rc = int(
+                advapi32.SetSecurityInfo(
+                    f_handle,
+                    1,
+                    0x00000004 | 0x80000000,
+                    None,
+                    None,
+                    p_dacl,
+                    None,
+                )
+            )
+            if rc not in (0, 1, 50):
+                raise OSError(f"SetSecurityInfo 收紧私钥权限失败（winerror={rc}）。")
+        finally:
+            kernel32.CloseHandle(f_handle)
+    finally:
+        kernel32.LocalFree(p_sd)
+
+
 def _restrict_private_key_permissions(key_path: Path) -> None:
-    """收紧私钥文件本机权限：Windows 优先 Token SID 句柄级加锁，缺 pywin32 时降级 SID+icacls。"""
+    """收紧私钥文件本机权限：Windows 优先 pywin32，缺第三方依赖时降级纯 ctypes 句柄级 DACL。"""
     if sys.platform != "win32":
         key_path.chmod(0o600)
         return
@@ -75,48 +231,7 @@ def _restrict_private_key_permissions(key_path: Path) -> None:
         import win32file
         import win32security
     except ImportError:
-        import csv
-        import ctypes
-        import subprocess
-
-        buf = ctypes.create_unicode_buffer(512)
-        kernel32 = ctypes.windll.kernel32
-        kernel32.GetSystemDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
-        kernel32.GetSystemDirectoryW.restype = ctypes.c_uint
-        sys32 = (
-            Path(buf.value)
-            if 0 < int(kernel32.GetSystemDirectoryW(buf, 512)) < 512
-            else Path(r"C:\Windows\System32")
-        )
-        whoami_exe = str(sys32 / "whoami.exe")
-        icacls_exe = str(sys32 / "icacls.exe")
-        who = subprocess.run(  # noqa: S603
-            [whoami_exe, "/user", "/fo", "csv", "/nh"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
-        rows = list(csv.reader(who.stdout.strip().splitlines()))
-        if not rows or len(rows[0]) < 2 or not rows[0][1].startswith("S-1-"):
-            raise RuntimeError(
-                "无法解析当前 Windows 用户 SID，拒绝写入未受保护的私钥文件。"
-            ) from None
-        user_sid_str = rows[0][1].strip()
-        subprocess.run(  # noqa: S603
-            [
-                icacls_exe,
-                str(key_path),
-                "/inheritance:r",
-                "/grant:r",
-                f"*{user_sid_str}:(F)",
-                "*S-1-5-18:(F)",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=15,
-        )
+        _restrict_private_key_permissions_ctypes(key_path)
         return
 
     file_flag_open_reparse_point = 0x00200000
@@ -222,10 +337,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "keygen":
         seed, pub = generate_ed25519_keypair()
-        out_path = Path(args.out).resolve()
+        raw_out = Path(args.out)
+        if raw_out.is_symlink():
+            print(f"[error] 拒绝向符号链接路径写入私钥：{raw_out}", file=sys.stderr)
+            return 2
+        out_path = raw_out.resolve()
         try:
             _write_protected_private_key(out_path, seed.hex() + "\n", force=bool(args.force))
-        except (FileExistsError, OSError) as exc:
+        except (FileExistsError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"[error] {exc}", file=sys.stderr)
             return 2
         print(f"已生成受保护离线私钥（切勿提交仓库）：{out_path}")

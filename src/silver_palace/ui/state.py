@@ -20,11 +20,13 @@ from silver_palace.ui.theme import VictoriaPalette, apply_fluent_theme, get_pale
 
 
 class AppState(QObject):
-    """集中持有路径、配置、数据库连接、当前账号与缓存统计，经信号驱动全部 6 大页面同步。"""
+    """集中持有路径、配置、数据库连接、当前账号与缓存统计，经信号驱动全部 8 大页面同步。"""
 
     accounts_changed = Signal()
     current_account_changed = Signal(object)
     data_refreshed = Signal()
+    roster_changed = Signal()
+    schedule_changed = Signal()
     luck_updated = Signal(object)
     config_reloaded = Signal()
     theme_changed = Signal(str)
@@ -160,6 +162,14 @@ class AppState(QObject):
         self._current_luck = None
         self.data_refreshed.emit()
 
+    def notify_roster_changed(self) -> None:
+        """通知图鉴百科等视图刷新非抽卡持有补录状态。"""
+        self.roster_changed.emit()
+
+    def notify_schedule_changed(self) -> None:
+        """通知体力日程视图刷新体力锚点与清账清单状态。"""
+        self.schedule_changed.emit()
+
     def ensure_luck_report(
         self,
         *,
@@ -211,7 +221,9 @@ class AppState(QObject):
         return self.bundle
 
     def set_theme(self, mode: ThemeMode) -> None:
-        """即时切换深浅维多利亚主题并持久化。"""
+        """即时切换深浅维多利亚主题并持久化（同主题重复调用幂等忽略）。"""
+        if self._theme_mode == mode:
+            return
         self._theme_mode = mode
         self._palette = apply_fluent_theme(mode)
         save_bootstrap_settings(self.paths, theme=mode)

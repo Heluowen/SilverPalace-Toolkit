@@ -1,3 +1,3 @@
-"""v1.0 六大独立 Fluent 功能页面子包（零依赖 v1.1/v1.2 模块）。"""
+"""八大独立 Fluent 功能页面子包（总览、分析、欧非、同步、明细、图鉴、体力日程、设置）。"""
 
 from __future__ import annotations

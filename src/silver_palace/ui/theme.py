@@ -93,10 +93,34 @@ def build_page_qss(palette: VictoriaPalette) -> str:
     hero_end_rgba = (
         "rgba(15, 24, 40, 216)" if palette.mode == "dark" else "rgba(235, 242, 250, 224)"
     )
+    scroll_handle = "rgba(116, 182, 232, 72)" if palette.mode == "dark" else "rgba(42, 93, 150, 72)"
+    scroll_handle_hover = (
+        "rgba(116, 182, 232, 138)" if palette.mode == "dark" else "rgba(42, 93, 150, 138)"
+    )
     return f"""
         QScrollArea {{
             background-color: transparent;
             border: none;
+        }}
+        QScrollBar:vertical {{
+            background: transparent;
+            width: 8px;
+            margin: 2px 1px 2px 1px;
+        }}
+        QScrollBar::handle:vertical {{
+            background: {scroll_handle};
+            min-height: 28px;
+            border-radius: 4px;
+        }}
+        QScrollBar::handle:vertical:hover {{
+            background: {scroll_handle_hover};
+        }}
+        QScrollBar::add-line:vertical,
+        QScrollBar::sub-line:vertical,
+        QScrollBar::add-page:vertical,
+        QScrollBar::sub-page:vertical {{
+            background: transparent;
+            height: 0px;
         }}
         QWidget#qt_scrollarea_viewport,
         QWidget#ScrollContainer {{

@@ -34,9 +34,11 @@ class IconSecurityError(ValueError):
 
 def is_safe_icon_filename(icon_id: str) -> bool:
     """校验 icon_id 必须为单段合法文件名，禁止路径分隔符、目录穿越与 Windows 保留设备名。"""
-    if not icon_id or "\x00" in icon_id:
+    if not icon_id or len(icon_id) > 128 or "\x00" in icon_id:
         return False
     if icon_id != icon_id.strip() or icon_id.endswith((" ", ".")):
+        return False
+    if any(ord(ch) < 32 or ch in '<>:"|?*' for ch in icon_id):
         return False
     if "/" in icon_id or "\\" in icon_id or ".." in icon_id or ":" in icon_id:
         return False

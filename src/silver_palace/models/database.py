@@ -22,6 +22,7 @@ from silver_palace.gacha.collectors.dedup import sort_records_chronologically
 from silver_palace.models.migrations import (
     DEFAULT_MIGRATIONS,
     REQUIRED_V1_TABLES,
+    REQUIRED_V2_TABLES,
     TARGET_SCHEMA_VERSION,
     DatabaseMigrationError,
     FutureSchemaVersionError,
@@ -36,6 +37,8 @@ from silver_palace.models.schema import (
     DEFAULT_SERVER_TIMEZONE,
     HASH_VERSION_V1,
     Account,
+    ChecklistCategory,
+    ChecklistItemState,
     EditHistoryEntry,
     GachaRecord,
     GachaRecordInput,
@@ -43,6 +46,9 @@ from silver_palace.models.schema import (
     PoolType,
     RecordSourceType,
     RegionType,
+    RosterOverride,
+    RosterSourceType,
+    StaminaPoolState,
     compute_record_hash,
     normalize_utc_iso8601,
     parse_utc_iso8601,
@@ -50,13 +56,21 @@ from silver_palace.models.schema import (
     utc_now_iso8601,
     validate_iana_timezone,
 )
-from silver_palace.paths import PathSecurityError, reject_unsafe_path
+from silver_palace.paths import PathSecurityError, is_link_or_junction, reject_unsafe_path
 
 logger = logging.getLogger(__name__)
 
 _TChunk = TypeVar("_TChunk")
 _SQLITE_IN_CHUNK_SIZE: Final[int] = 500
+MAX_CUSTOM_CHECKLIST_ITEMS: Final[int] = 100
 _BACKUP_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_V2_INDEX_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "idx_roster_overrides_acct",
+        "idx_checklist_acct_cat",
+        "idx_edit_hist_acct_undone_id",
+    }
+)
 _VALID_ITEM_TYPES: Final[frozenset[str]] = frozenset({"character", "motive", "unknown"})
 _REQUIRED_TABLE_COLUMNS: Final[dict[str, frozenset[str]]] = {
     "accounts": frozenset({"id", "uid", "nickname", "region", "server_timezone", "created_at"}),
@@ -115,6 +129,28 @@ _REQUIRED_TABLE_COLUMNS: Final[dict[str, frozenset[str]]] = {
         }
     ),
     "app_settings": frozenset({"key", "value_json", "updated_at"}),
+}
+_REQUIRED_V2_TABLE_COLUMNS: Final[dict[str, frozenset[str]]] = {
+    "account_roster_overrides": frozenset(
+        {"account_id", "item_id", "extra_copies", "source_tag", "note", "updated_at"}
+    ),
+    "account_stamina_state": frozenset(
+        {"account_id", "pool_key", "recorded_value", "recorded_at", "updated_at"}
+    ),
+    "account_checklist_items": frozenset(
+        {
+            "id",
+            "account_id",
+            "task_key",
+            "title",
+            "category",
+            "is_custom",
+            "completed_cycle_key",
+            "completed_at",
+            "sort_order",
+            "created_at",
+        }
+    ),
 }
 
 
@@ -890,16 +926,7 @@ class Database:
         with self._lock:
             self._ensure_open()
             rows = self._conn.execute(
-                f"""
-                SELECT * FROM gacha_records
-                WHERE {where_sql}
-                ORDER BY pulled_at ASC,
-                         COALESCE(source_order, 2147483647) ASC,
-                         seq_in_batch ASC,
-                         source_batch_id ASC,
-                         source_row_index ASC,
-                         id ASC
-                """,  # noqa: S608
+                f"SELECT * FROM gacha_records WHERE {where_sql}",  # noqa: S608
                 params,
             ).fetchall()
             # 统一应用四级确定性定序（确保纯数字 remote_id 按整数数值比较："99" < "100"）
@@ -1578,9 +1605,10 @@ class Database:
                     f"当前支持 {self._target_version}），拒绝恢复。"
                 )
 
-            # 拒绝恶意 TRIGGER / VIEW / VIRTUAL TABLE，防止恢复后执行非预期 SQL
+            # 拒绝恶意 TRIGGER / VIEW / VIRTUAL TABLE，并对表名实施严格白名单校验
             schema_objects = conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
             tables: set[str] = set()
+            indexes: set[str] = set()
             for obj_type, obj_name, obj_sql in schema_objects:
                 t_low = str(obj_type or "").lower()
                 n_str = str(obj_name or "")
@@ -1595,21 +1623,68 @@ class Database:
                             f"安全拦截：备份文件包含非预期的虚拟表 '{n_str}'。"
                         )
                     tables.add(n_str)
+                elif t_low == "index":
+                    indexes.add(n_str)
 
-            missing_tables = sorted(REQUIRED_V1_TABLES - tables)
+            required_tables = REQUIRED_V2_TABLES if version >= 2 else REQUIRED_V1_TABLES
+            missing_tables = sorted(required_tables - tables)
             if missing_tables:
                 raise BackupValidationError(f"备份文件缺少必需核心表：{', '.join(missing_tables)}")
 
-            for table_name, req_cols in _REQUIRED_TABLE_COLUMNS.items():
-                actual_cols = {
-                    str(r[1]) for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-                }
+            allowed_tables = required_tables | {"sqlite_sequence"}
+            extra_tables = sorted(tables - allowed_tables)
+            if extra_tables:
+                raise BackupValidationError(
+                    f"安全拦截：备份文件包含非预期的未知表：{', '.join(extra_tables)}"
+                )
+            if version == 1:
+                stray_v2_idx = sorted(indexes & _V2_INDEX_NAMES)
+                if stray_v2_idx:
+                    raise BackupValidationError(
+                        f"安全拦截：v1 备份文件包含异常预置 v2 索引：{', '.join(stray_v2_idx)}"
+                    )
+
+            col_checks = dict(_REQUIRED_TABLE_COLUMNS)
+            if version >= 2:
+                col_checks.update(_REQUIRED_V2_TABLE_COLUMNS)
+            for table_name, req_cols in col_checks.items():
+                tinfo = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+                actual_cols = {str(r[1]) for r in tinfo}
                 missing_cols = sorted(req_cols - actual_cols)
                 if missing_cols:
                     raise BackupValidationError(
                         f"备份文件表 '{table_name}' 结构残缺，"
                         f"缺少必需字段：{', '.join(missing_cols)}"
                     )
+                if version >= 2 and table_name == "account_roster_overrides":
+                    pk_cols = {str(r[1]) for r in tinfo if int(r[5]) > 0}
+                    if pk_cols != {"account_id", "item_id"}:
+                        raise BackupValidationError(
+                            "备份文件表 'account_roster_overrides' 缺少必需联合主键约束。"
+                        )
+                elif version >= 2 and table_name == "account_stamina_state":
+                    pk_cols = {str(r[1]) for r in tinfo if int(r[5]) > 0}
+                    if pk_cols != {"account_id", "pool_key"}:
+                        raise BackupValidationError(
+                            "备份文件表 'account_stamina_state' 缺少必需联合主键约束。"
+                        )
+                elif version >= 2 and table_name == "account_checklist_items":
+                    has_uniq = False
+                    for idx_row in conn.execute("PRAGMA index_list(account_checklist_items)"):
+                        if int(idx_row[2]) != 1:
+                            continue
+                        idx_name = str(idx_row[1]).replace('"', '""')
+                        idx_cols = {
+                            str(c[2])
+                            for c in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+                        }
+                        if idx_cols == {"account_id", "task_key"}:
+                            has_uniq = True
+                            break
+                    if not has_uniq:
+                        raise BackupValidationError(
+                            "备份文件表 'account_checklist_items' 缺少必需唯一键约束。"
+                        )
 
             fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
             if fk_violations:
@@ -1658,21 +1733,69 @@ class Database:
             try:
                 try:
                     shutil.copy2(safe_backup, staged_backup)
-                    # 若源备份伴随 WAL/SHM，一并带入确保可读完整快照
+                    # 若源备份伴随 WAL/SHM，先校验无符号链接/联接后再带入确保可读完整快照
                     for suffix in ("-wal", "-shm"):
                         sidecar = safe_backup.with_name(safe_backup.name + suffix)
-                        if sidecar.is_file():
-                            dst_sidecar = staged_backup.with_name(staged_backup.name + suffix)
-                            shutil.copy2(sidecar, dst_sidecar)
+                        if sidecar.exists() or sidecar.is_symlink():
+                            if is_link_or_junction(sidecar):
+                                raise BackupValidationError(
+                                    f"安全拦截：备份旁路文件 '{sidecar.name}' 为符号链接或联接。"
+                                )
+                            try:
+                                reject_unsafe_path(sidecar, allow_missing=False)
+                            except PathSecurityError as exc:
+                                raise BackupValidationError(
+                                    f"安全拦截：备份旁路文件路径不安全：{exc}"
+                                ) from exc
+                            if sidecar.is_file():
+                                dst_sidecar = staged_backup.with_name(staged_backup.name + suffix)
+                                shutil.copy2(sidecar, dst_sidecar)
+                except BackupValidationError:
+                    raise
                 except OSError as exc:
                     raise BackupValidationError(f"无法读取备份文件：{exc}") from exc
 
-                self._validate_backup_file(staged_backup)
+                backup_version = self._validate_backup_file(staged_backup)
+
+                # 先在隔离 staging 副本上预迁移并复检，避免异常备份污染活库或遗留孤儿备份
+                applied_versions: tuple[int, ...] = ()
+                if backup_version < self._target_version:
+                    stage_conn: sqlite3.Connection | None = None
+                    try:
+                        stage_conn = sqlite3.connect(str(staged_backup), isolation_level=None)
+                        stage_conn.execute("PRAGMA foreign_keys = ON")
+                        mig_res = run_migrations(
+                            stage_conn,
+                            db_path=staged_backup,
+                            backup_dir=None,
+                            target_version=self._target_version,
+                            migrations=self._migrations,
+                        )
+                        applied_versions = mig_res.applied_versions
+                        integrity_stage = str(
+                            stage_conn.execute("PRAGMA integrity_check").fetchone()[0]
+                        ).lower()
+                        if integrity_stage != "ok":
+                            raise BackupValidationError(
+                                f"备份预迁移后完整性复检失败：{integrity_stage}"
+                            )
+                        fk_stage = stage_conn.execute("PRAGMA foreign_key_check").fetchall()
+                        if fk_stage:
+                            raise BackupValidationError(
+                                f"备份预迁移后存在 {len(fk_stage)} 处外键断裂，拒绝恢复。"
+                            )
+                    except (DatabaseMigrationError, sqlite3.Error) as exc:
+                        raise BackupValidationError(
+                            f"旧版备份预迁移至 v{self._target_version} 失败：{exc}"
+                        ) from exc
+                    finally:
+                        if stage_conn is not None:
+                            stage_conn.close()
 
                 # 1. 恢复前强制自动热备份当前库
                 pre_snapshot = self.backup_database(snap_dir, keep_last=20, prefix="pre_restore")
 
-                # 2. 通过 SQLite 官方在线备份 API 将校验隔离副本写入当前库，失败则自动回滚
+                # 2. 通过 SQLite 官方在线备份 API 将迁就绪的隔离副本写入当前库，失败则回滚
                 src_conn: sqlite3.Connection | None = None
                 try:
                     src_conn = _open_sqlite_readonly(staged_backup)
@@ -1681,12 +1804,11 @@ class Database:
                     src_conn = None
 
                     self._configure_pragmas()
-                    run_migrations(
-                        self._conn,
-                        db_path=self._db_path,
-                        backup_dir=snap_dir,
-                        target_version=self._target_version,
-                        migrations=self._migrations,
+                    self._migration_result = MigrationResult(
+                        previous_version=backup_version,
+                        current_version=get_user_version(self._conn),
+                        applied_versions=applied_versions,
+                        pre_migration_backup=pre_snapshot,
                     )
 
                     if callable(_post_restore_hook):
@@ -1721,3 +1843,406 @@ class Database:
                 return pre_snapshot
             finally:
                 shutil.rmtree(staging_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # v1.1 图鉴非抽卡持有覆盖（account_roster_overrides）
+    # ------------------------------------------------------------------
+    def _assert_account_exists(self, conn: sqlite3.Connection, account_id: int) -> None:
+        row = conn.execute("SELECT 1 FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if row is None:
+            raise DatabaseError(f"账号不存在：account_id={account_id}")
+
+    def list_roster_overrides(self, account_id: int) -> list[RosterOverride]:
+        """列出指定账号的全部非抽卡持有补录记录。"""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT account_id, item_id, extra_copies, source_tag, note, updated_at
+                    FROM account_roster_overrides
+                    WHERE account_id = ?
+                    ORDER BY item_id ASC
+                    """,
+                    (account_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise DatabaseError(f"读取图鉴补录记录失败：{exc}") from exc
+            return [
+                RosterOverride(
+                    account_id=int(r["account_id"]),
+                    item_id=str(r["item_id"]),
+                    extra_copies=int(r["extra_copies"]),
+                    source_tag=r["source_tag"],
+                    note=str(r["note"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            ]
+
+    def upsert_roster_override(
+        self,
+        account_id: int,
+        item_id: str,
+        *,
+        extra_copies: int,
+        source_tag: RosterSourceType = "event",
+        note: str = "",
+    ) -> RosterOverride | None:
+        """新增或更新非抽卡持有补录；当 extra_copies == 0 且备注为空时自动移除该覆盖。"""
+        # 先经 Pydantic 模型全量校验参数与枚举（防止短路删除跳过非法入参校验）
+        entry = RosterOverride(
+            account_id=account_id,
+            item_id=item_id.strip(),
+            extra_copies=extra_copies,
+            source_tag=source_tag,
+            note=note.strip(),
+            updated_at=utc_now_iso8601(),
+        )
+        if entry.extra_copies == 0 and not entry.note:
+            self.delete_roster_override(entry.account_id, entry.item_id)
+            return None
+
+        try:
+            with self._transaction() as conn:
+                self._assert_account_exists(conn, entry.account_id)
+                conn.execute(
+                    """
+                    INSERT INTO account_roster_overrides (
+                        account_id, item_id, extra_copies, source_tag, note, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, item_id) DO UPDATE SET
+                        extra_copies = excluded.extra_copies,
+                        source_tag = excluded.source_tag,
+                        note = excluded.note,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        entry.account_id,
+                        entry.item_id,
+                        entry.extra_copies,
+                        entry.source_tag,
+                        entry.note,
+                        entry.updated_at,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"保存图鉴补录失败：{exc}") from exc
+        return entry
+
+    def delete_roster_override(self, account_id: int, item_id: str) -> bool:
+        """移除指定账号某件物品的非抽卡持有覆盖。"""
+        clean_id = item_id.strip()
+        if not clean_id:
+            return False
+        try:
+            with self._transaction() as conn:
+                cur = conn.execute(
+                    """
+                    DELETE FROM account_roster_overrides
+                    WHERE account_id = ? AND item_id = ?
+                    """,
+                    (account_id, clean_id),
+                )
+                return cur.rowcount > 0
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"清除图鉴补录失败：{exc}") from exc
+
+    # ------------------------------------------------------------------
+    # v1.1 双体力池校准锚点（account_stamina_state）
+    # ------------------------------------------------------------------
+    def list_stamina_states(self, account_id: int) -> dict[str, StaminaPoolState]:
+        """读取指定账号全部体力池的最近一次校准锚点。"""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT account_id, pool_key, recorded_value, recorded_at, updated_at
+                    FROM account_stamina_state
+                    WHERE account_id = ?
+                    ORDER BY pool_key ASC
+                    """,
+                    (account_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise DatabaseError(f"读取体力校准锚点失败：{exc}") from exc
+            return {
+                str(r["pool_key"]): StaminaPoolState(
+                    account_id=int(r["account_id"]),
+                    pool_key=str(r["pool_key"]),
+                    recorded_value=int(r["recorded_value"]),
+                    recorded_at=str(r["recorded_at"]),
+                    updated_at=str(r["updated_at"]),
+                )
+                for r in rows
+            }
+
+    def upsert_stamina_state(
+        self,
+        account_id: int,
+        pool_key: str,
+        *,
+        recorded_value: int,
+        recorded_at: str | None = None,
+    ) -> StaminaPoolState:
+        """写入或刷新指定账号某体力池的校准锚点（时间戳统一 UTC ISO-8601）。"""
+        now_utc = utc_now_iso8601()
+        state = StaminaPoolState(
+            account_id=account_id,
+            pool_key=pool_key,
+            recorded_value=recorded_value,
+            recorded_at=recorded_at if recorded_at is not None else now_utc,
+            updated_at=now_utc,
+        )
+        try:
+            with self._transaction() as conn:
+                self._assert_account_exists(conn, state.account_id)
+                conn.execute(
+                    """
+                    INSERT INTO account_stamina_state (
+                        account_id, pool_key, recorded_value, recorded_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, pool_key) DO UPDATE SET
+                        recorded_value = excluded.recorded_value,
+                        recorded_at = excluded.recorded_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        state.account_id,
+                        state.pool_key,
+                        state.recorded_value,
+                        state.recorded_at,
+                        state.updated_at,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"保存体力校准状态失败：{exc}") from exc
+        return state
+
+    # ------------------------------------------------------------------
+    # v1.1 每日/每周清账清单（account_checklist_items）
+    # ------------------------------------------------------------------
+    def list_checklist_items(self, account_id: int) -> list[ChecklistItemState]:
+        """读取指定账号的全部日常/周常清单进度与自定义项。"""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    """
+                    SELECT id, account_id, task_key, title, category, is_custom,
+                           completed_cycle_key, completed_at, sort_order, created_at
+                    FROM account_checklist_items
+                    WHERE account_id = ?
+                    ORDER BY category ASC, sort_order ASC, id ASC
+                    """,
+                    (account_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise DatabaseError(f"读取清账清单失败：{exc}") from exc
+            return [
+                ChecklistItemState(
+                    id=int(r["id"]),
+                    account_id=int(r["account_id"]),
+                    task_key=str(r["task_key"]),
+                    title=str(r["title"]),
+                    category=r["category"],
+                    is_custom=bool(r["is_custom"]),
+                    completed_cycle_key=(
+                        str(r["completed_cycle_key"])
+                        if r["completed_cycle_key"] is not None
+                        else None
+                    ),
+                    completed_at=(
+                        str(r["completed_at"]) if r["completed_at"] is not None else None
+                    ),
+                    sort_order=int(r["sort_order"]),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            ]
+
+    def set_checklist_completion(
+        self,
+        account_id: int,
+        task_key: str,
+        *,
+        title: str,
+        category: ChecklistCategory,
+        completed_cycle_key: str | None,
+        is_custom: bool = False,
+        sort_order: int = 0,
+    ) -> ChecklistItemState:
+        """设置清单项在当前周期的完成态（传 None 或空白表示取消勾选）。"""
+        now_utc = utc_now_iso8601()
+        clean_cycle = completed_cycle_key.strip() if completed_cycle_key is not None else None
+        effective_cycle = clean_cycle or None
+        completed_at = now_utc if effective_cycle is not None else None
+        validated = ChecklistItemState(
+            account_id=account_id,
+            task_key=task_key,
+            title=title,
+            category=category,
+            is_custom=is_custom,
+            completed_cycle_key=effective_cycle,
+            completed_at=completed_at,
+            sort_order=sort_order,
+            created_at=now_utc,
+        )
+        try:
+            with self._transaction() as conn:
+                self._assert_account_exists(conn, validated.account_id)
+                existing = conn.execute(
+                    """
+                    SELECT is_custom FROM account_checklist_items
+                    WHERE account_id = ? AND task_key = ?
+                    """,
+                    (validated.account_id, validated.task_key),
+                ).fetchone()
+                if existing is not None and bool(existing["is_custom"]) != validated.is_custom:
+                    raise DatabaseError(
+                        f"清单任务键 '{validated.task_key}' 类型冲突"
+                        "（系统默认项与自定义项不可混用）。"
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO account_checklist_items (
+                        account_id, task_key, title, category, is_custom,
+                        completed_cycle_key, completed_at, sort_order, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(account_id, task_key) DO UPDATE SET
+                        title = CASE
+                            WHEN account_checklist_items.is_custom = 1
+                            THEN account_checklist_items.title
+                            ELSE excluded.title
+                        END,
+                        category = CASE
+                            WHEN account_checklist_items.is_custom = 1
+                            THEN account_checklist_items.category
+                            ELSE excluded.category
+                        END,
+                        sort_order = CASE
+                            WHEN account_checklist_items.is_custom = 1
+                            THEN account_checklist_items.sort_order
+                            ELSE excluded.sort_order
+                        END,
+                        completed_cycle_key = excluded.completed_cycle_key,
+                        completed_at = excluded.completed_at
+                    """,
+                    (
+                        validated.account_id,
+                        validated.task_key,
+                        validated.title,
+                        validated.category,
+                        1 if validated.is_custom else 0,
+                        validated.completed_cycle_key,
+                        validated.completed_at,
+                        validated.sort_order,
+                        validated.created_at,
+                    ),
+                )
+                row = conn.execute(
+                    """
+                    SELECT id, account_id, task_key, title, category, is_custom,
+                           completed_cycle_key, completed_at, sort_order, created_at
+                    FROM account_checklist_items
+                    WHERE account_id = ? AND task_key = ?
+                    """,
+                    (validated.account_id, validated.task_key),
+                ).fetchone()
+                if row is None:
+                    raise DatabaseError("写入清单状态后未能读取对应记录。")
+                return ChecklistItemState(
+                    id=int(row["id"]),
+                    account_id=int(row["account_id"]),
+                    task_key=str(row["task_key"]),
+                    title=str(row["title"]),
+                    category=row["category"],
+                    is_custom=bool(row["is_custom"]),
+                    completed_cycle_key=(
+                        str(row["completed_cycle_key"])
+                        if row["completed_cycle_key"] is not None
+                        else None
+                    ),
+                    completed_at=(
+                        str(row["completed_at"]) if row["completed_at"] is not None else None
+                    ),
+                    sort_order=int(row["sort_order"]),
+                    created_at=str(row["created_at"]),
+                )
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"更新清账清单失败：{exc}") from exc
+
+    def add_custom_checklist_item(
+        self,
+        account_id: int,
+        *,
+        title: str,
+        category: ChecklistCategory,
+    ) -> ChecklistItemState:
+        """为指定账号新增一条自定义日常/周常清单任务（单账号上限 100 条防膨胀）。"""
+        now_utc = utc_now_iso8601()
+        task_key = f"custom_{category}_{uuid.uuid4().hex[:12]}"
+        validated = ChecklistItemState(
+            account_id=account_id,
+            task_key=task_key,
+            title=title,
+            category=category,
+            is_custom=True,
+            completed_cycle_key=None,
+            completed_at=None,
+            sort_order=1000,
+            created_at=now_utc,
+        )
+        try:
+            with self._transaction() as conn:
+                self._assert_account_exists(conn, validated.account_id)
+                cnt_row = conn.execute(
+                    """
+                    SELECT COUNT(*) FROM account_checklist_items
+                    WHERE account_id = ? AND is_custom = 1
+                    """,
+                    (validated.account_id,),
+                ).fetchone()
+                if cnt_row is not None and int(cnt_row[0]) >= MAX_CUSTOM_CHECKLIST_ITEMS:
+                    raise DatabaseError(
+                        f"单账号自定义清账项数量已达上限（{MAX_CUSTOM_CHECKLIST_ITEMS} 条），"
+                        "请先清理不再需要的旧任务。"
+                    )
+                cur = conn.execute(
+                    """
+                    INSERT INTO account_checklist_items (
+                        account_id, task_key, title, category, is_custom,
+                        completed_cycle_key, completed_at, sort_order, created_at
+                    ) VALUES (?, ?, ?, ?, 1, NULL, NULL, ?, ?)
+                    """,
+                    (
+                        validated.account_id,
+                        validated.task_key,
+                        validated.title,
+                        validated.category,
+                        validated.sort_order,
+                        validated.created_at,
+                    ),
+                )
+                return validated.model_copy(update={"id": int(cur.lastrowid or 0)})
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"添加自定义清账项失败：{exc}") from exc
+
+    def delete_custom_checklist_item(self, account_id: int, task_key: str) -> bool:
+        """删除指定账号的一条自定义清单任务（禁止误删系统默认任务）。"""
+        clean_key = task_key.strip()
+        if not clean_key:
+            return False
+        try:
+            with self._transaction() as conn:
+                cur = conn.execute(
+                    """
+                    DELETE FROM account_checklist_items
+                    WHERE account_id = ? AND task_key = ? AND is_custom = 1
+                    """,
+                    (account_id, clean_key),
+                )
+                return cur.rowcount > 0
+        except sqlite3.Error as exc:
+            raise DatabaseError(f"删除自定义清账项失败：{exc}") from exc

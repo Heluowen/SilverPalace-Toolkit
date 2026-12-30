@@ -124,6 +124,7 @@ class PullPlanResult:
     hit_probability: float
     currency_name: str
     currency_per_pull: int
+    remaining_pool_cap: int | None = None
 
 
 def single_pull_5star_prob(rule: PoolRule, pity_count_next: int) -> float:
@@ -420,64 +421,41 @@ def _exact_hit_probability_dp(
         # 吸收态（已达成目标数）直接保留
         next_dp[target_copies, 0, 0] += float(dp[target_copies].sum())
 
-        for got in range(target_copies):
-            for g_flag in range(g_dim):
-                vec = dp[got, g_flag]
-                if not np.any(vec):
-                    continue
+        active = dp[:target_copies]
+        hit = active * p_table
+        miss = active - hit
 
-                hit_vec = vec * p_table
-                miss_vec = vec - hit_vec
+        # 未出 5★：pity -> pity + 1（pity == h-1 时 p_table[-1] == 1.0，miss[:, :, -1] == 0）
+        if h > 1:
+            next_dp[:target_copies, :, 1:] += miss[:, :, :-1]
 
-                # 未出 5★：pity -> pity + 1（pity == h-1 时 p_table[-1] == 1.0，miss_vec[-1] == 0）
-                if h > 1:
-                    next_dp[got, g_flag, 1:] += miss_vec[:-1]
-
-                if non_resetting_up_pity:
-                    # 硬保底抽（pity == h-1）强制必出 UP 5★ 并重置保底
-                    hard_hit = float(hit_vec[h - 1])
-                    early_hits = hit_vec[: h - 1]
-                    if hard_hit > 0.0:
-                        if got + 1 == target_copies:
-                            next_dp[target_copies, 0, 0] += hard_hit
-                        else:
-                            next_dp[got + 1, 0, 0] += hard_hit
-                    if early_hits.size > 0 and np.any(early_hits):
-                        if g_flag == 1:
-                            early_up_total = float(early_hits.sum())
-                            if got + 1 == target_copies:
-                                next_dp[target_copies, 0, 0] += early_up_total
-                            else:
-                                next_dp[got + 1, 0, 0] += early_up_total
-                        else:
-                            early_up_total = float(early_hits.sum()) * up_prob
-                            if got + 1 == target_copies:
-                                next_dp[target_copies, 0, 0] += early_up_total
-                            else:
-                                next_dp[got + 1, 0, 0] += early_up_total
-                            # 提前歪常驻：保底计数不重置（pity -> pity + 1）且进入大保底
-                            next_dp[got, 1, 1:] += early_hits * (1.0 - up_prob)
-                    continue
-
-                total_hit = float(hit_vec.sum())
-                if total_hit <= 0.0:
-                    continue
-
-                if not has_5050 or g_flag == 1:
-                    # 必中目标（不歪池 / 常驻池 / 已在大保底）
-                    if got + 1 == target_copies:
-                        next_dp[target_copies, 0, 0] += total_hit
-                    else:
-                        next_dp[got + 1, 0, 0] += total_hit
-                else:
-                    # 经典大小保底：up_prob 命中目标，(1 - up_prob) 歪常驻重置保底进入大保底
-                    hit_up = total_hit * up_prob
-                    hit_off = total_hit * (1.0 - up_prob)
-                    if got + 1 == target_copies:
-                        next_dp[target_copies, 0, 0] += hit_up
-                    else:
-                        next_dp[got + 1, 0, 0] += hit_up
-                    next_dp[got, 1, 0] += hit_off
+        if non_resetting_up_pity:
+            # 硬保底抽（pity == h-1）强制必出 UP 5★ 并重置保底
+            up_gains = hit[:, :, h - 1].sum(axis=1)
+            if h > 1:
+                early_g1 = hit[:, 1, : h - 1].sum(axis=1)
+                early_g0 = hit[:, 0, : h - 1].sum(axis=1)
+                up_gains = up_gains + early_g1 + early_g0 * up_prob
+                # 提前歪常驻：保底计数不重置（pity -> pity + 1）且进入大保底
+                next_dp[:target_copies, 1, 1:] += hit[:, 0, : h - 1] * (1.0 - up_prob)
+            if target_copies > 1:
+                next_dp[1:target_copies, 0, 0] += up_gains[:-1]
+            next_dp[target_copies, 0, 0] += float(up_gains[-1])
+        elif not has_5050:
+            # 必中目标（不歪池 / 常驻池）
+            tot_hit = hit[:, 0, :].sum(axis=1)
+            if target_copies > 1:
+                next_dp[1:target_copies, 0, 0] += tot_hit[:-1]
+            next_dp[target_copies, 0, 0] += float(tot_hit[-1])
+        else:
+            # 经典大小保底：g_flag=1 必中目标，g_flag=0 按 up_prob 命中、(1-up_prob) 歪常驻归零
+            hit_g0 = hit[:, 0, :].sum(axis=1)
+            hit_g1 = hit[:, 1, :].sum(axis=1)
+            up_gains = hit_g1 + hit_g0 * up_prob
+            if target_copies > 1:
+                next_dp[1:target_copies, 0, 0] += up_gains[:-1]
+            next_dp[target_copies, 0, 0] += float(up_gains[-1])
+            next_dp[:target_copies, 1, 0] += hit_g0 * (1.0 - up_prob)
 
         dp = next_dp
 
@@ -614,6 +592,7 @@ def plan_pulls(
 
     # 若属于新手上限池且总可用抽数受 max_pulls - already_pulled 剩余上限约束
     effective_available = total_available
+    remaining_cap: int | None = None
     if rule.max_pulls is not None:
         remaining_cap = max(0, rule.max_pulls - already_pulled)
         effective_available = min(total_available, remaining_cap)
@@ -648,6 +627,7 @@ def plan_pulls(
         hit_probability=round(hit_prob, 6),
         currency_name=rules_config.currency.name,
         currency_per_pull=per_pull,
+        remaining_pool_cap=remaining_cap,
     )
 
 

@@ -32,6 +32,8 @@ ItemType = Literal["character", "motive", "unknown"]
 RarityType = Literal[3, 4, 5]
 RecordSourceType = Literal["http_cache", "http_manual_url", "import", "manual", "demo"]
 EditOperationType = Literal["update", "delete", "insert", "recalc"]
+RosterSourceType = Literal["story", "event", "shop", "manual"]
+ChecklistCategory = Literal["daily", "weekly"]
 
 HASH_VERSION_V1: Final[int] = 1
 DEFAULT_SERVER_TIMEZONE: Final[str] = "Etc/GMT-8"
@@ -480,3 +482,102 @@ class SpgfDocument(BaseModel):
 
     info: SpgfInfo
     accounts: list[SpgfAccountBlock] = Field(default_factory=list)
+
+
+class RosterOverride(BaseModel):
+    """v1.1 图鉴非抽卡持有补录（主线加入、活动白送、商店兑换等，按规范化 item_id 关联）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: int = Field(ge=1)
+    item_id: str = Field(min_length=1, max_length=128)
+    extra_copies: int = Field(default=1, ge=0, le=99)
+    source_tag: RosterSourceType = "event"
+    note: str = Field(default="", max_length=256)
+    updated_at: str = Field(default_factory=utc_now_iso8601)
+
+    @field_validator("item_id")
+    @classmethod
+    def _clean_item_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("item_id 不能为空。")
+        return cleaned
+
+    @field_validator("note")
+    @classmethod
+    def _clean_note(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("updated_at")
+    @classmethod
+    def _check_updated_at(cls, value: str) -> str:
+        return normalize_utc_iso8601(value)
+
+
+class StaminaPoolState(BaseModel):
+    """v1.1 账号双体力池（活力 / 闲暇时间）本地校准锚点（零内存读取）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: int = Field(ge=1)
+    pool_key: str = Field(min_length=1, max_length=64)
+    recorded_value: int = Field(ge=0, le=9999)
+    recorded_at: str = Field(default_factory=utc_now_iso8601)
+    updated_at: str = Field(default_factory=utc_now_iso8601)
+
+    @field_validator("pool_key")
+    @classmethod
+    def _clean_pool_key(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("pool_key 不能为空。")
+        return cleaned
+
+    @field_validator("recorded_at", "updated_at")
+    @classmethod
+    def _check_ts(cls, value: str) -> str:
+        return normalize_utc_iso8601(value)
+
+
+class ChecklistItemState(BaseModel):
+    """v1.1 账号每日/每周清账清单条目与最近完成周期键（跨日/跨周自动重置）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: int | None = None
+    account_id: int = Field(ge=1)
+    task_key: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=128)
+    category: ChecklistCategory = "daily"
+    is_custom: bool = False
+    completed_cycle_key: str | None = Field(default=None, max_length=32)
+    completed_at: str | None = None
+    sort_order: int = 0
+    created_at: str = Field(default_factory=utc_now_iso8601)
+
+    @field_validator("task_key", "title")
+    @classmethod
+    def _clean_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("清单条目的 task_key 与 title 不能为空。")
+        return cleaned
+
+    @field_validator("completed_cycle_key")
+    @classmethod
+    def _clean_cycle_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+    @field_validator("completed_at")
+    @classmethod
+    def _check_completed_at(cls, value: str | None) -> str | None:
+        return normalize_utc_iso8601(value) if value is not None else None
+
+    @field_validator("created_at")
+    @classmethod
+    def _check_created_at(cls, value: str) -> str:
+        return normalize_utc_iso8601(value)

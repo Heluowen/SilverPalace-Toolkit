@@ -31,6 +31,7 @@ from pydantic import (
 
 from silver_palace.models.schema import (
     ALL_POOL_TYPES,
+    ChecklistCategory,
     PoolType,
     RarityType,
     normalize_utc_iso8601,
@@ -65,12 +66,14 @@ MAX_COMMUNITY_COMPRESSION_RATIO: Final[float] = 50.0
 COMPRESSION_RATIO_MIN_BYTES: Final[int] = 4096
 STREAM_CHUNK_BYTES: Final[int] = 65_536
 
-# v1.0 社区包仅允许静态游戏数据 JSON，严禁 api_profile/memory_profile/代码/库文件
+# 社区包仅允许静态游戏数据 JSON，严禁 api_profile/memory_profile/代码/库文件
 ALLOWED_COMMUNITY_JSON_FILES: Final[frozenset[str]] = frozenset(
     {
         "rules.json",
         "banners.json",
         "items.json",
+        "codex_meta.json",
+        "schedule.json",
     }
 )
 EXPLICITLY_FORBIDDEN_FILES: Final[frozenset[str]] = frozenset(
@@ -192,6 +195,25 @@ class CurrencyConfig(BaseModel):
     per_pull: int = Field(gt=0, le=100_000)
     tickets: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("tickets")
+    @classmethod
+    def _validate_tickets(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > len(ALL_POOL_TYPES):
+            raise ValueError("tickets 卡池道具映射数量超出卡池上限。")
+        cleaned: dict[str, str] = {}
+        for k, v in value.items():
+            if k not in ALL_POOL_TYPES:
+                raise ValueError(f"tickets 包含未知卡池键：'{k}'")
+            label = v.strip()
+            if not label or len(label) > 64:
+                raise ValueError(f"tickets['{k}'] 道具名称不能为空且不可超过 64 字符。")
+            cleaned[k] = label
+        return cleaned
+
+    def ticket_name_for(self, pool_type: str) -> str:
+        """返回指定卡池对应的破幕抽卡道具名称（如审视弹 / 解谜弹 / 演绎弹）。"""
+        return self.tickets.get(pool_type, "破幕弹药")
+
 
 class PoolRule(BaseModel):
     """单个卡池的保底、概率与重置规则（P1-GC-01：与统计引擎完全解耦）。"""
@@ -284,9 +306,20 @@ class ItemDefinition(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     item_type: Literal["character", "motive"]
     rarity: RarityType
-    aliases: list[str] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list, max_length=64)
     icon_id: str | None = None
     is_limited: bool = False
+
+    @field_validator("aliases")
+    @classmethod
+    def _check_aliases(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for alias in value:
+            s = alias.strip()
+            if not s or len(s) > 128:
+                raise ValueError("物品别名不能为空且长度不可超过 128 个字符。")
+            cleaned.append(s)
+        return cleaned
 
     @field_validator("icon_id")
     @classmethod
@@ -303,7 +336,7 @@ class ItemDefinition(BaseModel):
 class ItemsConfig(ConfigMetadataBase):
     """configs/items.json 校验模型与 O(1) 规范名称查找索引。"""
 
-    items: list[ItemDefinition] = Field(min_length=1)
+    items: list[ItemDefinition] = Field(min_length=1, max_length=5000)
     _id_index: dict[str, ItemDefinition] = PrivateAttr(default_factory=dict)
     _alias_index: dict[str, ItemDefinition] = PrivateAttr(default_factory=dict)
 
@@ -392,7 +425,7 @@ class BannerDefinition(BaseModel):
 class BannersConfig(ConfigMetadataBase):
     """configs/banners.json 校验模型。"""
 
-    banners: list[BannerDefinition] = Field(default_factory=list)
+    banners: list[BannerDefinition] = Field(default_factory=list, max_length=2000)
 
     @model_validator(mode="after")
     def _check_unique_banner_ids(self) -> BannersConfig:
@@ -614,6 +647,189 @@ class ApiProfileConfig(ConfigMetadataBase):
         return cleaned
 
 
+class CodexItemMeta(BaseModel):
+    """图鉴百科单条扩展档案（属性、身份、定位、阵营、获取方式、推荐专武与简评）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_id: str = Field(min_length=1, max_length=128)
+    identity: str = Field(default="", max_length=64)
+    element: str = Field(default="", max_length=32)
+    combat_role: str = Field(default="", max_length=64)
+    faction: str = Field(default="", max_length=64)
+    obtain_hint: str = Field(default="", max_length=128)
+    signature_motive_id: str | None = Field(default=None, max_length=128)
+    summary: str = Field(default="", max_length=512)
+
+    @field_validator("item_id")
+    @classmethod
+    def _clean_item_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("codex_meta item_id 不能为空。")
+        return cleaned
+
+    @field_validator("signature_motive_id")
+    @classmethod
+    def _clean_sig_motive(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class CodexMetaConfig(ConfigMetadataBase):
+    """configs/codex_meta.json 角色与动机图鉴扩展百科配置。"""
+
+    entries: list[CodexItemMeta] = Field(default_factory=list, max_length=5000)
+    _id_index: dict[str, CodexItemMeta] = PrivateAttr(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_unique_ids(self) -> CodexMetaConfig:
+        id_index: dict[str, CodexItemMeta] = {}
+        for entry in self.entries:
+            if entry.item_id in id_index:
+                raise ValueError(f"codex_meta.json 存在重复的 item_id：'{entry.item_id}'")
+            id_index[entry.item_id] = entry
+        self._id_index = id_index
+        return self
+
+    def by_id(self) -> dict[str, CodexItemMeta]:
+        return dict(self._id_index)
+
+
+class StaminaPoolRule(BaseModel):
+    """单个体力池配置（如活力 240/6min、闲暇时间 300/24min）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pool_key: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    display_name: str = Field(min_length=1, max_length=64)
+    max_value: int = Field(ge=1, le=9999)
+    regen_minutes: int = Field(ge=1, le=1440)
+    stage_cost: int = Field(default=30, ge=1, le=999)
+    refill_item_name: str = Field(default="稳定剂", min_length=1, max_length=64)
+    refill_item_amount: int = Field(default=60, ge=1, le=999)
+    description: str = Field(default="", max_length=256)
+
+    @field_validator("pool_key", "display_name", "refill_item_name")
+    @classmethod
+    def _clean_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("体力池 pool_key、display_name 与 refill_item_name 不能为空。")
+        return cleaned
+
+
+class ServerResetRules(BaseModel):
+    """服务器每日与每周重置规则（按账号 server_timezone 计算，不受本机时区影响）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    daily_reset_hour: int = Field(default=4, ge=0, le=23)
+    daily_reset_minute: int = Field(default=0, ge=0, le=59)
+    weekly_reset_weekday: int = Field(default=0, ge=0, le=6)  # 0=周一 .. 6=周日
+
+
+class DefaultChecklistTask(BaseModel):
+    """内置默认日常或周常清账清单条目。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_key: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9_]+$")
+    title: str = Field(min_length=1, max_length=128)
+    category: ChecklistCategory
+    description: str = Field(default="", max_length=256)
+
+    @field_validator("task_key", "title")
+    @classmethod
+    def _clean_non_empty(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("默认清单条目 task_key 与 title 不能为空。")
+        return cleaned
+
+    @field_validator("task_key")
+    @classmethod
+    def _forbid_custom_prefix(cls, value: str) -> str:
+        if value.startswith("custom_"):
+            raise ValueError("默认清单条目 task_key 不可使用保留前缀 'custom_'。")
+        return value
+
+
+class ScheduleConfig(ConfigMetadataBase):
+    """configs/schedule.json 双体力池规则、重置时刻与默认日常/周常清账清单配置。"""
+
+    stamina_pools: list[StaminaPoolRule] = Field(min_length=1, max_length=16)
+    reset_rules: ServerResetRules = Field(default_factory=ServerResetRules)
+    default_tasks: list[DefaultChecklistTask] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def _check_unique_keys(self) -> ScheduleConfig:
+        seen_pools: set[str] = set()
+        for pool in self.stamina_pools:
+            if pool.pool_key in seen_pools:
+                raise ValueError(f"schedule.json 存在重复的体力池 pool_key：'{pool.pool_key}'")
+            seen_pools.add(pool.pool_key)
+        seen_tasks: set[str] = set()
+        for task in self.default_tasks:
+            if task.task_key in seen_tasks:
+                raise ValueError(f"schedule.json 存在重复的默认任务 task_key：'{task.task_key}'")
+            seen_tasks.add(task.task_key)
+        return self
+
+
+def _default_codex_meta_config() -> CodexMetaConfig:
+    raw: dict[str, Any] = {
+        "schema_version": "1.0",
+        "data_status": "preview",
+        "source": "内置最小图鉴兜底配置",
+        "verified_at": None,
+        "entries": [],
+    }
+    raw["content_hash"] = compute_config_content_hash(raw)
+    return CodexMetaConfig.model_validate(raw)
+
+
+def _default_schedule_config() -> ScheduleConfig:
+    raw: dict[str, Any] = {
+        "schema_version": "1.0",
+        "data_status": "preview",
+        "source": "内置双体力与日程兜底配置",
+        "verified_at": None,
+        "stamina_pools": [
+            {
+                "pool_key": "vitality",
+                "display_name": "活力",
+                "max_value": 240,
+                "regen_minutes": 6,
+                "stage_cost": 30,
+                "refill_item_name": "稳定剂",
+                "refill_item_amount": 60,
+                "description": "战斗与养成素材体力（每 6 分钟回复 1 点，满 240 停止恢复）",
+            },
+            {
+                "pool_key": "free_time",
+                "display_name": "闲暇时间",
+                "max_value": 300,
+                "regen_minutes": 24,
+                "stage_cost": 30,
+                "refill_item_name": "行程表",
+                "refill_item_amount": 60,
+                "description": "城中事务与休闲玩法体力（每 24 分钟回复 1 点，满 300 停止恢复）",
+            },
+        ],
+        "reset_rules": {
+            "daily_reset_hour": 4,
+            "daily_reset_minute": 0,
+            "weekly_reset_weekday": 0,
+        },
+        "default_tasks": [],
+    }
+    raw["content_hash"] = compute_config_content_hash(raw)
+    return ScheduleConfig.model_validate(raw)
+
+
 @dataclass(frozen=True, slots=True)
 class ConfigBundle:
     """经过 Schema 与交叉引用全量校验后的配置快照。"""
@@ -623,6 +839,8 @@ class ConfigBundle:
     banners: BannersConfig
     api_profile: ApiProfileConfig
     rules_hash: str
+    codex_meta: CodexMetaConfig = field(default_factory=_default_codex_meta_config)
+    schedule: ScheduleConfig = field(default_factory=_default_schedule_config)
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
     @property
@@ -630,7 +848,14 @@ class ConfigBundle:
         """若任一核心配置为 preview 状态，UI 必须显式展示「预览/待验证」标识。"""
         return any(
             cfg.data_status == "preview"
-            for cfg in (self.rules, self.items, self.banners, self.api_profile)
+            for cfg in (
+                self.rules,
+                self.items,
+                self.banners,
+                self.api_profile,
+                self.codex_meta,
+                self.schedule,
+            )
         )
 
 
@@ -646,16 +871,21 @@ class CommunityPackImportResult:
 
 def _read_json_file(path: Path, filename: str) -> dict[str, Any]:
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_COMMUNITY_SINGLE_FILE_BYTES + 1)
     except OSError as exc:
         raise ConfigValidationError(f"无法读取配置文件 '{filename}'：{exc}") from exc
 
-    try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    if len(raw_bytes) > MAX_COMMUNITY_SINGLE_FILE_BYTES:
         raise ConfigValidationError(
-            f"配置文件 '{filename}' 不是合法 JSON（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}"
-        ) from exc
+            f"配置文件 '{filename}' 体积超过安全上限（> {MAX_COMMUNITY_SINGLE_FILE_BYTES} 字节）。"
+        )
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        parsed = json.loads(raw_text)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigValidationError(f"配置文件 '{filename}' 不是合法 UTF-8 JSON：{exc}") from exc
 
     if not isinstance(parsed, dict):
         raise ConfigValidationError(f"配置文件 '{filename}' 根节点必须为 JSON 对象。")
@@ -689,6 +919,7 @@ def _validate_cross_references(
     items: ItemsConfig,
     banners: BannersConfig,
     icon_registry: IconRegistry,
+    codex_meta: CodexMetaConfig | None = None,
 ) -> list[str]:
     """执行跨文件引用一致性校验（P2-SEC-01），缺图标与同池时间重叠降级为 warning。"""
     item_map = items.by_id()
@@ -742,6 +973,23 @@ def _validate_cross_references(
                     f"up_4star_ids 引用了类型不匹配的物品 '{item_id}'（{item_def.item_type}）。"
                 )
 
+    if codex_meta is not None:
+        for meta in codex_meta.entries:
+            if meta.item_id not in item_map:
+                errors.append(f"codex_meta.json 引用了不存在的物品 ID：'{meta.item_id}'")
+            if meta.signature_motive_id is not None:
+                sig_item = item_map.get(meta.signature_motive_id)
+                if sig_item is None:
+                    errors.append(
+                        f"codex_meta.json '{meta.item_id}' 的推荐专武 "
+                        f"'{meta.signature_motive_id}' 在 items.json 中不存在。"
+                    )
+                elif sig_item.item_type != "motive":
+                    errors.append(
+                        f"codex_meta.json '{meta.item_id}' 的推荐专武 "
+                        f"'{meta.signature_motive_id}' 类型为 '{sig_item.item_type}'，非 motive。"
+                    )
+
     if errors:
         raise ConfigValidationError("配置交叉引用校验失败：\n  - " + "\n  - ".join(errors))
 
@@ -756,8 +1004,22 @@ def _validate_cross_references(
                     f"'{prev_b.banner_id}' 与 '{curr_b.banner_id}'。"
                 )
 
+    # 一次性枚举图标目录集合替代 94 次逐项重解析点扫描，大幅缩减冷启动文件系统调用
+    available_icons: set[str] = set()
+    for base_dir in (
+        icon_registry._paths.override_icons_dir,
+        icon_registry._paths.bundled_icons_dir,
+    ):
+        if base_dir.is_dir():
+            try:
+                for p in base_dir.iterdir():
+                    if not is_link_or_junction(p) and p.is_file():
+                        available_icons.add(p.name)
+            except OSError:
+                continue
+
     for item in items.items:
-        if item.icon_id and icon_registry.resolve_icon_path(item.icon_id) is None:
+        if item.icon_id and item.icon_id not in available_icons:
             warnings_list.append(
                 f"物品 '{item.item_id}' ({item.name}) 的图标 '{item.icon_id}' 缺失，"
                 "已自动降级为内置占位图。"
@@ -780,6 +1042,21 @@ def _resolve_config_source(
     if not bundled.is_file():
         raise ConfigValidationError(f"缺少必需的内置配置文件：{filename}")
     return bundled
+
+
+def _resolve_optional_config_source(
+    filename: str,
+    bundled_dir: Path,
+    override_dir: Path | None,
+    *,
+    allow_override: bool,
+) -> Path | None:
+    if allow_override and override_dir is not None and override_dir.exists():
+        candidate = ensure_within_root(override_dir, filename)
+        if candidate.is_file():
+            return candidate
+    bundled = ensure_within_root(bundled_dir, filename)
+    return bundled if bundled.is_file() else None
 
 
 def load_config_bundle(
@@ -813,6 +1090,12 @@ def load_config_bundle(
     api_profile_path = _resolve_config_source(
         "api_profile.json", paths.bundled_configs_dir, None, allow_override=False
     )
+    codex_meta_path = _resolve_optional_config_source(
+        "codex_meta.json", paths.bundled_configs_dir, effective_cfg_override, allow_override=True
+    )
+    schedule_path = _resolve_optional_config_source(
+        "schedule.json", paths.bundled_configs_dir, effective_cfg_override, allow_override=True
+    )
 
     rules_raw = _read_json_file(rules_path, "rules.json")
     items_raw = _read_json_file(items_path, "items.json")
@@ -831,6 +1114,24 @@ def load_config_bundle(
     api_profile = _parse_config_model(
         api_raw, ApiProfileConfig, "api_profile.json", verify_content_hash=verify_content_hash
     )
+    if codex_meta_path is not None:
+        codex_meta = _parse_config_model(
+            _read_json_file(codex_meta_path, "codex_meta.json"),
+            CodexMetaConfig,
+            "codex_meta.json",
+            verify_content_hash=verify_content_hash,
+        )
+    else:
+        codex_meta = _default_codex_meta_config()
+    if schedule_path is not None:
+        schedule = _parse_config_model(
+            _read_json_file(schedule_path, "schedule.json"),
+            ScheduleConfig,
+            "schedule.json",
+            verify_content_hash=verify_content_hash,
+        )
+    else:
+        schedule = _default_schedule_config()
 
     temp_paths = AppPaths(
         project_root=paths.project_root,
@@ -845,14 +1146,18 @@ def load_config_bundle(
         temp_dir=paths.temp_dir,
     )
     icon_registry = IconRegistry(temp_paths)
-    warnings_list = _validate_cross_references(rules, items, banners, icon_registry)
+    warnings_list = _validate_cross_references(rules, items, banners, icon_registry, codex_meta)
 
     return ConfigBundle(
         rules=rules,
         items=items,
         banners=banners,
         api_profile=api_profile,
-        rules_hash=compute_config_content_hash(rules_raw),
+        rules_hash=(
+            rules.content_hash if verify_content_hash else compute_config_content_hash(rules_raw)
+        ),
+        codex_meta=codex_meta,
+        schedule=schedule,
         warnings=tuple(warnings_list),
     )
 
@@ -920,7 +1225,7 @@ def _normalize_and_classify_zip_entry(raw_name: str) -> tuple[str, Literal["json
 
     raise CommunityPackSecurityError(
         f"条目 '{raw_name}' 不在社区数据包白名单范围内"
-        "（仅允许 rules/banners/items JSON 与 icons 图像）。"
+        "（仅允许 rules/banners/items/codex_meta/schedule JSON 与 icons 图像）。"
     )
 
 
@@ -1155,15 +1460,15 @@ def import_community_pack(
                 raise CommunityPackSecurityError(f"图标 '{orig_name}' 安全校验失败：{exc}") from exc
             applied_icons.append(icon_path.name)
 
-        applied_jsons: list[str] = []
-        for json_path in extracted_jsons:
+        applied_jsons: list[str] = [p.name for p in extracted_jsons]
+        # 对 staging_configs 内全部生效 JSON（含预拷贝旧覆盖文件）统一执行 verified 拦截
+        for json_path in sorted(staging_configs.glob("*.json")):
             raw_obj = _read_json_file(json_path, json_path.name)
             if raw_obj.get("data_status") == "verified":
                 raise CommunityPackSecurityError(
                     f"安全红线拦截：社区数据包中的 '{json_path.name}' "
                     "不可声明 data_status='verified'（未核验社区包仅允许 'preview' 状态）。"
                 )
-            applied_jsons.append(json_path.name)
 
         # 阶段 3：合并后执行完整 Schema + 交叉引用 + content_hash 校验
         validated_bundle = load_config_bundle(

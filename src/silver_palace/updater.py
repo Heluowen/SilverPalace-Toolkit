@@ -659,12 +659,17 @@ $src = $env:SP_UPDATE_SRC
 $dst = $env:SP_UPDATE_DST
 $exeName = $env:SP_UPDATE_EXE_NAME
 $waitPidRaw = $env:SP_UPDATE_WAIT_PID
+$robocopyExe = $env:SP_UPDATE_ROBOCOPY
+if ([string]::IsNullOrWhiteSpace($robocopyExe)) {
+    $robocopyExe = Join-Path $env:SystemRoot 'System32\robocopy.exe'
+}
 
 if (
     [string]::IsNullOrWhiteSpace($stage) -or
     [string]::IsNullOrWhiteSpace($src) -or
     [string]::IsNullOrWhiteSpace($dst) -or
-    [string]::IsNullOrWhiteSpace($exeName)
+    [string]::IsNullOrWhiteSpace($exeName) -or
+    (-not (Test-Path -LiteralPath $robocopyExe -PathType Leaf))
 ) {
     exit 2
 }
@@ -692,17 +697,17 @@ if (-not (Test-Path -LiteralPath $srcApp -PathType Container)) {
 
 # 替换前先热备现有 app/，若 robocopy 失败则完整回滚，避免留下新旧混杂 DLL
 if (Test-Path -LiteralPath $dstApp -PathType Container) {
-    & robocopy.exe $dstApp $rollbackApp /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+    & $robocopyExe $dstApp $rollbackApp /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) {
         exit 5
     }
 }
 
-& robocopy.exe $srcApp $dstApp /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+& $robocopyExe $srcApp $dstApp /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) {
     if (Test-Path -LiteralPath $rollbackApp -PathType Container) {
         $rbArgs = @($rollbackApp, $dstApp, '/MIR', '/R:5', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS')
-        & robocopy.exe @rbArgs /NC /NS /NP | Out-Null
+        & $robocopyExe @rbArgs /NC /NS /NP | Out-Null
     }
     exit 6
 }
@@ -710,7 +715,19 @@ if ($LASTEXITCODE -ge 8) {
 $srcLauncher = Join-Path $src $exeName
 $dstLauncher = Join-Path $dst $exeName
 if (Test-Path -LiteralPath $srcLauncher -PathType Leaf) {
-    Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
+    $copied = $false
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            Copy-Item -LiteralPath $srcLauncher -Destination $dstLauncher -Force
+            $copied = $true
+            break
+        } catch {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if (-not $copied) {
+        exit 7
+    }
 }
 
 if (Test-Path -LiteralPath $dstLauncher -PathType Leaf) {
@@ -724,15 +741,25 @@ if ($PSCommandPath) {
 """.lstrip()
 
 
+_PLATFORM_ASSET_SUFFIX_RE = re.compile(
+    r"(?:-(?:win64|win32|x64|arm64))?(?:-(?:Setup|portable))?$",
+    re.IGNORECASE,
+)
+
+
 def _extract_asset_semver(filename: str) -> str | None:
-    """从更新包文件名提取语义化版本号（如 SilverPalace-Toolkit-v1.0.6-win64-Setup.exe）。"""
-    m = _ASSET_VERSION_RE.search(filename)
+    """从更新包文件名提取完整语义化版本号（保留预发布标签，剥离扩展名与平台/安装包后缀）。"""
+    stem = re.sub(r"\.(?:exe|zip|msi|7z|tar\.gz)$", "", filename, flags=re.IGNORECASE)
+    m = _ASSET_VERSION_RE.search(stem)
     if not m:
         return None
     raw = m.group(1)
-    # 剥离尾部如 -win64-Setup 等非预发布构建后缀，仅保留核心主次修版本（及标准 prerelease）
-    core_m = re.match(r"^(\d+\.\d+\.\d+)", raw)
-    return core_m.group(1) if core_m else None
+    stripped = _PLATFORM_ASSET_SUFFIX_RE.sub("", raw).rstrip(".-")
+    try:
+        parse_semver(stripped)
+        return stripped
+    except ValueError:
+        return None
 
 
 def download_and_verify_release_asset(
@@ -1062,6 +1089,7 @@ def stage_portable_zip_update(
         swap_env["SP_UPDATE_DST"] = str(safe_install)
         swap_env["SP_UPDATE_EXE_NAME"] = f"{APP_NAME}.exe"
         swap_env["SP_UPDATE_WAIT_PID"] = str(os.getpid())
+        swap_env["SP_UPDATE_ROBOCOPY"] = str(sys32 / "robocopy.exe")
         subprocess.Popen(  # noqa: S603
             [
                 ps_bin,

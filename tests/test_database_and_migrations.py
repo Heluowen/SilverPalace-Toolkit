@@ -67,22 +67,24 @@ def test_empty_db_init_and_idempotent_reopen(tmp_path: Path) -> None:
         status = db.get_pragma_status()
         assert status["foreign_keys"] is True
         assert status["journal_mode"] == "wal"
-        assert status["user_version"] == 1
+        assert status["user_version"] == 2
         assert status["integrity_ok"] is True
-        assert db.migration_result.applied_versions == (1,)
+        assert db.migration_result.applied_versions == (1, 2)
 
     # 重复启动幂等，无多余迁移或备份
     with Database(db_path, backups_dir=backups_dir) as db2:
         assert db2.migration_result.applied_versions == ()
         assert db2.migration_result.pre_migration_backup is None
-        assert db2.get_pragma_status()["user_version"] == 1
+        assert db2.get_pragma_status()["user_version"] == 2
 
 
 def test_schema_migration_v1_to_v2_and_failure_rollback(tmp_path: Path) -> None:
     db_path = tmp_path / "migrate.db"
     backups_dir = tmp_path / "backups"
 
-    with Database(db_path, backups_dir=backups_dir) as db:
+    # 先以 v1 旧版模式建库并写入数据，真实模拟 v1.0.x 老用户升级路径
+    with Database(db_path, backups_dir=backups_dir, target_version=1) as db:
+        assert db.get_pragma_status()["user_version"] == 1
         acct = db.create_or_get_account("10001", nickname="初始侦探")
         assert acct.id is not None
         db.insert_records(acct.id, [_make_record(remote_id="1")])
@@ -92,8 +94,9 @@ def test_schema_migration_v1_to_v2_and_failure_rollback(tmp_path: Path) -> None:
         conn.execute("CREATE TABLE should_rollback_table (id INTEGER PRIMARY KEY)")
         raise RuntimeError("模拟 v2 迁移中途失败")
 
+    v1_only_migrations = tuple(m for m in DEFAULT_MIGRATIONS if m.version == 1)
     broken_migrations = (
-        *DEFAULT_MIGRATIONS,
+        *v1_only_migrations,
         MigrationStep(version=2, name="broken_v2", hook=_broken_hook),
     )
     with pytest.raises(DatabaseMigrationError, match="失败并已回滚"):
@@ -102,7 +105,7 @@ def test_schema_migration_v1_to_v2_and_failure_rollback(tmp_path: Path) -> None:
     # 校验迁移前热备份已生成，且主库仍为 v1、原数据完好、回滚表不存在
     pre_backups = list(backups_dir.glob("pre_migrate_v1_to_v2_*.db"))
     assert len(pre_backups) == 1
-    with Database(db_path, backups_dir=backups_dir) as db_after_fail:
+    with Database(db_path, backups_dir=backups_dir, target_version=1) as db_after_fail:
         assert db_after_fail.get_pragma_status()["user_version"] == 1
         acct_back = db_after_fail.get_account_by_uid("10001")
         assert acct_back is not None and acct_back.id is not None
@@ -120,28 +123,34 @@ def test_schema_migration_v1_to_v2_and_failure_rollback(tmp_path: Path) -> None:
             check_conn.close()
         assert "should_rollback_table" not in tables
 
-    # 2. 正常模拟 v1 -> v2 成功升级
-    good_v2_migrations = (
-        *DEFAULT_MIGRATIONS,
-        MigrationStep(
-            version=2,
-            name="add_v2_demo_table",
-            statements=("CREATE TABLE v2_feature_probe (id INTEGER PRIMARY KEY, label TEXT)",),
-        ),
-    )
-    with Database(
-        db_path, backups_dir=backups_dir, target_version=2, migrations=good_v2_migrations
-    ) as db_v2:
+    # 2. 使用正式内置迁移将真实 v1 老库无损升级至 v2
+    with Database(db_path, backups_dir=backups_dir) as db_v2:
         assert db_v2.get_pragma_status()["user_version"] == 2
         assert db_v2.migration_result.applied_versions == (2,)
         assert db_v2.migration_result.pre_migration_backup is not None
         assert db_v2.migration_result.pre_migration_backup.is_file()
+        acct_v2 = db_v2.get_account_by_uid("10001")
+        assert acct_v2 is not None and acct_v2.id is not None
+        assert len(db_v2.list_records(acct_v2.id)) == 1
+        assert db_v2.list_roster_overrides(acct_v2.id) == []
+        assert db_v2.list_stamina_states(acct_v2.id) == {}
+        assert db_v2.list_checklist_items(acct_v2.id) == []
 
     # 3. 用只支持 v1 的旧版软件打开 v2 库 -> 抛出 FutureSchemaVersionError 拒绝写入
     with pytest.raises(FutureSchemaVersionError) as exc_info:
         Database(db_path, backups_dir=backups_dir, target_version=1)
     assert exc_info.value.found_version == 2
     assert exc_info.value.supported_version == 1
+
+    # 4. 模拟 v2 -> v3 迁移失败亦自动回滚，主库维持 v2 完好
+    broken_v3 = (
+        *DEFAULT_MIGRATIONS,
+        MigrationStep(version=3, name="broken_v3", hook=_broken_hook),
+    )
+    with pytest.raises(DatabaseMigrationError, match="失败并已回滚"):
+        Database(db_path, backups_dir=backups_dir, target_version=3, migrations=broken_v3)
+    with Database(db_path, backups_dir=backups_dir) as db_still_v2:
+        assert db_still_v2.get_pragma_status()["user_version"] == 2
 
 
 # ---------------------------------------------------------------------------

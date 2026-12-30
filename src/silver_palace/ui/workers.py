@@ -78,6 +78,10 @@ class ProxyStopWorker(QThread):
         self._session = session
         self.diagnostics: ProxySessionDiagnostics | None = None
 
+    def requestInterruption(self) -> None:  # noqa: N802
+        self._session.cancel_pending_fetches()
+        super().requestInterruption()
+
     def run(self) -> None:
         try:
             wait_fetches = not self.isInterruptionRequested()

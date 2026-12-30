@@ -5,9 +5,12 @@ from __future__ import annotations
 import math
 import os
 import re
+import sys
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Final
 
@@ -17,8 +20,8 @@ from silver_palace import APP_NAME, __version__
 from silver_palace.config_loader import ConfigBundle
 from silver_palace.gacha.luck_engine import LuckReport
 from silver_palace.gacha.stats import AccountGachaSummary, GoldPullEvent, effective_gold_cost
-from silver_palace.models.schema import ALL_POOL_TYPES, Account
-from silver_palace.paths import AppPaths, reject_unsafe_path
+from silver_palace.models.schema import ALL_POOL_TYPES, Account, mask_uid
+from silver_palace.paths import AppPaths, get_windows_system32_dir, reject_unsafe_path
 from silver_palace.sharing.item_icons import (
     IconRegistry,
     IconSecurityError,
@@ -99,11 +102,10 @@ class _SpotlightGold:
 
 
 def _discover_font_candidates(*, bold: bool) -> list[Path]:
-    """按平台构建中文字体多级回退链（零硬编码盘符路径）。"""
+    """按平台构建中文字体多级回退链（Windows 通过 GetSystemDirectoryW 定位，零环境变量依赖）。"""
     candidates: list[Path] = []
-    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
-    if windir:
-        fonts_dir = Path(windir) / "Fonts"
+    if sys.platform == "win32":
+        fonts_dir = get_windows_system32_dir().parent / "Fonts"
         names = (
             ["msyhbd.ttc", "msyh.ttc", "simhei.ttf", "simsun.ttc"]
             if bold
@@ -124,14 +126,23 @@ def _discover_font_candidates(*, bold: bool) -> list[Path]:
     return candidates
 
 
-def load_cjk_font(size: int, *, bold: bool = False) -> FontType:
-    """加载支持中文的 TrueType/TTC 字体，若系统缺失则优雅降级为 Pillow 默认字体。"""
+@lru_cache(maxsize=4)
+def _resolve_cjk_font_path(bold: bool) -> str | None:
     for candidate in _discover_font_candidates(bold=bold):
         if candidate.is_file():
-            try:
-                return ImageFont.truetype(str(candidate), size=size)
-            except OSError:
-                continue
+            return str(candidate)
+    return None
+
+
+@lru_cache(maxsize=64)
+def load_cjk_font(size: int, *, bold: bool = False) -> FontType:
+    """加载支持中文的 TrueType/TTC 字体（进程内 LRU 缓存，消除单次渲染 17 次重复读盘）。"""
+    font_path = _resolve_cjk_font_path(bold)
+    if font_path is not None:
+        try:
+            return ImageFont.truetype(font_path, size=size)
+        except OSError:
+            pass
     return ImageFont.load_default()
 
 
@@ -206,13 +217,19 @@ def truncate_text_to_width(
 
 
 def _sanitize_dossier_nickname(account: Account, *, hide_uid: bool) -> str:
-    """隐藏 UID 模式下同步清洗含明文/掩码 UID 的默认昵称（M17）。"""
+    """隐藏 UID 模式下同步清洗含明文或任意长度星号掩码 UID 的昵称（M17）。"""
     display_nick = account.nickname.strip()
     if hide_uid:
-        masked_uid_hint = f"{account.uid[:2]}***{account.uid[-2:]}" if len(account.uid) > 4 else ""
+        masked_std = mask_uid(account.uid)
+        masked_re = (
+            re.compile(rf"{re.escape(account.uid[:2])}\*+{re.escape(account.uid[-2:])}")
+            if len(account.uid) > 4
+            else None
+        )
         if (
             account.uid in display_nick
-            or (masked_uid_hint and masked_uid_hint in display_nick)
+            or (masked_std and masked_std in display_nick)
+            or (masked_re is not None and masked_re.search(display_nick) is not None)
             or _AUTO_MASKED_NICK_RE.match(display_nick)
         ):
             return "白银侦探"
@@ -247,12 +264,18 @@ def save_clean_png(image: Image.Image, output_path: Path) -> Path:
     clean_copy.paste(rgb_img)
 
     empty_pnginfo = PngImagePlugin.PngInfo()
-    clean_copy.save(
-        safe_out,
-        format="PNG",
-        pnginfo=empty_pnginfo,
-        optimize=True,
-    )
+    tmp_out = safe_out.parent / f".{safe_out.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        clean_copy.save(
+            tmp_out,
+            format="PNG",
+            pnginfo=empty_pnginfo,
+            optimize=True,
+        )
+        os.replace(tmp_out, safe_out)
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        raise
     return safe_out
 
 
@@ -812,7 +835,7 @@ def render_gacha_dossier(
         (f"{summary.total_pulls:,}", "累计抽数", ACCENT_BLUE),
         (f"{summary.total_5star}", "五星总数", CHAMPAGNE_GOLD),
         (avg_disp, avg_kpi_label, EMERALD_COLOR),
-        (f"{summary.estimated_currency_spent:,}", "晶体消耗", SILVER_TEXT),
+        (f"{summary.estimated_currency_spent:,}", f"{summary.currency_name}消耗", SILVER_TEXT),
     )
     pill_w = 166 * s
     for idx, (pval, plabel, pcolor) in enumerate(kpi_pills):
@@ -874,7 +897,13 @@ def render_gacha_dossier(
     for idx, pool_type in enumerate(ALL_POOL_TYPES):
         ps = summary.pools[pool_type]
         py = y + 66 * s + idx * 57 * s
-        _draw_text(draw, (right_x + 24 * s, py), ps.display_name, fill=SILVER_TEXT, font=f_body_b)
+        _draw_text(
+            draw,
+            (right_x + 24 * s, py),
+            truncate_text_to_width(draw, ps.display_name, f_body_b, 102 * s),
+            fill=SILVER_TEXT,
+            font=f_body_b,
+        )
         if (
             ps.hard_pity_resets_on == "rate_up_5star"
             and ps.rate_up_5star_count > 0
@@ -889,7 +918,7 @@ def render_gacha_dossier(
         _draw_text(
             draw,
             (right_x + 132 * s, py + 2 * s),
-            pool_meta,
+            truncate_text_to_width(draw, pool_meta, f_small, right_w - 236 * s),
             fill=MUTED_TEXT,
             font=f_small,
         )
@@ -1078,9 +1107,11 @@ def render_gacha_dossier(
                     tag_suffix = " [常驻]"
                 else:
                     tag_suffix = ""
+                resolved_ev = bundle.items.resolve_item(item_id=ev.item_id, item_name=ev.item_name)
+                ev_disp_name = resolved_ev.name if resolved_ev is not None else ev.item_name
                 label_txt = truncate_text_to_width(
                     draw,
-                    f"{ev.item_name}{tag_suffix}  ·  {pool_name}",
+                    f"{ev_disp_name}{tag_suffix}  ·  {pool_name}",
                     f_tl_name,
                     286 * s,
                 )

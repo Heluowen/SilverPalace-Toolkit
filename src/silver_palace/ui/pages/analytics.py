@@ -53,7 +53,7 @@ class GachaAnalyticsInterface(QScrollArea):
             rule = self._state.bundle.rules.pools[pool_type]
             self.pool_pivot.addItem(
                 routeKey=pool_type,
-                text=rule.display_name,
+                text=rule.display_name.replace("&", "&&"),
                 onClick=lambda _checked=False, pt=pool_type: self.select_pool(pt),
             )
         self.pool_pivot.setCurrentItem(self._selected_pool)
@@ -150,9 +150,11 @@ class GachaAnalyticsInterface(QScrollArea):
         self.calc_btn = PrimaryPushButton("计算抽数规划")
         self.calc_btn.clicked.connect(self.recalculate_plan)
 
-        form_grid.addWidget(QLabel("现有反应釜晶体："), 0, 0)
+        self._currency_label = QLabel("现有反应釜晶体：")
+        self._tickets_label = QLabel("现有审视弹：")
+        form_grid.addWidget(self._currency_label, 0, 0)
         form_grid.addWidget(self.currency_spin, 0, 1)
-        form_grid.addWidget(QLabel("现有抽卡票券："), 0, 2)
+        form_grid.addWidget(self._tickets_label, 0, 2)
         form_grid.addWidget(self.tickets_spin, 0, 3)
         form_grid.addWidget(QLabel("目标五星数量："), 1, 0)
         form_grid.addWidget(self.target_spin, 1, 1)
@@ -173,7 +175,7 @@ class GachaAnalyticsInterface(QScrollArea):
         self._state.data_refreshed.connect(self._refresh_view)
         self._state.theme_changed.connect(self._apply_theme)
 
-        self._apply_theme()
+        self._apply_theme(refresh=False)
         enforce_plain_text_labels(self)
         self._refresh_view()
 
@@ -185,16 +187,20 @@ class GachaAnalyticsInterface(QScrollArea):
     def _on_toggle_planner(self) -> None:
         self._planner_body.setVisible(self.planner_toggle.isChecked())
 
-    def _apply_theme(self, *_: object) -> None:
+    def _apply_theme(self, *_: object, refresh: bool = True) -> None:
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self.pie_chart.set_palette(pal)
         self.hist_chart.set_palette(pal)
-        self._refresh_view()
+        if refresh:
+            self._refresh_view()
 
     def _refresh_view(self, *_: object) -> None:
         pal = self._state.palette
-        self.currency_spin.setSingleStep(self._state.bundle.rules.currency.per_pull)
+        currency = self._state.bundle.rules.currency
+        self.currency_spin.setSingleStep(currency.per_pull)
+        self._currency_label.setText(f"现有{currency.name}：")
+        self._tickets_label.setText(f"现有{currency.ticket_name_for(self._selected_pool)}：")
         stats = self._state.current_summary.pools[self._selected_pool]
 
         self._pool_card.update_stats(stats, pal)
@@ -265,12 +271,26 @@ class GachaAnalyticsInterface(QScrollArea):
             guaranteed_up_next=self.guaranteed_chk.isChecked(),
             already_pulled=stats.total_pulls,
         )
+        ticket_name = self._state.bundle.rules.currency.ticket_name_for(self._selected_pool)
+        if plan.remaining_pool_cap == 0:
+            self.plan_result_label.setText(
+                f"【{plan.display_name}】该池已达抽数上限（剩余 0 抽），无法继续抽取 · "
+                f"达成概率 {plan.hit_probability * 100:.2f}%"
+            )
+            return
+        cap_note = ""
+        if (
+            plan.remaining_pool_cap is not None
+            and plan.remaining_pool_cap < plan.worst_case_pulls_needed
+        ):
+            cap_note = f" · 注意：该池剩余上限仅 {plan.remaining_pool_cap} 抽（不足以吃满保底）"
         self.plan_result_label.setText(
             f"【{plan.display_name}】已垫 {plan.current_pity} 抽 · "
-            f"现有 {plan.total_available_pulls} 抽 · "
+            f"现有 {plan.total_available_pulls} 抽"
+            f"（含 {plan.available_tickets} 枚{ticket_name}） · "
             f"保底最多需 {plan.worst_case_pulls_needed} 抽"
             f"（还差 {plan.pulls_shortfall_worst_case} 抽 / "
             f"{plan.currency_shortfall_worst_case:,} {plan.currency_name}） · "
             f"预计约 {plan.expected_pulls_needed:.1f} 抽 · "
-            f"达成概率 {plan.hit_probability * 100:.2f}%"
+            f"达成概率 {plan.hit_probability * 100:.2f}%{cap_note}"
         )

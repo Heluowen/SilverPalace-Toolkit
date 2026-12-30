@@ -40,6 +40,7 @@ from silver_palace.config_loader import (
     import_community_pack,
 )
 from silver_palace.models.database import BackupValidationError, DatabaseError
+from silver_palace.models.migrations import DatabaseMigrationError
 from silver_palace.models.schema import ALL_POOL_TYPES, RegionType
 from silver_palace.paths import PathSecurityError
 from silver_palace.ui.safe_text import SafeInfoBar as InfoBar
@@ -57,6 +58,7 @@ from silver_palace.ui.workers import (
     safe_shutdown_qthread,
 )
 from silver_palace.updater import (
+    DEFAULT_TRUST_POLICY,
     GITHUB_REPO_URL,
     UpdateApplyResult,
     UpdateCheckResult,
@@ -409,6 +411,18 @@ class SettingsInterface(QScrollArea):
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return
+        if not ask_plain_question(
+            self,
+            "确认删除当前账号",
+            (
+                f"确定要永久删除本地账号「{acct.nickname}」（UID {acct.uid} · "
+                f"{acct.region.upper()}）吗？\n\n"
+                "此操作将级联删除该账号的全部抽卡记录、撤销快照、图鉴补录与体力日程，"
+                "建议删除前先在下方点击「立即备份」。"
+            ),
+            default_yes=False,
+        ):
+            return
         try:
             self._state.db.delete_account(acct.id)
         except DatabaseError as exc:
@@ -419,8 +433,12 @@ class SettingsInterface(QScrollArea):
 
     def _refresh_rules_table(self) -> None:
         rules = self._state.bundle.rules
+        cur = rules.currency
         self.rules_meta_lbl.setText(
-            f"单抽消耗：{rules.currency.per_pull} {rules.currency.name}  ·  "
+            f"单抽消耗：{cur.per_pull} {cur.name}"
+            f"（限时角色：{cur.ticket_name_for('limited_drama')} / "
+            f"限时动机：{cur.ticket_name_for('limited_monologue')} / "
+            f"常驻：{cur.ticket_name_for('standard_drama')}）  ·  "
             "4★ 基础 6%（综合 13%，10 抽保底 / 20 抽必出 UP）  ·  角色池与武器池 4★/5★ 互不串池"
         )
         self.rules_table.setRowCount(len(ALL_POOL_TYPES))
@@ -442,13 +460,14 @@ class SettingsInterface(QScrollArea):
                 if r.max_pulls is not None
                 else ("跨期继承" if r.hard_pity_carries_over else "不继承")
             )
+            ticket_txt = cur.ticket_name_for(pt)
             cells = [
                 r.display_name,
                 f"{r.hard_pity} 抽",
                 reset_txt,
                 share_txt,
                 rate_txt,
-                limit_txt,
+                f"{ticket_txt} · {limit_txt}",
             ]
             for col_idx, txt in enumerate(cells):
                 self.rules_table.setItem(row_idx, col_idx, QTableWidgetItem(txt))
@@ -527,7 +546,7 @@ class SettingsInterface(QScrollArea):
             pre_snap = self._state.db.restore_database(
                 Path(file_path), pre_restore_backup_dir=self._state.paths.backups_dir
             )
-        except (BackupValidationError, DatabaseError) as exc:
+        except (BackupValidationError, DatabaseMigrationError, DatabaseError) as exc:
             InfoBar.error(title="安全恢复已拒绝", content=str(exc), parent=self, duration=5000)
             return
         self._state.refresh_accounts_and_data()
@@ -649,6 +668,17 @@ class SettingsInterface(QScrollArea):
                 "将下载官方安装包并执行独立签名（Ed25519）与 SHA-256 双重校验，"
                 "升级前会自动备份本地数据库。"
             )
+        elif DEFAULT_TRUST_POLICY.require_detached_signature:
+            InfoBar.error(
+                title="缺少独立签名文件",
+                content=(
+                    f"安全策略要求 {res.latest_version} 附带 SHA256SUMS.txt.sig 独立离线签名，"
+                    "当前 Release 尚未上传签名文件，已阻止自动升级。"
+                ),
+                parent=self,
+                duration=5500,
+            )
+            return
         else:
             mode_hint = (
                 "将下载安装包并通过 SHA-256 完整性校验，升级前会自动备份本地数据库。\n"

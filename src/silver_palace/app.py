@@ -69,9 +69,11 @@ def create_main_window(
     paths: AppPaths,
     theme_mode: str = "dark",
     scale_factor: float = 1.0,
+    ensure_dirs: bool = True,
 ) -> MainWindow:
     """构建完整就绪的 MainWindow 实例（供正式启动与 pytest-qt 无头冒烟共用）。"""
-    ensure_user_dirs(paths, apply_dacl=True)
+    if ensure_dirs:
+        ensure_user_dirs(paths, apply_dacl=True)
     restore_stale_proxy_if_needed(paths.data_dir)
     bundle = load_config_bundle(paths, verify_content_hash=True)
     db = Database(paths.db_path, backups_dir=paths.backups_dir)
@@ -131,6 +133,7 @@ def launch_desktop_app(
             paths=paths,
             theme_mode=bootstrap.theme,
             scale_factor=bootstrap.scale_factor,
+            ensure_dirs=False,
         )
     except FutureSchemaVersionError as exc:
         if smoke_test:
@@ -155,7 +158,7 @@ def launch_desktop_app(
         return 4
 
     if smoke_test:
-        # 冻结态 / CI 离线全流程冒烟：遍历 6 页、导入演示数据、模拟欧非与渲染长图后安全退出
+        # 冻结态 / CI 离线全流程冒烟：遍历 8 页、导入演示数据、模拟欧非与渲染长图后安全退出
         try:
             window.show()
             app.processEvents()

@@ -1,17 +1,18 @@
 {
   "schema_version": "1.0",
   "data_status": "preview",
-  "source": "《白银之城》公测实机破幕概率与保底规则核验（360 晶体/抽，限定池中途可歪常驻且不重置大保底）",
+  "source": "《白银之城》公测实机破幕概率与保底规则核验（160 晶体/抽，限定池中途可歪常驻且不重置大保底）",
   "verified_at": null,
-  "content_hash": "sha256:2db63195ccbe6f63f578b5b32264b2f05478f81525c08e78f35679af0df70781",
+  "content_hash": "sha256:0b9b8e47bb11ab12cdf720bdc2d6d85967eadff5d1815ce0ad6e2c610a8530d0",
   "currency": {
     "name": "反应釜晶体",
-    "per_pull": 360,
+    "per_pull": 160,
     "tickets": {
-      "limited_drama": "限定角色票",
-      "limited_monologue": "限定武器票",
-      "standard_drama": "常驻角色票",
-      "standard_monologue": "常驻武器票"
+      "limited_drama": "审视弹",
+      "limited_monologue": "解谜弹",
+      "standard_drama": "演绎弹",
+      "standard_monologue": "演绎弹",
+      "debut_drama": "演绎弹"
     }
   },
   "pools": {

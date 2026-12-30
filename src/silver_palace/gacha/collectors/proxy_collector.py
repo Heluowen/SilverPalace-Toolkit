@@ -33,7 +33,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 from cryptography import x509
@@ -42,6 +42,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from silver_palace.config_loader import ApiProfileConfig, ItemsConfig
+from silver_palace.gacha.collectors.cache_extractor import (
+    UrlSecurityError,
+    validate_authorized_url,
+)
 from silver_palace.models.schema import (
     GachaRecordInput,
     ItemType,
@@ -51,7 +55,11 @@ from silver_palace.models.schema import (
     local_time_to_utc_iso8601,
     redact_sensitive_text,
 )
-from silver_palace.paths import get_windows_system32_dir, reject_unsafe_path
+from silver_palace.paths import (
+    get_current_user_sid_string,
+    get_windows_system32_dir,
+    reject_unsafe_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -523,6 +531,7 @@ def fetch_all_pages_with_bearer_token(
     api_profile: ApiProfileConfig,
     transport: httpx.BaseTransport | None = None,
     upstream_proxy_url: str | None = None,
+    trust_env: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_progress: Callable[[str], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -534,8 +543,12 @@ def fetch_all_pages_with_bearer_token(
     if host.lower() not in allowed:
         raise ProxyCollectorError(f"安全红线拦截：拒绝向非白名单主机 '{host}' 发起记录拉取。")
 
-    clean_path = list_path if list_path.startswith("/") else f"/{list_path}"
-    base_url = f"https://{host}{clean_path}"
+    raw_list_path = list_path.strip()
+    candidate_url = urljoin(f"https://{host}/", raw_list_path or "/")
+    try:
+        base_url = validate_authorized_url(candidate_url, api_profile)
+    except UrlSecurityError as exc:
+        raise ProxyCollectorError(f"安全红线拦截：列表接口地址非法（{exc}）。") from exc
     max_pages = api_profile.pagination.max_pages
     max_records = api_profile.pagination.max_records
     max_bytes = api_profile.pagination.max_response_bytes
@@ -566,13 +579,13 @@ def fetch_all_pages_with_bearer_token(
     started_at = time.monotonic()
     total_timeout_s = max(10.0, float(api_profile.pagination.total_timeout_s))
 
-    # trust_env=False 强制绕过本机系统代理，防止自身请求回环打进本地监听端口；
-    # 若启动前用户原本启用了外部 HTTP 系统代理（如国际服 Clash/v2rayN），则显式链式转发至上游代理。
+    # 代理模式下 trust_env=False 防止自身请求回环打进本地监听端口；
+    # 手动链接 / 缓存直连模式传 trust_env=True 以兼容国际服 Clash/v2rayN 系统代理。
     effective_proxy = upstream_proxy_url if transport is None else None
     with httpx.Client(
         timeout=timeout,
         follow_redirects=False,
-        trust_env=False,
+        trust_env=trust_env if effective_proxy is None else False,
         proxy=effective_proxy,
         transport=transport,
     ) as client:
@@ -961,13 +974,16 @@ def _open_upstream_tcp(
         sock: socket.socket | None = None
         formatted_host = f"[{target_host}]" if ":" in target_host else target_host
         try:
-            sock = socket.create_connection((phost, pport), timeout=timeout)
-            sock.settimeout(timeout)
             connect_req = (
                 f"CONNECT {formatted_host}:{target_port} HTTP/1.1\r\n"
                 f"Host: {formatted_host}:{target_port}\r\n"
                 "Proxy-Connection: keep-alive\r\n\r\n"
             ).encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise OSError(f"上游目标主机名包含非 ASCII 字符：{exc}") from exc
+        try:
+            sock = socket.create_connection((phost, pport), timeout=timeout)
+            sock.settimeout(timeout)
             sock.sendall(connect_req)
             buf = b""
             while b"\r\n\r\n" not in buf:
@@ -1177,8 +1193,10 @@ def _lookup_loopback_peer_pid_win32(peer_port: int, server_port: int) -> int | N
     return None
 
 
-def _lookup_current_session_process_info_win32() -> dict[int, tuple[str | None, str]] | None:
-    """经 WTSEnumerateProcessesExW 枚举当前会话全部 PID -> (用户 SID, 进程名)（零 OpenProcess）。"""
+def _lookup_current_session_process_info_win32(
+    target_pid: int | None = None,
+) -> dict[int, tuple[str | None, str]] | None:
+    """经 WTSEnumerateProcessesExW 枚举当前会话进程 -> (SID, 进程名)，支持单 PID 惰性转换。"""
     if sys.platform != "win32":
         return None
 
@@ -1235,8 +1253,21 @@ def _lookup_current_session_process_info_win32() -> dict[int, tuple[str | None, 
         if not ok or not p_info.value:
             return None
         my_pid = os.getpid()
-        raw_items: list[tuple[int, int, str | None, str]] = []
+        raw_ptrs: list[tuple[int, int, int, str]] = []
         my_session_id: int | None = None
+        target_entry: tuple[int, int, int, str] | None = None
+
+        def _convert_sid(ptr: int) -> str | None:
+            if not ptr:
+                return None
+            sid_ptr = wintypes.LPWSTR()
+            if adv.ConvertSidToStringSidW(ptr, ctypes.byref(sid_ptr)):
+                try:
+                    return str(sid_ptr.value) if sid_ptr.value else None
+                finally:
+                    kernel32.LocalFree(sid_ptr)
+            return None
+
         try:
             arr = ctypes.cast(p_info, ctypes.POINTER(_WtsProcessInfoExW))
             for idx in range(int(p_cnt.value)):
@@ -1244,25 +1275,30 @@ def _lookup_current_session_process_info_win32() -> dict[int, tuple[str | None, 
                 pid = int(item.ProcessId)
                 sess_id = int(item.SessionId)
                 proc_name = str(item.pProcessName or "")
-                sid_str: str | None = None
-                if item.pUserSid:
-                    sid_ptr = wintypes.LPWSTR()
-                    if adv.ConvertSidToStringSidW(item.pUserSid, ctypes.byref(sid_ptr)):
-                        try:
-                            sid_str = str(sid_ptr.value) if sid_ptr.value else None
-                        finally:
-                            kernel32.LocalFree(sid_ptr)
+                sid_addr = int(item.pUserSid or 0)
                 if pid == my_pid:
                     my_session_id = sess_id
-                raw_items.append((pid, sess_id, sid_str, proc_name))
+                rec = (pid, sess_id, sid_addr, proc_name)
+                if target_pid is not None and pid == target_pid:
+                    target_entry = rec
+                raw_ptrs.append(rec)
+
+            # 快路径（99% 场景）：目标 PID 位于当前会话且自带可见 SID，仅转换该 1 个 SID 即可返回
+            if (
+                target_entry is not None
+                and (my_session_id is None or target_entry[1] == my_session_id)
+                and target_entry[2]
+            ):
+                return {target_entry[0]: (_convert_sid(target_entry[2]), target_entry[3])}
+
+            # 沙箱 / 提权回退路径：转换当前会话全部进程 SID 以支持父进程链归属验证
+            result: dict[int, tuple[str | None, str]] = {}
+            for pid, sess_id, sid_addr, proc_name in raw_ptrs:
+                if my_session_id is None or sess_id == my_session_id:
+                    result[pid] = (_convert_sid(sid_addr), proc_name)
+            return result
         finally:
             wts.WTSFreeMemoryExW(1, p_info, p_cnt.value)
-
-        return {
-            pid: (sid_str, proc_name)
-            for pid, sess_id, sid_str, proc_name in raw_items
-            if my_session_id is None or sess_id == my_session_id
-        }
     except Exception:
         return None
 
@@ -1382,15 +1418,17 @@ def _verify_same_user_loopback_peer(
     server_port: int,
     expected_sid: str | None,
 ) -> bool:
-    """A2：仅放行来自 127.0.0.1 且归属当前 Windows 用户会话/SID 的本机连接（兼容 CEF 沙箱）。"""
+    """A2：仅放行来自 127.0.0.1 且归属当前 Windows 用户会话/SID 的本机连接（Fail-Closed）。"""
     if peer_ip != "127.0.0.1":
         return False
-    if sys.platform != "win32" or not expected_sid:
+    if sys.platform != "win32":
         return True
+    if not expected_sid:
+        return False
     peer_pid = _lookup_loopback_peer_pid_win32(peer_port, server_port)
     if peer_pid is None:
         return False
-    proc_info = _lookup_current_session_process_info_win32()
+    proc_info = _lookup_current_session_process_info_win32(target_pid=peer_pid)
     if proc_info is None or peer_pid not in proc_info:
         return False
     peer_sid, peer_name = proc_info[peer_pid]
@@ -1937,7 +1975,13 @@ class SilverPalaceProxySession:
             raise ProxyCollectorError("api_profile.json 未配置任何官方白名单域名。")
 
         if self._enforce_same_user_peer and sys.platform == "win32":
-            self._owner_user_sid = _lookup_pid_user_sid_win32(os.getpid())
+            self._owner_user_sid = get_current_user_sid_string() or _lookup_pid_user_sid_win32(
+                os.getpid()
+            )
+            if not self._owner_user_sid:
+                raise ProxyCollectorError(
+                    "无法读取当前 Windows 用户安全标识（SID），已拒绝启动非隔离本机代理。"
+                )
 
         if self._configure_system_proxy and sys.platform == "win32":
             self._ca_manager.install_ca_current_user()
@@ -2031,6 +2075,10 @@ class SilverPalaceProxySession:
         with self._lock:
             return list(self._batches.values())
 
+    def cancel_pending_fetches(self) -> None:
+        """立即中断所有正在进行中的后台分页拉取（供窗口退出时快速安全释放线程）。"""
+        self._fetch_cancel_event.set()
+
     def get_batches(self) -> list[CapturedPoolBatch]:
         with self._lock:
             return list(self._batches.values())
@@ -2070,28 +2118,35 @@ class SilverPalaceProxySession:
             peer_ip, peer_port = str(peer_addr[0]), int(peer_addr[1])
             with self._lock:
                 self._diag_total_connections += 1
-            if self._enforce_same_user_peer and not _verify_same_user_loopback_peer(
-                peer_ip, peer_port, self._listening_port, self._owner_user_sid
-            ):
-                with self._lock:
-                    self._diag_rejected_peers += 1
-                logger.warning("已拒绝非同用户回环代理连接：%s:%d", peer_ip, peer_port)
-                with contextlib.suppress(OSError):
-                    client_sock.close()
-                continue
             if not self._client_semaphore.acquire(blocking=False):
                 with contextlib.suppress(OSError):
                     client_sock.close()
                 continue
             threading.Thread(
                 target=self._handle_client,
-                args=(client_sock,),
+                args=(client_sock, peer_ip, peer_port),
                 daemon=True,
             ).start()
 
-    def _handle_client(self, client_sock: socket.socket) -> None:
+    def _handle_client(
+        self,
+        client_sock: socket.socket,
+        peer_ip: str = "127.0.0.1",
+        peer_port: int = 0,
+    ) -> None:
         client_sock.settimeout(12.0)
         try:
+            if (
+                self._enforce_same_user_peer
+                and peer_port > 0
+                and not _verify_same_user_loopback_peer(
+                    peer_ip, peer_port, self._listening_port, self._owner_user_sid
+                )
+            ):
+                with self._lock:
+                    self._diag_rejected_peers += 1
+                logger.warning("已拒绝非同用户回环代理连接：%s:%d", peer_ip, peer_port)
+                return
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = client_sock.recv(4096)

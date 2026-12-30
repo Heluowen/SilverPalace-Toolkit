@@ -16,7 +16,7 @@ from silver_palace.models.schema import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
-TARGET_SCHEMA_VERSION: Final[int] = 1
+TARGET_SCHEMA_VERSION: Final[int] = 2
 REQUIRED_V1_TABLES: Final[frozenset[str]] = frozenset(
     {
         "accounts",
@@ -24,6 +24,13 @@ REQUIRED_V1_TABLES: Final[frozenset[str]] = frozenset(
         "record_edit_history",
         "luck_snapshots",
         "app_settings",
+    }
+)
+REQUIRED_V2_TABLES: Final[frozenset[str]] = REQUIRED_V1_TABLES | frozenset(
+    {
+        "account_roster_overrides",
+        "account_stamina_state",
+        "account_checklist_items",
     }
 )
 
@@ -172,11 +179,70 @@ V1_DDL_STATEMENTS: Final[tuple[str, ...]] = (
     """,
 )
 
+V2_DDL_STATEMENTS: Final[tuple[str, ...]] = (
+    """
+    CREATE TABLE account_roster_overrides (
+        account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        item_id      TEXT NOT NULL
+            CHECK(length(trim(item_id)) > 0 AND length(item_id) <= 128),
+        extra_copies INTEGER NOT NULL DEFAULT 1
+            CHECK(extra_copies >= 0 AND extra_copies <= 99),
+        source_tag   TEXT NOT NULL DEFAULT 'event'
+            CHECK(source_tag IN ('story', 'event', 'shop', 'manual')),
+        note         TEXT NOT NULL DEFAULT '' CHECK(length(note) <= 256),
+        updated_at   TEXT NOT NULL,
+        PRIMARY KEY (account_id, item_id)
+    )
+    """,
+    """
+    CREATE INDEX idx_edit_hist_acct_undone_id
+        ON record_edit_history(account_id, undone, id DESC)
+    """,
+    """
+    CREATE TABLE account_stamina_state (
+        account_id     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        pool_key       TEXT NOT NULL
+            CHECK(length(trim(pool_key)) > 0 AND length(pool_key) <= 64),
+        recorded_value INTEGER NOT NULL
+            CHECK(recorded_value >= 0 AND recorded_value <= 9999),
+        recorded_at    TEXT NOT NULL,
+        updated_at     TEXT NOT NULL,
+        PRIMARY KEY (account_id, pool_key)
+    )
+    """,
+    """
+    CREATE TABLE account_checklist_items (
+        id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id          INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        task_key            TEXT NOT NULL
+            CHECK(length(trim(task_key)) > 0 AND length(task_key) <= 128),
+        title               TEXT NOT NULL
+            CHECK(length(trim(title)) > 0 AND length(title) <= 128),
+        category            TEXT NOT NULL CHECK(category IN ('daily', 'weekly')),
+        is_custom           INTEGER NOT NULL DEFAULT 0 CHECK(is_custom IN (0, 1)),
+        completed_cycle_key TEXT,
+        completed_at        TEXT,
+        sort_order          INTEGER NOT NULL DEFAULT 0,
+        created_at          TEXT NOT NULL,
+        UNIQUE(account_id, task_key)
+    )
+    """,
+    """
+    CREATE INDEX idx_checklist_acct_cat
+        ON account_checklist_items(account_id, category, sort_order, id)
+    """,
+)
+
 DEFAULT_MIGRATIONS: Final[tuple[MigrationStep, ...]] = (
     MigrationStep(
         version=1,
         name="init_v1_core_schema",
         statements=V1_DDL_STATEMENTS,
+    ),
+    MigrationStep(
+        version=2,
+        name="add_v11_codex_and_schedule_tables",
+        statements=V2_DDL_STATEMENTS,
     ),
 )
 

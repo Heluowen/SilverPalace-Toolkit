@@ -629,6 +629,7 @@ class HttpGachaCollector(BaseCollector):
                 access_token=access_token,
                 api_profile=self._profile,
                 transport=self._transport,
+                trust_env=True,
                 sleep_fn=self._sleep,
                 on_progress=_forward_progress,
             )

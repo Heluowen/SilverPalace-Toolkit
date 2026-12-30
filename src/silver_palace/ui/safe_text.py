@@ -6,6 +6,7 @@ import html
 from typing import Literal
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import Qt as QtGuiNamespace
 from PySide6.QtWidgets import QLabel, QMessageBox, QWidget
 from qfluentwidgets import InfoBar, InfoBarIcon, InfoBarPosition
 
@@ -22,6 +23,14 @@ _ICON_MAP: dict[InfoBarKind, InfoBarIcon] = {
 def escape_html_text(text: str) -> str:
     """对外部来源文本进行 HTML 实体转义（供需要 HTML 渲染的极少数场景安全使用）。"""
     return html.escape(text, quote=True)
+
+
+def set_plain_tooltip(widget: QWidget, text: str) -> None:
+    """设置强制按纯文本渲染的安全悬浮提示（防 Qt AutoText 富文本/HTML 注入，同时保留 &）。"""
+    if not text:
+        widget.setToolTip("")
+        return
+    widget.setToolTip(QtGuiNamespace.convertFromPlainText(text))
 
 
 def make_plain_label(text: str = "", parent: QWidget | None = None) -> QLabel:

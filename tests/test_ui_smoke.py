@@ -1,4 +1,4 @@
-"""Gate 3 无头 UI 冒烟与 DPI 缩放测试：6 大 Fluent 页面、QPainter 图表、双主题与 100%~200% 缩放。"""
+"""Gate 3 无头 UI 冒烟与 DPI 缩放测试：8 大 Fluent 页面、QPainter 图表、双主题与 100%~200% 缩放。"""
 
 from __future__ import annotations
 
@@ -56,14 +56,14 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     qtbot: Any,
     tmp_path: Path,
 ) -> None:
-    """pytest-qt 无头冒烟：验证 v1.0 6 大独立页面切换、图表渲染、默认隐藏 UID 与数据闭环。"""
+    """pytest-qt 无头冒烟：验证 8 大独立页面切换、图表渲染、默认隐藏 UID 与数据闭环。"""
     paths = AppPaths.create(project_root=_repo_root(), data_dir=tmp_path / "ui_data")
     window = create_main_window(paths=paths, theme_mode="dark", scale_factor=1.0)
     qtbot.addWidget(window)
     window.show()
     qtbot.wait(30)
 
-    # 1. 验证严格仅挂载 v1.0 6 大基础页面（零 v1.1/v1.2 页面依赖）且已加载应用图标与动态背景
+    # 1. 验证挂载全部 8 大功能页面（含 v1.1 图鉴百科与体力日程）且已加载应用图标与动态背景
     assert not window.windowIcon().isNull()
     assert window.ambient_bg is not None
     bg_px = window.ambient_bg.grab()
@@ -74,6 +74,8 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
         "luck",
         "collector",
         "history",
+        "codex",
+        "schedule",
         "settings",
     )
 
@@ -88,7 +90,7 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
     assert str(window.state.theme_mode) == "dark"
     assert window.settings_page.theme_combo.currentData() == "dark"
 
-    # 2. 逐一切换 6 大页面并验证无异常、零内存读取入口
+    # 2. 逐一切换 8 大页面并验证无异常、零内存读取入口
     for route in window.page_keys:
         window.navigate_to(route)
         qtbot.wait(10)
@@ -341,7 +343,7 @@ def test_main_window_six_pages_smoke_and_end_to_end_flows(
 
 
 def test_module_cli_smoke_test_mode_exits_cleanly(tmp_path: Path) -> None:
-    """验证 python -m silver_palace --smoke-test 完整启动-6页-演示数据-出图-安全退出闭环。"""
+    """验证 python -m silver_palace --smoke-test 完整启动-8页-演示数据-出图-安全退出闭环。"""
     env = dict(os.environ)
     env["QT_QPA_PLATFORM"] = "offscreen"
     env["SILVER_PALACE_DATA_DIR"] = str(tmp_path / "cli_smoke_data")
@@ -376,7 +378,7 @@ def test_multi_dpi_scale_factors_offscreen_geometry_integrity(
     tmp_path: Path,
     scale_str: str,
 ) -> None:
-    """P2-UI-03：独立子进程实测 100% / 125% / 150% / 200% QT_SCALE_FACTOR 下 6 页几何完好无坍塌。"""
+    """P2-UI-03：独立子进程实测 100% / 125% / 150% / 200% QT_SCALE_FACTOR 下 8 页几何完好无坍塌。"""
     probe_code = """
 import sys
 from pathlib import Path

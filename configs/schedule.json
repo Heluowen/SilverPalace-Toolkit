@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0",
+  "data_status": "preview",
+  "source": "2026-12-24 《白银之城》公测双体力与日周重置核验（活力 240/6min · 闲暇时间 300/24min · 04:00 重置，支持社区 .zip 热补）",
+  "verified_at": null,
+  "stamina_pools": [
+    {
+      "pool_key": "vitality",
+      "display_name": "活力",
+      "max_value": 240,
+      "regen_minutes": 6,
+      "stage_cost": 30,
+      "refill_item_name": "稳定剂",
+      "refill_item_amount": 60,
+      "description": "战斗与养成核心体力：每 6 分钟回复 1 点，0→240 需 24 小时，满上限即停涨。"
+    },
+    {
+      "pool_key": "free_time",
+      "display_name": "闲暇时间",
+      "max_value": 300,
+      "regen_minutes": 24,
+      "stage_cost": 30,
+      "refill_item_name": "行程表",
+      "refill_item_amount": 60,
+      "description": "城中事务与休闲玩法体力（红桃赌局、赛马等）：每 24 分钟回复 1 点，0→300 需 5 天。"
+    }
+  ],
+  "reset_rules": {
+    "daily_reset_hour": 4,
+    "daily_reset_minute": 0,
+    "weekly_reset_weekday": 0
+  },
+  "default_tasks": [
+    {
+      "task_key": "daily_login_estate",
+      "title": "登录签到 & 收取房产证券",
+      "category": "daily",
+      "description": "领取每日登录福利并收取城中地产证券收益"
+    },
+    {
+      "task_key": "daily_spend_vitality",
+      "title": "清理活力（避免 240 溢出）",
+      "category": "daily",
+      "description": "刷取角色/动机养成素材本或 Boss 挑战，防止活力满溢浪费"
+    },
+    {
+      "task_key": "daily_active_commissions",
+      "title": "拿满每日活跃奖励 / 城中漫游",
+      "category": "daily",
+      "description": "完成旅馆、好感度与日常委托拿满每日晶体"
+    },
+    {
+      "task_key": "daily_free_shop",
+      "title": "检查每日商店与限时礼遇",
+      "category": "daily",
+      "description": "避免遗漏免费补给或折扣养成素材"
+    },
+    {
+      "task_key": "weekly_abyss_crusade",
+      "title": "完成「深渊征伐」周常挑战",
+      "category": "weekly",
+      "description": "每周核心高阶养成资源产出入口"
+    },
+    {
+      "task_key": "weekly_antique_shop",
+      "title": "刷满古董币并搬空周常商店限购",
+      "category": "weekly",
+      "description": "优先兑换高阶突破素材与抽卡资源"
+    },
+    {
+      "task_key": "weekly_free_time_affairs",
+      "title": "消耗闲暇时间（城中事务 / 红桃赌局 / 赛马）",
+      "category": "weekly",
+      "description": "闲暇时间 5 天回满 300 点，建议每周清两次防溢出"
+    },
+    {
+      "task_key": "weekly_boss_bounty",
+      "title": "完成周常 Boss / 高难赏金清账",
+      "category": "weekly",
+      "description": "确保周一 04:00 刷新前拿齐全部周限奖励"
+    }
+  ],
+  "content_hash": "sha256:db56abf27ade185ea59a80f610de30c186ece23f6110bdb989cf68b0d252fc71"
+}

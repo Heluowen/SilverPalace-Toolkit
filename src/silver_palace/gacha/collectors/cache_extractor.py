@@ -310,7 +310,7 @@ def _scan_latest_valid_url_from_chromium_history(
     pattern = re.compile(api_profile.url_extraction.url_pattern)
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{db_copy_path.as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db_copy_path.as_uri()}?mode=ro&immutable=1", uri=True)
         rows = conn.execute(
             "SELECT url FROM urls ORDER BY last_visit_time DESC LIMIT 500"
         ).fetchall()

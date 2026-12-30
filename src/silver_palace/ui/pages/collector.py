@@ -17,11 +17,10 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QScrollArea,
-    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
-from qfluentwidgets import CheckBox, ComboBox, LineEdit, PrimaryPushButton, PushButton
+from qfluentwidgets import CheckBox, ComboBox, LineEdit, PrimaryPushButton, PushButton, SpinBox
 
 from silver_palace.gacha.collectors.base import CollectorProgress
 from silver_palace.gacha.collectors.cache_extractor import (
@@ -95,9 +94,13 @@ class DebutBackfillDialog(QDialog):
         super().__init__(parent)
         self._state = state
         self._max_pulls = max_pulls
+        pal = state.palette
         self.setWindowTitle("新手池（首演剧目）快速补录")
         self.setMinimumWidth(480)
-        self.setStyleSheet(build_page_qss(state.palette))
+        self.setStyleSheet(
+            build_page_qss(pal)
+            + f"QDialog {{ background-color: {pal.surface}; color: {pal.silver}; }}"
+        )
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -128,7 +131,7 @@ class DebutBackfillDialog(QDialog):
         grid.setSpacing(10)
 
         default_pulls = remaining if 0 < remaining <= max_pulls else 1
-        self.pulls_spin = QSpinBox()
+        self.pulls_spin = SpinBox()
         self.pulls_spin.setRange(1, max(1, remaining))
         self.pulls_spin.setValue(default_pulls)
         self.pulls_spin.setEnabled(remaining > 0)
@@ -143,7 +146,7 @@ class DebutBackfillDialog(QDialog):
         self.five_custom_edit.setMaxLength(128)
         self.five_custom_edit.setPlaceholderText("或手填未收录的新 5★ 角色名（留空用左侧选项）")
 
-        self.five_index_spin = QSpinBox()
+        self.five_index_spin = SpinBox()
         self.five_index_spin.setRange(1, default_pulls)
         self.five_index_spin.setValue(default_pulls)
 
@@ -151,7 +154,7 @@ class DebutBackfillDialog(QDialog):
         self.estimated_check.setChecked(True)
 
         default_four = max(0, min(default_pulls - 1, default_pulls // 10))
-        self.four_spin = QSpinBox()
+        self.four_spin = SpinBox()
         self.four_spin.setRange(0, max(0, default_pulls - 1))
         self.four_spin.setValue(default_four)
 
@@ -593,6 +596,13 @@ class CollectorInterface(QScrollArea):
         )
 
     def _on_import_spgf(self) -> None:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再导入 SPGF 文件。",
+                parent=self,
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self, "选择 SPGF v1 JSON 文件", str(self._state.paths.data_dir), "JSON 文件 (*.json)"
         )
@@ -602,7 +612,7 @@ class CollectorInterface(QScrollArea):
             res = import_spgf_json(
                 self._state.db, Path(file_path), items_config=self._state.bundle.items
             )
-        except (FileIOError, ValueError) as exc:
+        except (FileIOError, DatabaseError, ValueError) as exc:
             InfoBar.error(title="SPGF 导入失败", content=str(exc), parent=self, duration=4500)
             return
         self._state.refresh_accounts_and_data()
@@ -638,6 +648,13 @@ class CollectorInterface(QScrollArea):
         )
 
     def _on_import_csv(self) -> None:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再导入 CSV 文件。",
+                parent=self,
+            )
+            return
         file_path, _ = QFileDialog.getOpenFileName(
             self, "选择 CSV 文件", str(self._state.paths.data_dir), "CSV 文件 (*.csv)"
         )
@@ -654,7 +671,7 @@ class CollectorInterface(QScrollArea):
                 default_uid=default_uid,
                 default_timezone=default_tz,
             )
-        except (FileIOError, ValueError) as exc:
+        except (FileIOError, DatabaseError, ValueError) as exc:
             InfoBar.error(title="CSV 导入失败", content=str(exc), parent=self, duration=4500)
             return
         self._state.refresh_accounts_and_data()
@@ -688,6 +705,13 @@ class CollectorInterface(QScrollArea):
 
     def submit_manual_record(self) -> bool:
         """提交手动补录记录；若尚未创建账号则自动创建默认本地侦探账号。"""
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再执行手动补录。",
+                parent=self,
+            )
+            return False
         acct = self._state.current_account
         if acct is None or acct.id is None:
             acct = self._state.db.create_or_get_account("100000000", nickname="本地白银侦探")
@@ -749,6 +773,13 @@ class CollectorInterface(QScrollArea):
         is_estimated_pity: bool = False,
     ) -> int:
         """批量补录首演剧目（新手池）记录并写入原子撤销日志，返回实际新增条数。"""
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再执行新手池补录。",
+                parent=self,
+            )
+            return 0
         acct = self._state.current_account
         if acct is None or acct.id is None:
             acct = self._state.db.create_or_get_account("100000000", nickname="本地白银侦探")
@@ -1020,42 +1051,46 @@ class CollectorInterface(QScrollArea):
                 self._proxy_stop_worker.diagnostics if self._proxy_stop_worker is not None else None
             )
         )
-        self._set_sync_busy(False)
-        self._refresh_config_state()
-        if not batches:
-            if diag is not None:
-                title, detail = diag.explain_zero_capture()
-            else:
-                title = "未捕获到记录"
-                detail = "已还原系统代理。请确认在代理开启期间于游戏内重新点开过「破幕历史」页面。"
-            self.proxy_status_lbl.setText(detail)
-            InfoBar.warning(
-                title=title,
-                content=detail,
-                parent=self,
-                duration=6500,
-            )
-            return
-
         try:
-            inserted, skipped = self.import_proxy_batches(batches)
-        except (DatabaseError, ValueError) as exc:
-            reason = redact_sensitive_text(str(exc))
-            self.proxy_status_lbl.setText(f"已还原系统代理，但入库失败：{reason}")
-            InfoBar.error(title="入库失败", content=reason, parent=self, duration=4500)
-            return
+            if not batches:
+                if diag is not None:
+                    title, detail = diag.explain_zero_capture()
+                else:
+                    title = "未捕获到记录"
+                    detail = (
+                        "已还原系统代理。请确认在代理开启期间于游戏内重新点开过「破幕历史」页面。"
+                    )
+                self.proxy_status_lbl.setText(detail)
+                InfoBar.warning(
+                    title=title,
+                    content=detail,
+                    parent=self,
+                    duration=6500,
+                )
+                return
 
-        pool_desc = "、".join(f"{b.pool_display_name}({len(b.records)}条)" for b in batches)
-        self.proxy_status_lbl.setText(
-            f"代理已关闭并还原网络！导入完成：新增 {inserted} 条，"
-            f"跳过重复 {skipped} 条（{pool_desc}）。"
-        )
-        InfoBar.success(
-            title="代理同步导入完成",
-            content=f"已还原系统代理。新增 {inserted} 条，跳过重复 {skipped} 条。",
-            parent=self,
-            duration=4500,
-        )
+            try:
+                inserted, skipped = self.import_proxy_batches(batches)
+            except (DatabaseError, ValueError) as exc:
+                reason = redact_sensitive_text(str(exc))
+                self.proxy_status_lbl.setText(f"已还原系统代理，但入库失败：{reason}")
+                InfoBar.error(title="入库失败", content=reason, parent=self, duration=4500)
+                return
+
+            pool_desc = "、".join(f"{b.pool_display_name}({len(b.records)}条)" for b in batches)
+            self.proxy_status_lbl.setText(
+                f"代理已关闭并还原网络！导入完成：新增 {inserted} 条，"
+                f"跳过重复 {skipped} 条（{pool_desc}）。"
+            )
+            InfoBar.success(
+                title="代理同步导入完成",
+                content=f"已还原系统代理。新增 {inserted} 条，跳过重复 {skipped} 条。",
+                parent=self,
+                duration=4500,
+            )
+        finally:
+            self._set_sync_busy(False)
+            self._refresh_config_state()
 
     def _on_proxy_stop_failed(self, reason: str) -> None:
         self._set_sync_busy(False)
@@ -1064,7 +1099,7 @@ class CollectorInterface(QScrollArea):
         InfoBar.error(title="停止代理失败", content=reason, parent=self, duration=4500)
 
     def _on_uninstall_proxy_ca(self) -> None:
-        if self._proxy_session is not None:
+        if self._is_any_sync_running():
             InfoBar.warning(
                 title="请先停止代理捕获",
                 content="请先点击「停止并导入数据库」关闭代理，再卸载本机代理证书。",
@@ -1345,29 +1380,31 @@ class CollectorInterface(QScrollArea):
             self.progress_lbl.setText(f"{event.message}（已获取 {event.fetched_count} 条）")
 
     def _on_http_finished(self, account_id: int, records_obj: object) -> None:
-        self._set_sync_busy(False)
-        self._refresh_config_state()
         self.auth_url_edit.clear()
         records = cast(list[GachaRecordInput], records_obj)
-        if self._state.db.get_account(account_id) is None:
-            self.progress_lbl.setText("目标账号已不存在，已放弃写入。")
-            return
         try:
-            res = self._state.db.insert_records(account_id, records)
-        except (DatabaseError, ValueError) as exc:
-            reason = redact_sensitive_text(str(exc))
-            self.progress_lbl.setText(f"入库失败：{reason}")
-            InfoBar.error(title="记录入库失败", content=reason, parent=self, duration=4500)
-            return
-        self._state.refresh_current_data()
-        self.progress_lbl.setText(
-            f"同步完成：新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。"
-        )
-        InfoBar.success(
-            title="抽卡记录同步完成",
-            content=f"新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。",
-            parent=self,
-        )
+            if self._state.db.get_account(account_id) is None:
+                self.progress_lbl.setText("目标账号已不存在，已放弃写入。")
+                return
+            try:
+                res = self._state.db.insert_records(account_id, records)
+            except (DatabaseError, ValueError) as exc:
+                reason = redact_sensitive_text(str(exc))
+                self.progress_lbl.setText(f"入库失败：{reason}")
+                InfoBar.error(title="记录入库失败", content=reason, parent=self, duration=4500)
+                return
+            self._state.refresh_current_data()
+            self.progress_lbl.setText(
+                f"同步完成：新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。"
+            )
+            InfoBar.success(
+                title="抽卡记录同步完成",
+                content=f"新增 {res.inserted_count} 条，跳过重复 {res.skipped_count} 条。",
+                parent=self,
+            )
+        finally:
+            self._set_sync_busy(False)
+            self._refresh_config_state()
 
     def _on_http_failed(self, reason: str) -> None:
         self._set_sync_busy(False)

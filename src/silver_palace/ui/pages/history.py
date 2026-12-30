@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCompleter,
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -122,18 +121,16 @@ class _BatchEditDialog(QDialog):
         form.addRow("是否 UP：", self.up_combo)
         layout.addLayout(form)
 
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
-        )
-        ok_btn = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        cancel_btn = buttons.button(QDialogButtonBox.StandardButton.Cancel)
-        if ok_btn is not None:
-            ok_btn.setText("应用批量修改")
-        if cancel_btn is not None:
-            cancel_btn.setText("取消")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        cancel_btn = PushButton("取消")
+        ok_btn = PrimaryPushButton("应用批量修改")
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn.clicked.connect(self.accept)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(ok_btn)
+        layout.addLayout(btn_row)
         enforce_plain_text_labels(self)
 
     def build_updates(self, state: AppState) -> dict[str, Any]:
@@ -411,7 +408,10 @@ class HistoryInterface(QScrollArea):
             item_id=rec.item_id, item_name=rec.item_name
         )
         icon_id = resolved.icon_id if resolved is not None else None
-        cache_key = (icon_id, int(rec.rarity))
+        cache_key = (
+            icon_id if icon_id is not None else f"raw:{rec.item_name}",
+            int(rec.rarity),
+        )
         cached = self._icon_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -448,7 +448,7 @@ class HistoryInterface(QScrollArea):
         pal = self._state.palette
         self.setStyleSheet(build_page_qss(pal))
         self._update_selection_indicators()
-        self.refresh_table()
+        self._render_current_page()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if self._populating_table:
@@ -599,13 +599,15 @@ class HistoryInterface(QScrollArea):
         only_unknown = self.unknown_only_chk.isChecked()
         keyword = self.search_edit.text().strip().lower()
 
-        records = self._state.db.list_records(
-            acct.id,
-            pool_type=pool_val,
-            rarity=rarity_val,
-            source=source_val,
-            only_unknown=only_unknown,
-        )
+        # 直接对 AppState 内存中的 current_records 执行 O(N) 纯内存过滤，避免每次筛查重扫 SQLite
+        records = [
+            r
+            for r in self._state.current_records
+            if (pool_val is None or r.pool_type == pool_val)
+            and (rarity_val is None or int(r.rarity) == rarity_val)
+            and (source_val is None or r.source == source_val)
+            and (not only_unknown or r.item_id is None or r.item_type == "unknown")
+        ]
         if keyword:
             records = [
                 r
@@ -704,6 +706,13 @@ class HistoryInterface(QScrollArea):
         updates: dict[str, Any],
     ) -> int:
         """事务化批量修改指定记录（自动标记手工覆盖保护与操作撤销快照）并全局刷新。"""
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再批量修改记录。",
+                parent=self,
+            )
+            return 0
         acct = self._state.current_account
         if acct is None or acct.id is None or not record_ids or not updates:
             return 0
@@ -724,6 +733,13 @@ class HistoryInterface(QScrollArea):
 
     def apply_batch_delete(self, record_ids: Sequence[int]) -> int:
         """事务化批量删除指定记录（自动保存撤销快照）并全局刷新。"""
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再批量删除记录。",
+                parent=self,
+            )
+            return 0
         acct = self._state.current_account
         if acct is None or acct.id is None or not record_ids:
             return 0
@@ -799,6 +815,13 @@ class HistoryInterface(QScrollArea):
         self.apply_batch_delete(ids)
 
     def recalculate_banners_action(self) -> int:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再重算卡池期数。",
+                parent=self,
+            )
+            return 0
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return 0
@@ -822,6 +845,13 @@ class HistoryInterface(QScrollArea):
         return changed
 
     def undo_last_action(self) -> bool:
+        if self._state.is_sync_busy:
+            InfoBar.warning(
+                title="同步进行中",
+                content="请等待当前同步任务完成后再执行撤销操作。",
+                parent=self,
+            )
+            return False
         acct = self._state.current_account
         if acct is None or acct.id is None:
             return False
